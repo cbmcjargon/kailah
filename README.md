@@ -88,10 +88,10 @@ different name and logo.
 
 ## Features
 
-- **Seven accounts, one seed** — Bitcoin (mainnet + testnet4), Dogecoin,
-  Litecoin, USDC + ETH accounts on three Ethereum-style networks (Base,
-  Ethereum mainnet, Arbitrum One), and Solana — all from a single 12-word
-  BIP39 phrase.
+- **Nine networks, one seed** — Bitcoin, Dogecoin, Litecoin, Solana, TRON,
+  and four Ethereum-style networks that share one 0x address (Base, Ethereum
+  mainnet, Arbitrum One and BNB Chain), all from a single 12-word BIP39
+  phrase. The practice accounts come from the same phrase.
 - **Solana done natively** — ed25519 keys via SLIP-0010 at the Phantom-standard
   path (restorable in Phantom/Solflare), flat ~0.000005 SOL fees, Solana Pay QR
   support, and a practice twin on devnet; Get coins links to Solana's and
@@ -162,10 +162,12 @@ different name and logo.
   the sender must pick the right one. Practice mode has a Base Sepolia twin
   with faucets.
 - **Practice mode** — starts on Bitcoin's test network with faucet links, so you
-  can learn with worthless coins before touching real money. Practice
-  networks sign with their own keys (BIP44's testnet coin type, as Bitcoin's
-  testnet does), so nothing signed in practice mode can ever spend real
-  coins, whatever a test-network service returns.
+  can learn with worthless coins before touching real money. Nothing signed
+  in practice mode can spend coins in your real accounts, whatever a
+  test-network service returns. Bitcoin testnet4, Solana devnet and TRON Nile
+  sign with their own keys (BIP44's testnet coin type). Base Sepolia uses
+  your real 0x account's key, but every signature includes its chain ID
+  (84532), which is fixed in the code, so it isn't valid on a real network.
 - **HD address rotation** — a fresh receive address per payment (BIP84 for
   BTC/LTC, BIP44 for DOGE); change returns to fresh change addresses; gap-limit
   scanning with a warm cache.

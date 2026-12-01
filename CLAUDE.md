@@ -90,7 +90,9 @@ not feature building, unless the user asks for something new.
 - CSP `connect-src` (public/_headers AND .netlify/netlify.toml — keep in sync)
   must list exactly the hosts called by networks.ts providers + prices.ts +
   evm.ts (Base RPCs + blockscout) + the sol.ts/tron.ts RPCs + solswap.ts
-  (Jupiter Swap V2, api.jup.ag). PRIVACY.md lists the same hosts.
+  (Jupiter Swap V2, api.jup.ag). PRIVACY.md lists the same hosts. It promises
+  a new effective date with every change, so move the date on its third line
+  in the same commit as any edit to its text.
   check-headers B proves both ways (nothing missing, nothing stale) from the
   modules' own configs, and that no other module calls fetch.
 - The EVM engine (evm.ts, USDC on Base) is intentionally separate from the
@@ -135,7 +137,12 @@ not feature building, unless the user asks for something new.
   already did. A chain's binding comes from the node (Solana's blockhash,
   TRON's ref_block), so a practice signature from the REAL key would be
   mainnet-valid if the practice node lied (audit 2026-10-26). App.tsx holds
-  both keys and picks by mode; wipe() zeroes both.
+  both keys and picks by mode; wipe() zeroes both. Base Sepolia is the
+  exception: it uses the real 0x key, and what protects real coins there is
+  the chain ID from EVM_CHAINS (84532) in every signed transaction. Keep it
+  from our config, never from a node. Public wording (README, site/,
+  site/rob/) says both halves, so never write that every practice network
+  has its own keys.
 - All amounts are bigint smallest-units everywhere. No floats in money math.
 - Secrets (mnemonic, private keys) exist only in memory; never log/store them.
   Private keys are zeroed on lock/erase; erase must clear every kailah.* key.
@@ -306,12 +313,12 @@ not feature building, unless the user asks for something new.
   (check-contacts G1-G6). Scope (CONTACT_NETWORKS): each UTXO chain alone;
   the four real 0x networks share one, and the form says when a contact was
   saved on another of them; practice NEVER shares with real, because this
-  wallet's practice keys differ from its real ones, so a practice address
-  paid in real mode could be out of the wallet's reach. Within a scope one
-  name means one address. Names hold no control, format (bidi, zero-width)
-  or private-use characters, and every place a name shows isolates its
-  direction; a review screen shows the name ABOVE the full address, never
-  in its place. contacts.ts names chain ids itself and validates through
+  wallet's practice keys differ from its real ones (except on Base Sepolia),
+  so a practice address paid in real mode could be out of the wallet's
+  reach. Within a scope one name means one address. Names hold no control,
+  format (bidi, zero-width) or private-use characters, and every place a
+  name shows isolates its direction; a review screen shows the name ABOVE
+  the full address, never in its place. contacts.ts names chain ids itself and validates through
   addrcheck.ts (EVM, Solana and TRON rules restated; check-contacts B holds
   them to the engines' validators) and utxoaddr.ts (the one UTXO validator,
   re-exported by txbuild), so the book pulls no engine and no transaction

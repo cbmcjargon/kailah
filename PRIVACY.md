@@ -1,6 +1,6 @@
 # Privacy policy
 
-Effective 2026-10-28. Applies to Kailah Wallet: the web app at
+Effective 2026-11-21. Applies to Kailah Wallet: the web app at
 https://kailah-wallet.netlify.app and https://wallet.photoprompting.org, and
 the Kailah Wallet Chrome extension.
 
