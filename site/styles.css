@@ -529,10 +529,16 @@ code {
 }
 
 .hero-inner {
+  /* The room beside the 340px phone, for its labels: --phone-side to the edge
+     of its column (0.85 of the grid's 2 shares), then --hero-gap to the text. */
+  --hero-gap: clamp(32px, 5vw, 72px);
+  --phone-side: calc(
+    ((min(100vw, var(--wrap)) - 2 * var(--gutter) - var(--hero-gap)) * 0.425 - 340px) / 2
+  );
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-  gap: clamp(32px, 5vw, 72px);
+  gap: var(--hero-gap);
   align-items: center;
 }
 
@@ -710,20 +716,27 @@ code {
   color: var(--warn);
 }
 
+/* Where a line of text ends depends on the visitor's font, so the labels on
+   the left stop short of the text's column. The one on the right stops short
+   of the window's edge. Below 901px the text is above the phone. */
+
 .chip-a {
-  left: -52%;
+  left: calc(16px - var(--phone-side) - var(--hero-gap));
   top: 9%;
   animation: float 8s ease-in-out -2s infinite;
 }
 
 .chip-b {
-  right: -44%;
+  right: max(
+    -44%,
+    16px - var(--phone-side) - var(--gutter) - max(0px, 50vw - var(--wrap) / 2)
+  );
   top: 36%;
   animation: float 9s ease-in-out -4s infinite;
 }
 
 .chip-c {
-  left: -44%;
+  left: calc(32px - var(--phone-side) - var(--hero-gap));
   top: 64%;
   animation: float 7.5s ease-in-out -1s infinite;
 }
@@ -1633,18 +1646,6 @@ code {
 @media (max-width: 1024px) {
   .more-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .chip-a {
-    left: -16%;
-  }
-
-  .chip-b {
-    right: -7%;
-  }
-
-  .chip-c {
-    left: -12%;
   }
 }
 

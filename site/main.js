@@ -54,10 +54,18 @@
 
   if ('IntersectionObserver' in window && sections.length) {
     var current = null
+    var onScreen = {}
+    // The hero has no menu link, so reaching it clears the highlight.
+    var watched = [document.getElementById('top')].filter(Boolean).concat(sections)
     var spy = new IntersectionObserver(
       function (entries) {
+        // Only sections that entered or left are reported, so remember the
+        // rest. Where two meet, the lower one counts.
         entries.forEach(function (e) {
-          if (e.isIntersecting) current = e.target.id
+          onScreen[e.target.id] = e.isIntersecting
+        })
+        watched.forEach(function (s) {
+          if (onScreen[s.id]) current = s.id
         })
         links.forEach(function (a) {
           a.classList.toggle('is-active', a.getAttribute('href') === '#' + current)
@@ -65,7 +73,7 @@
       },
       { rootMargin: '-40% 0px -55% 0px', threshold: 0 }
     )
-    sections.forEach(function (s) {
+    watched.forEach(function (s) {
       spy.observe(s)
     })
   }
