@@ -16,7 +16,7 @@ import { formatUsd, readTypedAmount, shortAddress } from '../lib/format'
 import Modal from './Modal'
 import { IconBack, IconCheck, IconExternal, IconWarning, Spinner } from './Icons'
 import { errMessage } from './ui'
-import { EarlierSendLanded, type Pending } from '../lib/pending'
+import { EarlierSendLanded, NotSent, type Pending } from '../lib/pending'
 import PrepareError from './PrepareError'
 
 interface TronStakeModalProps {
@@ -35,7 +35,7 @@ type Step =
   | { kind: 'stake-form' }
   | { kind: 'unstake-form' }
   | { kind: 'preparing' }
-  | { kind: 'prepare-error'; message: string; landed?: Pending }
+  | { kind: 'prepare-error'; message: string; landed?: Pending; title?: string }
   | {
       kind: 'review'
       prepared: PreparedTronStake
@@ -54,6 +54,74 @@ const ACTION_TITLE: Record<PreparedTronStake['action'], string> = {
   claim: 'Claim rewards',
   unfreeze: 'Unstake',
   withdraw: 'Withdraw',
+}
+
+/**
+ * The account's position, as the overview lists it. Stake made in another
+ * wallet with the same key (Stake 1.0, TRX delegated to another account)
+ * is listed as what it is and said to be managed there: it showed nowhere,
+ * or as votes beyond the power, and nothing said why Unstake couldn't free
+ * it (audit 2026-12-16, r2money2-2). check-amounts B16d renders this alone.
+ */
+export function TronStakePosition({ stake }: { stake: TronStakeView }) {
+  const elsewhere = [
+    stake.legacyStaked > 0n ? 'Stake 1.0' : null,
+    stake.delegatedStaked > 0n ? 'TRX delegated to another account' : null,
+    stake.powerStaked > 0n ? 'stake for voting power alone' : null,
+  ].filter((k): k is string => k !== null)
+  const listed =
+    elsewhere.length <= 1 ? elsewhere.join('') : `${elsewhere.slice(0, -1).join(', ')} and ${elsewhere[elsewhere.length - 1]}`
+  return (
+    <>
+      <dl className="review-list">
+        <div className="review-row">
+          <dt>Staked (Energy)</dt>
+          <dd className="tnum">{formatTron(stake.stakedEnergy)} TRX</dd>
+        </div>
+        <div className="review-row">
+          <dt>Staked (Bandwidth)</dt>
+          <dd className="tnum">{formatTron(stake.stakedBandwidth)} TRX</dd>
+        </div>
+        {stake.delegatedStaked > 0n && (
+          <div className="review-row">
+            <dt>Delegated to other accounts</dt>
+            <dd className="tnum">{formatTron(stake.delegatedStaked)} TRX</dd>
+          </div>
+        )}
+        {stake.legacyStaked > 0n && (
+          <div className="review-row">
+            <dt>Staked (Stake 1.0)</dt>
+            <dd className="tnum">{formatTron(stake.legacyStaked)} TRX</dd>
+          </div>
+        )}
+        {stake.powerStaked > 0n && (
+          <div className="review-row">
+            <dt>Staked (voting power only)</dt>
+            <dd className="tnum">{formatTron(stake.powerStaked)} TRX</dd>
+          </div>
+        )}
+        <div className="review-row">
+          <dt>Votes cast</dt>
+          <dd className="tnum">
+            {/* never "9500 / 500": votes past the power counted here would read as an error */}
+            {stake.powerUsed > stake.powerTotal
+              ? stake.powerUsed.toString()
+              : `${stake.powerUsed.toString()} / ${stake.powerTotal.toString()}`}
+          </dd>
+        </div>
+        <div className="review-row">
+          <dt>Unclaimed rewards</dt>
+          <dd className="tnum">{formatTron(stake.unclaimedReward)} TRX</dd>
+        </div>
+      </dl>
+      {elsewhere.length > 0 && (
+        <p className="text-tertiary">
+          Kailah doesn&rsquo;t manage {listed}. Your voting power counts all of it, and it stays
+          yours: use the wallet you staked it with to unstake it or take it back.
+        </p>
+      )}
+    </>
+  )
 }
 
 export default function TronStakeModal({
@@ -130,9 +198,16 @@ export default function TronStakeModal({
       onChanged()
       if (aliveRef.current) setStep({ kind: 'success', txId, prepared })
     }).catch((e: unknown) => {
-      if (aliveRef.current) {
-        setStep({ kind: 'failed', message: errMessage(e), err: e instanceof TronBroadcastError ? e : undefined })
+      if (!aliveRef.current) return
+      if (e instanceof NotSent) {
+        // refused before anything went out (storage wouldn't keep its
+        // record, say), its record taken back: back to the overview, to
+        // start it again. Never the failed screen, which is for a
+        // transaction that may have gone out (audit 2026-12-16, engines-5).
+        setStep({ kind: 'prepare-error', title: 'Not sent', message: e.message })
+        return
       }
+      setStep({ kind: 'failed', message: errMessage(e), err: e instanceof TronBroadcastError ? e : undefined })
     })
   }
   const handleBroadcast = (prepared: PreparedTronStake) => {
@@ -171,26 +246,7 @@ export default function TronStakeModal({
             Representative earns roughly 3–5% a year (set by the network — never guaranteed).
             Staking for Energy also makes your USDT sends cheap, often free.
           </p>
-          <dl className="review-list">
-            <div className="review-row">
-              <dt>Staked (Energy)</dt>
-              <dd className="tnum">{formatTron(stake.stakedEnergy)} TRX</dd>
-            </div>
-            <div className="review-row">
-              <dt>Staked (Bandwidth)</dt>
-              <dd className="tnum">{formatTron(stake.stakedBandwidth)} TRX</dd>
-            </div>
-            <div className="review-row">
-              <dt>Votes cast</dt>
-              <dd className="tnum">
-                {stake.powerUsed.toString()} / {stake.powerTotal.toString()}
-              </dd>
-            </div>
-            <div className="review-row">
-              <dt>Unclaimed rewards</dt>
-              <dd className="tnum">{formatTron(stake.unclaimedReward)} TRX</dd>
-            </div>
-          </dl>
+          <TronStakePosition stake={stake} />
 
           {stake.votes.length > 0 && (
             <p className="text-tertiary">
@@ -382,7 +438,7 @@ export default function TronStakeModal({
       )}
 
       {step.kind === 'prepare-error' && (
-        <PrepareError title="Couldn’t prepare this" message={step.message} landed={step.landed} onBack={reload} />
+        <PrepareError title={step.title ?? 'Couldn’t prepare this'} message={step.message} landed={step.landed} onBack={reload} />
       )}
 
       {step.kind === 'review' && (

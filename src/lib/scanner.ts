@@ -82,9 +82,23 @@ function cachedTip(chain: string): number | null {
  */
 const SHALLOW_CONFIRMATIONS = 6
 
+/**
+ * Whether a cached tip read at `at` is fresh. One dated ahead of the clock
+ * was read while the clock ran fast (or written by someone else: the cache
+ * is plain storage), and how old it is can't be told. Counted as fresh, it
+ * stood until the clock caught up with it, a year if the clock had been a
+ * year fast, and confirmation counts stood still all that time (audit
+ * 2026-12-16, r2storage-4).
+ */
+function tipFresh(at: unknown): boolean {
+  if (typeof at !== 'number' || !Number.isFinite(at)) return false
+  const age = Date.now() - at
+  return age >= 0 && age < TIP_FRESH_MS
+}
+
 async function resolveTipHeight(chain: string, client: FailoverClient, session: number): Promise<number> {
   const cached = readTipCache()[chain]
-  if (cached && typeof cached.h === 'number' && Date.now() - cached.at < TIP_FRESH_MS) {
+  if (cached && typeof cached.h === 'number' && tipFresh(cached.at)) {
     return cached.h
   }
   try {
@@ -452,6 +466,7 @@ export async function scanAccount(
   const utxos: AccountUtxo[] = []
   const rawByTxid = new Map<string, RawTxInfo>()
   let utxosIncomplete = false
+  let historyIncomplete = false
   await runPool(usedAddrs, concurrency, async (a) => {
     // The two per-address reads are independent; esplora chains fetch them
     // together, DOGE (concurrency 1) keeps them serial for the budget.
@@ -471,6 +486,10 @@ export async function scanAccount(
         for (const t of txs) if (!rawByTxid.has(t.txid)) rawByTxid.set(t.txid, t)
       } catch {
         // History is non-critical; a missing address's txs only trims the list.
+        // Said so: the received-coin alert reads a send of the account's own
+        // missing from the list as one that left the network (final review
+        // 2026-12-16), which a list cut short can't tell.
+        historyIncomplete = true
       }
     }
     if (concurrency === 1) {
@@ -498,6 +517,6 @@ export async function scanAccount(
     txs,
     rawTxs,
     tipHeight: tip,
-    incomplete: { balance: balanceIncomplete, utxos: utxosIncomplete },
+    incomplete: { balance: balanceIncomplete, utxos: utxosIncomplete, history: historyIncomplete },
   }
 }

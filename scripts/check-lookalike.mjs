@@ -34,7 +34,7 @@ globalThis.localStorage = {
 const { findLookalike, knownAddresses, EVM_FORMAT, LOOKALIKE_MIN, SOL_FORMAT, TRON_FORMAT, UTXO_FORMAT } =
   await import('../src/lib/lookalike.ts')
 const { recordSentTo, sentToAddresses } = await import('../src/lib/sentlog.ts')
-const { unlockSecureStore, lockSecureStore, clearSecureStore } = await import('../src/lib/securestore.ts')
+const { unlockSecureStore, lockSecureStore, clearSecureStore, storeWallet } = await import('../src/lib/securestore.ts')
 
 let failures = 0
 const check = (name, cond, detail = '') => {
@@ -138,17 +138,17 @@ console.log('--- D. normalization and thresholds ---')
 
 console.log('--- E. the send log ---')
 {
-  recordSentTo('sol', PAID)
+  recordSentTo('sol', PAID, storeWallet())
   await new Promise((r) => setTimeout(r, 60))
   check('E locked: nothing is persisted', !store.has('kailah.sec.sentto'))
   await unlockSecureStore('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about')
   check('E unlock starts from what is on disk (nothing yet)', sentToAddresses('sol').length === 0)
-  recordSentTo('sol', PAID)
-  recordSentTo('sol', 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk')
-  recordSentTo('sol', PAID)
-  recordSentTo('btc', 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq')
+  recordSentTo('sol', PAID, storeWallet())
+  recordSentTo('sol', 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk', storeWallet())
+  recordSentTo('sol', PAID, storeWallet())
+  recordSentTo('btc', 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', storeWallet())
   check('E per chain, deduplicated, most recent last', sentToAddresses('sol').join() === ['HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk', PAID].join() && sentToAddresses('btc').length === 1 && sentToAddresses('tron').length === 0)
-  for (let i = 0; i < 600; i++) recordSentTo('cap', `addr${i}`)
+  for (let i = 0; i < 600; i++) recordSentTo('cap', `addr${i}`, storeWallet())
   check('E capped at 500 per chain, keeping the newest', sentToAddresses('cap').length === 500 && sentToAddresses('cap').at(-1) === 'addr599' && !sentToAddresses('cap').includes('addr50'))
   await new Promise((r) => setTimeout(r, 60))
   const blob = store.get('kailah.sec.sentto')

@@ -1,18 +1,23 @@
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
 import type { HardwareAccountRecord, NetMode } from '../lib/types'
-import { CHAINS } from '../lib/networks'
+import { CHAINS, chainsForMode } from '../lib/networks'
 import { NETWORK_LABELS, PRACTICE_TWINS, REAL_NETWORKS, type RealNetworkId } from '../lib/netprefs'
 import { shortAddress } from '../lib/format'
-import { csvExportHint } from '../lib/csvexport'
+import { csvExportHint, csvExportScope } from '../lib/csvexport'
 import { unlockVault } from '../lib/vault'
 import Modal from './Modal'
 import WordGrid from './WordGrid'
 import EraseForm from './EraseForm'
 import ModeToggle from './ModeToggle'
 import { biometricErrorMessage } from '../lib/biometric'
+import { notificationNote } from '../lib/notify'
 import { IconBack, IconBell, IconContacts, IconDownload, IconFaceId, IconLock, IconShield, IconWarning, Spinner } from './Icons'
 import { contactNetwork } from '../lib/contacts'
 import { useAllContacts } from './useContacts'
+// The fees section states each rate from its own constant: fees.ts and
+// xswapcfg.ts import no engine, so nothing heavier joins the App chunk.
+import { feePercent, SWAP_FEE_BPS } from '../lib/fees'
+import { xswapOn, XSWAP_FEE_BPS } from '../lib/xswapcfg'
 
 import ChunkBoundary, { ChunkFailed } from './ChunkBoundary'
 
@@ -40,6 +45,8 @@ interface SettingsModalProps {
   onExportCsv: () => void
   /** names of the networks the export covers (shown, this mode, with history); empty disables it */
   csvNetworks: string[]
+  /** the networks handleExportCsv reads (shown, and this mode's Ledger accounts), with history or not */
+  csvCovers: string[]
   /** Ledger accounts on this wallet (all modes) */
   hwRecords: HardwareAccountRecord[]
   onAddHardware: () => void
@@ -73,6 +80,9 @@ type View = 'main' | 'reveal' | 'erase' | 'contacts'
 
 const REVEAL_SECONDS = 60
 
+/** "1 second", "52 seconds" */
+const seconds = (n: number) => `${n} ${n === 1 ? 'second' : 'seconds'}`
+
 export default function SettingsModal({
   mode,
   onRequestModeChange,
@@ -88,6 +98,7 @@ export default function SettingsModal({
   onToggleNotify,
   onExportCsv,
   csvNetworks,
+  csvCovers,
   hwRecords,
   onAddHardware,
   onRemoveHardware,
@@ -100,6 +111,10 @@ export default function SettingsModal({
 }: SettingsModalProps) {
   const [view, setView] = useState<View>('main')
   const practice = mode === 'practice'
+  // what the CSV file can hold at all: this mode's Bitcoin-family networks (0x,
+  // Solana and TRON activity isn't exported); csvCovers, from App, is what
+  // handleExportCsv reads of them: the shown ones and the Ledger accounts
+  const csvAll = chainsForMode(mode).map((c) => c.name)
   const contactCount = useAllContacts().filter((c) => contactNetwork(c.chain)?.practice === practice).length
   // removing takes a second tap on the same row
   const [armedRemove, setArmedRemove] = useState<string | null>(null)
@@ -168,12 +183,18 @@ export default function SettingsModal({
   const [phrase, setPhrase] = useState<string | null>(null)
   const [phraseShown, setPhraseShown] = useState(false)
   const [secondsLeft, setSecondsLeft] = useState(REVEAL_SECONDS)
+  // What a screen reader is told, twice at most: when the words show, and
+  // once when ten seconds or fewer are left. The countdown on screen changes
+  // every second and is no live region: read out each second, it talked
+  // over every word being written down (audit 2026-12-16).
+  const [revealNote, setRevealNote] = useState('')
 
   const hidePhrase = () => {
     setPhrase(null)
     setPhraseShown(false)
     setRevealPassword('')
     setSecondsLeft(REVEAL_SECONDS)
+    setRevealNote('')
   }
 
   // auto-hide countdown once the phrase is on screen
@@ -181,14 +202,20 @@ export default function SettingsModal({
     if (phrase === null) return
     setSecondsLeft(REVEAL_SECONDS)
     const started = Date.now()
+    let warned = false
     const iv = window.setInterval(() => {
       const left = REVEAL_SECONDS - Math.floor((Date.now() - started) / 1000)
       if (left <= 0) {
         setPhrase(null)
         setPhraseShown(false)
         setRevealPassword('')
+        setRevealNote('')
       } else {
         setSecondsLeft(left)
+        if (left <= 10 && !warned) {
+          warned = true
+          setRevealNote(`The words hide in ${seconds(left)}.`)
+        }
       }
     }, 1000)
     return () => window.clearInterval(iv)
@@ -343,7 +370,7 @@ export default function SettingsModal({
               Hidden networks aren&rsquo;t checked at all: no balance lookups, no payment alerts,
               and they&rsquo;re left out of your total. Coins sent to a hidden network are safe
               on-chain but stay hidden until you show it again here. Hiding never moves or deletes
-              anything — your 12 words still control every network.
+              anything — your recovery phrase still controls every network.
             </p>
             <p className="text-tertiary">
               Practice mode shows the test network of each one shown here ({PRACTICE_CAPABLE} have
@@ -398,7 +425,7 @@ export default function SettingsModal({
             </button>
             <p className="text-tertiary">
               Coins on a Ledger are controlled by the Ledger&rsquo;s own recovery phrase, not by this
-              wallet&rsquo;s 12 words. This wallet keeps only the account&rsquo;s public key, so
+              wallet&rsquo;s. This wallet keeps only the account&rsquo;s public key, so
               removing an account here never touches the device or its coins.
             </p>
           </section>
@@ -414,19 +441,19 @@ export default function SettingsModal({
             >
               <span className="settings-row-with-icon">
                 <IconBell size={16} />
-                Payment alerts
+                System notifications
               </span>
               <span className="settings-row-hint">{notifyEnabled ? 'On' : 'Off'}</span>
             </button>
-            {notifyEnabled && notifyPermission !== 'granted' && (
-              <p className="text-tertiary">
-                System notifications are blocked for this site, so alerts will only appear inside
-                the app. Allow notifications in your browser settings to get them on your lock
-                screen.
-              </p>
+            {notifyEnabled && notificationNote(notifyPermission) !== null && (
+              <p className="text-tertiary">{notificationNote(notifyPermission)}</p>
             )}
+            {/* this row never silenced the in-app messages, yet it was named
+                "Payment alerts" (audit 2026-12-16, r2journeys-7) */}
             <p className="text-tertiary">
-              Alerts fire while the wallet is open — it has no server watching your addresses.
+              &ldquo;Received&rdquo; messages show inside the wallet whether this is on or off; this
+              adds a notification from your device, with no amount. Both come only while the wallet
+              is open — it has no server watching your addresses.
             </p>
           </section>
 
@@ -443,9 +470,10 @@ export default function SettingsModal({
                 Export transactions (CSV)
               </span>
               <span className="settings-row-hint">
-                {csvExportHint(csvNetworks)}
+                {csvExportHint(csvNetworks, csvCovers, csvAll)}
               </span>
             </button>
+            <p className="text-tertiary">{csvExportScope(csvCovers, csvAll)}</p>
           </section>
 
           <section className="settings-section">
@@ -476,11 +504,37 @@ export default function SettingsModal({
           </section>
 
           <section className="settings-section">
+            <h3 className="settings-heading">Fees</h3>
+            <p className="text-tertiary">
+              Sending, receiving, staking and holding carry no Kailah fee. Each network charges
+              its own fee for a transaction, shown before you confirm.
+            </p>
+            <p className="text-tertiary">
+              Swaps carry a Kailah fee, shown on the form and the review before you confirm:{' '}
+              {feePercent(SWAP_FEE_BPS)} on a swap between SOL and USDC, paid in USDC to the
+              developer&rsquo;s fee account
+              {xswapOn() ? (
+                <>
+                  ; {feePercent(XSWAP_FEE_BPS)} on a swap from Bitcoin, Dogecoin or Litecoin,
+                  collected by THORChain, the swap network
+                </>
+              ) : null}
+              .
+            </p>
+            <p className="text-tertiary">
+              On the Buy screens, the exchanges tagged &ldquo;Invite link&rdquo; are the
+              developer&rsquo;s referral links: a new account made through one earns the developer a
+              referral reward.
+            </p>
+          </section>
+
+          <section className="settings-section">
             <h3 className="settings-heading">About</h3>
             <p className="text-tertiary">
-              Kailah Wallet is a self-custody hobby build: keys are generated and stored only on
-              this device, encrypted with your password. Standard HD accounts with fresh addresses
-              per chain, no servers of its own. Keep amounts small and your phrase on paper.
+              Kailah Wallet is a self-custody wallet maintained by one person. Your keys are
+              generated and stored only on this device, encrypted with your password. Standard HD
+              accounts with fresh addresses per chain, no servers of its own. Keep amounts small
+              and your phrase on paper.
             </p>
           </section>
         </div>
@@ -503,7 +557,7 @@ export default function SettingsModal({
           {phrase === null ? (
             <form className="stack" onSubmit={handleReveal} noValidate>
               <p className="text-secondary">
-                Enter your password to reveal the 12 words that control this wallet.
+                Enter your password to reveal the recovery phrase that controls this wallet.
               </p>
               <label className="field">
                 <span className="field-label">Password</span>
@@ -541,10 +595,14 @@ export default function SettingsModal({
               <WordGrid
                 words={phrase.split(' ')}
                 revealed={phraseShown}
-                onReveal={() => setPhraseShown(true)}
+                onReveal={() => {
+                  setPhraseShown(true)
+                  setRevealNote(`The words are showing. They hide automatically in ${seconds(secondsLeft)}.`)
+                }}
               />
-              <p className="text-tertiary" aria-live="polite">
-                Hides automatically in {secondsLeft}s.
+              <p className="text-tertiary">Hides automatically in {secondsLeft}s.</p>
+              <p className="sr-only" role="status">
+                {revealNote}
               </p>
               <button type="button" className="btn btn-secondary" onClick={hidePhrase}>
                 Hide now

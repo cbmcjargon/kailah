@@ -232,7 +232,8 @@ checkParse('surrounding whitespace trimmed', `  ${BTC_ADDR}\n`, CHAINS.btc, BTC_
   const solSend = readFileSync(new URL('../src/components/SolSendModal.tsx', import.meta.url), 'utf8')
   check('bip21: the send forms let a code\'s amount replace MAX and clear an unreadable one',
     /if \(scanned\.amount !== undefined\) \{\n\s+setSendMax\(false\)/.test(send) && /scanned\.amountUnreadable === true\) \{\n\s+setSendMax\(false\)\n\s+setAmountStr\(''\)/.test(send) &&
-    /if \(r\.amount !== undefined\) \{\n\s+setSendMax\(false\)/.test(solSend))
+    // the Solana form's amount from a request is `units` since 2026-12-16 (SOL's or USDC's, whichever it names)
+    /if \(units !== undefined\) \{\n\s+setSendMax\(false\)/.test(solSend))
 }
 
 // --- Solana Pay (src/lib/sol.ts parseSolScanned): reference and memo are

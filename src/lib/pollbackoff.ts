@@ -46,3 +46,26 @@ export const REFRESH_MAX_MS = 180_000
 export function pollMayStart(startedAt: number | undefined, now: number): boolean {
   return startedAt === undefined || now - startedAt >= REFRESH_MAX_MS
 }
+
+/** A scan that missed some coins or some history is scanned in full again this often, not on every poll. */
+export const PARTIAL_RESCAN_MS = 10 * 60 * 1000
+
+/**
+ * Whether a background poll of a UTXO account should scan in full rather
+ * than quick-check against what is shown. A quick pass that finds the
+ * balance unchanged hands the shown scan back as it is, missing coins and
+ * all (review 2026-10-28), and missing history too: then the "Received"
+ * alert, which no short list may move, waited for the balance to move
+ * (review of round 2, 2026-12-16). A real scan, never a restored snapshot,
+ * gets one every PARTIAL_RESCAN_MS. Dogecoin stays quick whatever this says
+ * (the caller's budgetChain: BlockCypher's hourly budget).
+ */
+export function partialRescanDue(
+  shown: { snapshot?: true; incomplete?: { utxos: boolean; history?: boolean } } | undefined,
+  lastFullScanAt: number | undefined,
+  now: number,
+): boolean {
+  if (shown === undefined || shown.snapshot === true) return false
+  if (shown.incomplete?.utxos !== true && shown.incomplete?.history !== true) return false
+  return now - (lastFullScanAt ?? 0) >= PARTIAL_RESCAN_MS
+}

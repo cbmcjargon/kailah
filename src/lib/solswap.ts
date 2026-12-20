@@ -51,6 +51,8 @@ import {
 } from './sol'
 import { MAX_STAKE_ACCOUNTS, stakeAccountAddress } from './solstake'
 import { recordPending, type PendingSol } from './pending'
+import { SWAP_FEE_BPS } from './fees'
+import { priceFresh, type PriceStamp } from './pricestamp'
 
 export type SwapDirection = 'sol-to-usdc' | 'usdc-to-sol'
 
@@ -59,12 +61,11 @@ const JUP_BASE = 'https://api.jup.ag/swap/v2'
 /** 0.5% — shown on the review screen, enforced on-chain by the route. */
 export const SWAP_SLIPPAGE_BPS = 50
 /**
- * Kailah's swap fee: 0.5%, paid in USDC to the developer and shown on the form
- * and the review screen. Jupiter takes it inside the swap (from the USDC
- * output when selling SOL, from the USDC input when buying SOL) and charges
- * no fee of its own on /build.
+ * Kailah's swap fee, 0.5%, is SWAP_FEE_BPS in fees.ts (defined there so that
+ * Settings can state it without loading this engine) and enforced here: the
+ * gate refuses any route that doesn't pay exactly that into SWAP_FEE_ACCOUNT.
  */
-export const SWAP_FEE_BPS = 50
+export { SWAP_FEE_BPS }
 /** The developer's fee wallet and its USDC token account (checked on-chain 2026-10-25). */
 export const SWAP_FEE_WALLET = 'BpmzmuZieAHqCm8s183T9c397K46YqsEQKbyyNo4Wo8b'
 export const SWAP_FEE_ACCOUNT = 'F5VXwGCmbct91xohG4CTqiXg25d23zYNQav1pB5eH2oF'
@@ -139,7 +140,11 @@ export interface SwapQuote {
 async function jupFetch(url: string, init?: RequestInit): Promise<unknown> {
   let res: Response
   try {
-    res = await fetch(url, init)
+    // The browser keeps no copy: a route's URL names the wallet's address
+    // (taker=), and its own cache, on disk in the clear, outlasts a lock and
+    // an erase (audit 2026-12-16, r2storage-1). After the spread, so nothing
+    // undoes it.
+    res = await fetch(url, { ...init, cache: 'no-store' })
   } catch {
     throw new Error(FRIENDLY_NET)
   }
@@ -279,6 +284,24 @@ export interface MarketGap {
 
 /** A gap above this asks the user to confirm before continuing (audit 2026-10-26, M8). */
 export const MARKET_GAP_WARN_PCT = 3
+
+/**
+ * The market check takes a price only while the wallet's price feed gave it
+ * in the last two minutes: App asks once a minute and stamps each price it
+ * is given (pricestamp.ts), which may be a read from the feed's one-minute
+ * cache. An older price could pass a bad quote, or flag every fair one, once
+ * the market has moved (audit 2026-12-16, engines-6).
+ */
+export const SWAP_PRICE_MAX_AGE_MS = 120_000
+
+/** A price for the market check: undefined when there is none recent enough (no price, no verdict). */
+export function swapMarketPrice(
+  price: number | undefined,
+  stamp: PriceStamp | undefined,
+  now?: PriceStamp,
+): number | undefined {
+  return price !== undefined && priceFresh(stamp, SWAP_PRICE_MAX_AGE_MS, now) ? price : undefined
+}
 
 /**
  * The quote's output against its input, both priced by the wallet's own
@@ -561,9 +584,15 @@ const TOKEN_IX_INIT3 = 18
 const SYSTEM_IX_TRANSFER = 2
 const ATA_IX_CREATE = 0
 const ATA_IX_CREATE_IDEMPOTENT = 1
-// System-program instructions a swap legitimately uses (wSOL wrap). Assign /
-// AssignWithSeed would hand one of our accounts to another program.
-const ALLOWED_SYSTEM_IX = new Set([0, 2, 3]) // CreateAccount, Transfer, CreateAccountWithSeed
+// System-program instructions a swap legitimately uses: Transfer alone, from
+// us to our own wSOL account (the wrap) or back to us; every recorded route
+// wraps that way. CreateAccount and CreateAccountWithSeed are refused: the
+// second needs only our signature and funds a new account for ANY program,
+// so a hostile build could move SOL out inside the slippage band, where the
+// simulation's floor can't see it (review 2026-12-16, engines-1: 480,000
+// lamports of a 98,533,520 output got through). Assign / AssignWithSeed
+// would hand one of our accounts to another program.
+const ALLOWED_SYSTEM_IX = new Set([SYSTEM_IX_TRANSFER])
 /** Nobody pays more than this to prioritize a swap (0.01 SOL). */
 const MAX_PRIORITY_FEE_LAMPORTS = 10_000_000n
 
@@ -1375,7 +1404,7 @@ export async function broadcastSwap(key: SolKey, prepared: PreparedSwap): Promis
     ts: Date.now(),
     lastValidBlockHeight: prepared.lastValidBlockHeight,
   }
-  recordPending(entry)
+  await recordPending(entry)
   // a lost answer leaves the record marked failed and hands back the signed
   // bytes, so the UI can resend the SAME swap (see SolBroadcastError)
   return submitSolTx(prepared.chain, txid, signed, entry)

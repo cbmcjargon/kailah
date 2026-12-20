@@ -70,8 +70,8 @@ export default function HardwareImportModal({ mode, existing, ownFirstAddress, o
           <p className="text-secondary">
             Your keys never leave the Ledger. This wallet keeps only the account&rsquo;s public key
             (encrypted, like the rest of its data) so it can show balances and prepare payments for
-            the device to sign. The Ledger&rsquo;s own recovery phrase — not this wallet&rsquo;s 12
-            words — backs these coins.
+            the device to sign. The Ledger&rsquo;s own recovery phrase — not this wallet&rsquo;s —
+            backs these coins.
           </p>
 
           {!supported && (

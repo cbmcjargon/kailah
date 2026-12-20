@@ -14,10 +14,14 @@
 //           that lands — audit 2026-10-26, H1). A tx the network reports
 //           as unknown is forgotten only once it is old enough that an
 //           honest node would have shown it (M2); a confirmed one, and every
-//           other attempt at its nonce, is dropped.
+//           other attempt at its nonce, is dropped. An attempt dated more
+//           than that grace ahead of the clock (recorded while it ran fast)
+//           is dated now at the next check (audit 2026-12-16).
 //   Solana: a signature from the last ~90 s that the network does not report
 //           yet could still land (its blockhash is still valid) — refuse to
-//           send again until it is seen or expires.
+//           send again until it is seen or expires. An attempt dated more
+//           than the 5-minute hard limit ahead of the clock is dated now at
+//           the next check (audit 2026-12-16).
 //   TRON:   a transaction is valid until its own expiration (the node sets
 //           ~60 s; the wallet refuses anything over 10 min), and TRON has no
 //           nonce, so a rebuilt send would land beside a first attempt whose
@@ -29,7 +33,12 @@
 //           one the network does not report yet could still land for a long
 //           time; refuse to send again while an attempt from the last 30
 //           minutes is unseen (audit 2026-10-26, M1). A retry of the SAME
-//           bytes is always safe (same txid).
+//           bytes is always safe (same txid). An attempt dated more than 30
+//           minutes ahead of the clock (recorded while it ran fast) is dated
+//           now at the next check (audit 2026-12-16, utxo-3). A swap's
+//           deposit is one of these and is held the same way; its entry is
+//           marked `swap`, and `to` is then the swap network's address, not
+//           a person the user paid (utxosend.ts keeps it out of the send log).
 //
 // After a failed broadcast (bug audit 2026-10-27, BH1). An attempt whose
 // broadcast got no definite answer is marked `failed`. If the network later
@@ -47,8 +56,73 @@
 //
 // Every check re-reads the ledger from storage first: another unlocked
 // window of the wallet may have written to it (bug audit 2026-10-27, BM11).
+//
+// Every write about an entry belongs to the wallet the entry was recorded
+// (or read) under. A broadcast that settles after the user erased the wallet
+// and unlocked another one writes nothing: the next wallet's ledger held the
+// first one's transaction and payee (review 2026-12-09). The same wallet
+// locked and unlocked meanwhile is still the same wallet, and its late
+// "failed" mark lands.
+//
+// Every write reads the ledger again from storage first, then changes and
+// writes it with nothing awaited in between (withFreshSecure). Written from
+// this window's copy alone, a write put back a ledger older than another
+// window's write and erased that window's entries, and their holds with them
+// (review 2026-12-11). The new ciphertext reaches storage a moment after the
+// write (it is encrypted first), so two windows writing in that same moment
+// can still lose one of the two; there is no lock across windows.
+//
+// A send recorded during a review (review 2026-12-11). A send form's
+// in-flight check runs before the scan its transaction is built from, and
+// drops every entry the network shows. A payment another window recorded
+// after that check spends coins the review may spend too, and a later check
+// anywhere can drop its entry before this form's Confirm; on Bitcoin and
+// Litecoin the Confirm's transaction could then replace that payment. So the
+// ledger keeps, per chain and account, the stamp of the newest try recorded
+// (LastTry: recordPending writes it; no check, drop or dismissal clears it).
+// The form takes a gate (ledgerGate) before its check, and its Confirm
+// records under that gate: a stamp the gate didn't see refuses the Confirm
+// (AnotherTryRecorded) before anything is recorded or sent. The gate
+// compares stamps, not clock times, so a clock set back or forward between
+// the two moments neither hides a try nor keeps holding sends back. Stamps
+// are items of their own kind in the same list, so an older build reads past
+// them: it knows four kinds, lists none of these, and ages them out half an
+// hour after their date.
+//
+// A record is on the disk before its bytes go out (review 2026-12-11). The
+// store writes in the background, so recordPending used to return while the
+// record was still being encrypted: a write storage refused (quota full), or
+// one the store dropped because it locked meanwhile, left nothing on disk,
+// and the send went out anyway. recordPending now waits for the write and,
+// if it didn't land, refuses with nothing sent (RecordNotStored, or
+// LOCKED_BEFORE_SEND) and takes the record back out. Two exceptions: the
+// store-locked mode Shell's openCaches falls back to when the store can't
+// open (the ledger lives in memory on purpose, and sends still work), and a
+// record of bytes already on the ledger (a Retry of the same transaction),
+// which that earlier record covers.
+//
+// A window whose ledger write storage refused still reads storage before
+// every decision and write, and puts its own unsaved changes back on top of
+// what it reads (mergeLedger; review 2026-12-11). Kept as it was, its copy
+// hid every send other windows recorded since (its gate and in-flight
+// checks missed them), and its next write that landed erased them. Other
+// windows never saw the stamps it couldn't save, so theirs can be dated at
+// or before one of those (a clock set back, or stamps already ahead of the
+// clock): the merge dates them past it, or they would pass its gates unseen
+// (review 2026-12-14). The new date can reach storage with this window's
+// next write that lands; at most it refuses a review another window already
+// had open, once, with nothing sent, and that form's next Continue passes. A
+// swap's Retry takes a gate too, so one can be refused the same way (xswap.ts).
 
-import { refreshSecure, secureGet, secureSet } from './securestore'
+import {
+  secureGet,
+  securePersisted,
+  secureSet,
+  setSecureMerge,
+  storeSession,
+  storeWallet,
+  withFreshSecure,
+} from './securestore'
 
 interface PendingCommon {
   ts: number
@@ -88,6 +162,8 @@ export interface PendingUtxo extends PendingCommon {
    * audit 2026-10-27, BL47). Older entries have none and hold back all.
    */
   account?: string
+  /** a swap's deposit: no Speed up, and its vault is never a trusted address */
+  swap?: true
 }
 
 /** A recorded attempt that concerns `account` (an entry with no account concerns every one). */
@@ -147,39 +223,332 @@ function retained(p: Pending, now: number): boolean {
   return now - p.ts < ttlOf(p)
 }
 
-function readAll(): Pending[] {
-  const v = secureGet(NAME)
-  return Array.isArray(v) ? (v as Pending[]) : []
+/**
+ * The stamp of the newest try recorded for one chain and account, an item of
+ * its own kind in the ledger's list (see the header). recordPending writes
+ * it, and it is never aged out: a gate compares it however old it is. A try
+ * is stamped with the later of the clock and the chain's newest stamp + 1 ms,
+ * so every try changes what the gates of its chain and account see, whatever
+ * the clock did meanwhile. Only the merge of a window whose write storage
+ * refused can give it a later date (mergeLedger): a try always moves the
+ * stamp, but a stamp that moved isn't always a new try.
+ */
+interface LastTry {
+  kind: 'lasttry'
+  /** the kind of entry the try recorded */
+  of: Pending['kind']
+  chainId: string | number
+  /** absent when the try named no account: it concerns every account */
+  account?: string
+  ts: number
 }
 
-function writeAll(list: Pending[]): void {
+const ENTRY_KINDS: ReadonlySet<unknown> = new Set<Pending['kind']>(['evm', 'sol', 'utxo', 'tron'])
+
+function isEntry(x: unknown): x is Pending {
+  return typeof x === 'object' && x !== null && ENTRY_KINDS.has((x as { kind?: unknown }).kind)
+}
+
+function isLastTry(x: unknown): x is LastTry {
+  return typeof x === 'object' && x !== null && (x as { kind?: unknown }).kind === 'lasttry'
+}
+
+/**
+ * Whether an item stays on the ledger. An entry ages by its own rules; a
+ * stamp never does; an item of a kind this build doesn't know (a newer
+ * build's) is kept as long as an older build keeps one: half an hour from
+ * its date, a day if flagged failed.
+ */
+function retainedItem(x: unknown, now: number): boolean {
+  if (isLastTry(x)) return true
+  if (isEntry(x)) return retained(x, now)
+  const o = (typeof x === 'object' && x !== null ? x : {}) as { ts?: unknown; failed?: unknown }
+  const ts = typeof o.ts === 'number' ? o.ts : Number.NaN
+  return now - ts < (o.failed === true ? FAILED_KEEP_MS : UTXO_TTL_MS)
+}
+
+/** The wallet each entry object was recorded or read under (memory only, never persisted). */
+const walletOf = new WeakMap<Pending, string | null>()
+
+/** Whether a write about `p` still concerns the unlocked wallet. */
+function ours(p: Pending): boolean {
+  const w = walletOf.get(p)
+  return w === undefined || w === storeWallet()
+}
+
+/** Every item on the ledger as this window holds it: entries, stamps, and any a newer build wrote. */
+function readItems(): readonly unknown[] {
+  const v = secureGet(NAME)
+  if (!Array.isArray(v)) return []
+  for (const p of v) if (isEntry(p) && !walletOf.has(p)) walletOf.set(p, storeWallet())
+  return v
+}
+
+function readAll(): Pending[] {
+  return readItems().filter(isEntry)
+}
+
+function writeItems(items: readonly unknown[]): void {
   const now = Date.now()
   secureSet(
     NAME,
-    list.filter((p) => retained(p, now)),
+    items.filter((x) => retainedItem(x, now)),
   )
 }
 
-export function recordPending(p: Pending): void {
-  writeAll([...readAll().filter((q) => !samePending(q, p)), p])
+/**
+ * Which item this is in any copy of the ledger: an entry by its transaction
+ * (as samePending tells them apart), a stamp by what it is about, anything
+ * else (a newer build's) by its whole text.
+ */
+function itemKey(x: unknown): string {
+  if (isEntry(x)) {
+    if (x.kind === 'evm') return JSON.stringify(['evm', x.chainId, x.hash])
+    return JSON.stringify(x.kind === 'sol' ? ['sol', x.signature] : [x.kind, x.txid])
+  }
+  if (isLastTry(x)) return JSON.stringify(['lasttry', x.of, x.chainId, x.account ?? null])
+  return JSON.stringify(['item', x])
 }
 
-export function dropPending(p: Pending): void {
-  writeAll(readAll().filter((q) => !samePending(q, p)))
+/** The newest stamp among `items` for one kind of entry on one chain, whatever its account; -Infinity if there is none. */
+function newestStamp(items: Iterable<unknown>, of: Pending['kind'], chainId: string | number): number {
+  let newest = Number.NEGATIVE_INFINITY
+  for (const q of items) if (isLastTry(q) && q.of === of && q.chainId === chainId && q.ts > newest) newest = q.ts
+  return newest
+}
+
+/**
+ * A fresh copy of the ledger with this window's unsaved changes put back on
+ * top (the securestore merge for a window whose write storage refused).
+ * `base` is what storage held when this window last saw it, `mine` this
+ * window's copy, `fresh` what storage holds now. An item this window added
+ * or changed replaces the fresh copy's, except a stamp another window wrote
+ * since `base`: that one stands, dated past every stamp this window has for
+ * its chain, as recordPending would have dated it had the other window seen
+ * them. So a try another window recorded changes what this window's gates
+ * see, whatever the clocks did. An item this window removed goes, unless
+ * another window changed it meanwhile: its change stands, and the next
+ * check settles the item again. Everything else is as storage has it, other
+ * windows' new items and removals included.
+ */
+export function mergeLedger(base: unknown, mine: unknown, fresh: unknown): unknown[] {
+  const list = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : [])
+  const byKey = (v: unknown) => new Map(list(v).map((x) => [itemKey(x), x]))
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+  const was = byKey(base)
+  const now = byKey(mine)
+  let out = list(fresh).map((x) => {
+    if (!isLastTry(x) || same(was.get(itemKey(x)), x)) return x
+    const newest = newestStamp(now.values(), x.of, x.chainId)
+    return x.ts > newest ? x : { ...x, ts: newest + 1 }
+  })
+  for (const [k, x] of now) {
+    if (was.has(k) && same(was.get(k), x)) continue // unchanged here
+    const i = out.findIndex((q) => itemKey(q) === k)
+    const theirs = i >= 0 ? out[i] : undefined
+    if (isLastTry(x) && isLastTry(theirs) && theirs.ts > x.ts) continue // another window's (above)
+    if (i >= 0) out[i] = x
+    else out.push(x)
+  }
+  for (const [k, x] of was) {
+    if (now.has(k)) continue
+    out = out.filter((q) => !(itemKey(q) === k && same(q, x)))
+  }
+  return out
+}
+
+setSecureMerge(NAME, mergeLedger)
+
+/**
+ * Change the ledger: read it again from storage, then change it and write it
+ * with nothing awaited in between (see the header). `change` returns the new
+ * list, or null to write nothing; if it throws, nothing is written.
+ */
+function update(change: (items: readonly unknown[]) => readonly unknown[] | null): Promise<void> {
+  return withFreshSecure(NAME, () => {
+    const next = change(readItems())
+    if (next !== null) writeItems(next)
+  })
+}
+
+/** What a gate or a stamp is about: one kind of entry, on one chain, for one account (or every one). */
+interface TryKey {
+  of: Pending['kind']
+  chainId: string | number
+  account?: string
+}
+
+function accountOf(p: Pending): string | undefined {
+  return p.kind === 'utxo' ? p.account : undefined
+}
+
+/** The newest stamp that concerns `key` (a stamp with no account concerns every one), or null. */
+function lastTryOf(items: readonly unknown[], key: TryKey): number | null {
+  let newest: number | null = null
+  for (const q of items) {
+    if (!isLastTry(q) || q.of !== key.of || q.chainId !== key.chainId) continue
+    if (key.account !== undefined && q.account !== undefined && q.account !== key.account) continue
+    if (newest === null || q.ts > newest) newest = q.ts
+  }
+  return newest
+}
+
+/**
+ * Where a send form's in-flight check began: the newest try on record for
+ * its chain and account, read from storage before the check (ledgerGate).
+ * The form hands it to its Confirm's recordPending, which refuses the try if
+ * another has been recorded since. A handle: a try recorded under it moves
+ * it past that try, so a form's own earlier try never refuses its next one.
+ * A later try of bytes the ledger already holds is never refused (see
+ * recordPending), and moves the gate too.
+ */
+export interface LedgerGate extends Readonly<TryKey> {
+  last: number | null
+}
+
+/** Take a send form's gate, just before its in-flight check (see LedgerGate). */
+export function ledgerGate(of: Pending['kind'], chainId: string | number, account?: string): Promise<LedgerGate> {
+  const key: TryKey = { of, chainId, ...(account !== undefined && { account }) }
+  return withFreshSecure(NAME, () => ({ ...key, last: lastTryOf(readItems(), key) }))
+}
+
+/**
+ * A try refused before its bytes went out, with its record taken back: a
+ * form shows it as "Not sent" and goes back to the start of its review
+ * (Continue checks again), never to a Retry of the same try. Of bytes the
+ * form had already handed out with no clear answer (a Retry whose record
+ * is gone), its words claim nothing of that earlier try, which may be out
+ * (Speed up's AGAIN_REFUSED, and the send form's since audit 2026-12-16).
+ */
+export class NotSent extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'NotSent'
+  }
+}
+
+/**
+ * A Confirm refused because a try its form's gate didn't see is on record
+ * for the same chain and account. Nothing was recorded or sent. The words
+ * say no more than the record does: when the other send began is unknown.
+ */
+export class AnotherTryRecorded extends NotSent {
+  constructor(of?: Pending['kind']) {
+    super(
+      of === 'evm'
+        ? "This payment wasn't sent: the wallet has recorded another send from this account that this payment wasn't checked against, and the two could take the same place in line on the network, so only one would go through. Go back and continue again, and the wallet will check that send first."
+        : "This payment wasn't sent: the wallet has recorded another send from this account that this payment wasn't checked against, and the two could spend the same coins, so only one would go through. Go back and continue again, and the wallet will check that send first.",
+    )
+    this.name = 'AnotherTryRecorded'
+  }
+}
+
+/**
+ * A try refused because its record didn't reach storage (the browser
+ * refused the write): without it, a send whose answer got lost could be
+ * paid again from another window or after a reload. Nothing was sent.
+ */
+export class RecordNotStored extends NotSent {
+  constructor() {
+    super(
+      "This wasn't sent: the wallet couldn't save its record of it on this device (the browser refused to store it). That record is what keeps a send whose answer gets lost from being paid twice, so nothing was sent this time. Try again in a moment.",
+    )
+    this.name = 'RecordNotStored'
+  }
+}
+
+/** Why a send was refused because the store locked (or another wallet unlocked) while its record was being read or stored. */
+export const LOCKED_BEFORE_SEND = 'The wallet was locked before this went out, so nothing was sent.'
+
+/**
+ * Record an attempt, before it goes out, and stamp it as its chain's and
+ * account's newest try. With `gate` (a form's try: its first, or the send
+ * form's Retry): refused with AnotherTryRecorded, before anything is
+ * written, if a try the gate didn't see is on record. Not so when the
+ * ledger already holds this very try (the same bytes): that is a later try
+ * of something already handed out, which spends nothing its first try
+ * didn't, and every send recorded since passed an in-flight check that saw
+ * its record. Refusing it blocked a safe retry and said "wasn't sent" of a
+ * try that may be out (Speed up's Back, then Replace at the same fee;
+ * review 2026-12-11). Once its record is gone (it landed and was
+ * dismissed, or aged out unseen), the gate refuses it again: a send
+ * recorded since may spend its coins, and on Bitcoin and Litecoin the try
+ * could replace it (the send form's Retry, audit 2026-12-16, utxo-1).
+ * Throws, too, if the store was locked or another wallet unlocked while the
+ * ledger was being read: nothing is recorded, so nothing may be sent.
+ *
+ * Returns once the record is on the disk (see the header): if its write
+ * didn't land, the record is taken back out and the try refused
+ * (RecordNotStored; LOCKED_BEFORE_SEND if the store locked meanwhile). Not
+ * in the store-locked mode (no wallet unlocked when this began: the ledger
+ * is memory-only on purpose), and not for bytes already on record.
+ */
+export async function recordPending(p: Pending, opts: { gate?: LedgerGate } = {}): Promise<void> {
+  if (!ours(p)) return
+  const wallet = storeWallet()
+  const session = storeSession()
+  const { gate } = opts
+  let existed = false
+  await update((items) => {
+    if (storeWallet() !== wallet) throw new NotSent(LOCKED_BEFORE_SEND)
+    // this very try (the same bytes) already on record: a later try of it
+    existed = items.some((q) => isEntry(q) && samePending(q, p))
+    if (gate !== undefined) {
+      if (gate.of !== p.kind || gate.chainId !== p.chainId || gate.account !== accountOf(p)) {
+        throw new NotSent('This send was checked for another network or account than the one it pays from, so nothing was sent.')
+      }
+      // no stamp now is no refusal: an older build ages stamps out after half an hour
+      const last = lastTryOf(items, gate)
+      if (!existed && last !== null && last !== gate.last) throw new AnotherTryRecorded(gate.of)
+    }
+    walletOf.set(p, wallet)
+    const account = accountOf(p)
+    const stamp: LastTry = {
+      kind: 'lasttry',
+      of: p.kind,
+      chainId: p.chainId,
+      ...(account !== undefined && { account }),
+      ts: Math.max(Date.now(), newestStamp(items, p.kind, p.chainId) + 1),
+    }
+    const next = [
+      ...items.filter(
+        (q) =>
+          !(isEntry(q) && samePending(q, p)) &&
+          !(isLastTry(q) && q.of === stamp.of && q.chainId === stamp.chainId && q.account === stamp.account),
+      ),
+      p,
+      stamp,
+    ]
+    if (gate !== undefined) gate.last = lastTryOf(next, gate)
+    return next
+  })
+  if (wallet === null || existed) return
+  const stored = await securePersisted(NAME)
+  if (storeSession() !== session || storeWallet() !== wallet) throw new NotSent(LOCKED_BEFORE_SEND)
+  if (stored) return
+  // Nothing goes out, so nothing may hold sends back: the record comes out
+  // again (its stamp stays; one more stamp refuses at most a review that
+  // began before it, which then checks again).
+  await dropPending(p).catch(() => undefined)
+  throw new RecordNotStored()
+}
+
+export async function dropPending(p: Pending): Promise<void> {
+  await update((items) => (ours(p) ? items.filter((q) => !(isEntry(q) && samePending(q, p))) : null))
 }
 
 /**
  * The broadcast of `p` got no definite answer: keep it, flagged, so that if
  * the network shows it later the next send says so instead of paying again.
  */
-export function markPendingFailed(p: Pending): void {
-  const all = readAll()
-  const found = all.some((q) => samePending(q, p))
-  writeAll(
-    found
-      ? all.map((q) => (samePending(q, p) ? ({ ...q, failed: true } as Pending) : q))
-      : [...all, { ...p, failed: true } as Pending],
-  )
+export async function markPendingFailed(p: Pending): Promise<void> {
+  await update((items) => {
+    if (!ours(p)) return null
+    const found = items.some((q) => isEntry(q) && samePending(q, p))
+    return found
+      ? items.map((q) => (isEntry(q) && samePending(q, p) ? ({ ...q, failed: true } as Pending) : q))
+      : [...items, { ...p, failed: true } as Pending]
+  })
 }
 
 /**
@@ -188,14 +557,15 @@ export function markPendingFailed(p: Pending): void {
  * without a word). Left `failed`, the next send said it "went through after
  * all" (review 2026-10-28).
  */
-export function markPendingSent(p: Pending): void {
-  writeAll(
-    readAll().map((q) => {
-      if (!samePending(q, p) || q.failed !== true) return q
+export async function markPendingSent(p: Pending): Promise<void> {
+  await update((items) => {
+    if (!ours(p)) return null
+    return items.map((q) => {
+      if (!isEntry(q) || !samePending(q, p) || q.failed !== true) return q
       const { failed: _failed, ...rest } = q
       return rest as Pending
-    }),
-  )
+    })
+  })
 }
 
 function samePending(a: Pending, b: Pending): boolean {
@@ -242,29 +612,33 @@ export interface InFlightBlock<P extends Pending> {
   reason: 'pending' | 'unreachable' | 'mined' | 'reverted' | 'landed'
 }
 
+/** How a landed attempt's notice ends unless the form says otherwise: true of a send form after a send. */
+const PAY_TWICE = 'Sending again would pay a second time — only do that if you mean to make another payment.'
+
 /**
  * An earlier attempt whose broadcast had failed went through after all.
  * Thrown by every prepare; the send forms offer "Send again anyway", which
- * dismisses it (dismissLanded) and prepares again.
+ * dismisses it (dismissLanded) and prepares again. `after` is the notice's
+ * last sentence, what going on would do: by default that a new send would
+ * pay a second time. A form whose next step repeats no payment says what it
+ * does instead (xswapwords.ts landedAfter: the swap screen, and a send form
+ * after a swap; audit 2026-12-16, screens-7).
  */
 export class EarlierSendLanded extends Error {
   readonly entry: Pending
-  constructor(entry: Pending, what: string) {
-    super(
-      `${what} went through after all, although its broadcast reported an error. Sending again would pay a second time — only do that if you mean to make another payment.`,
-    )
+  constructor(entry: Pending, what: string, after: string = PAY_TWICE) {
+    super(`${what} went through after all, although its broadcast reported an error. ${after}`)
     this.name = 'EarlierSendLanded'
     this.entry = entry
   }
 }
 
 /** The user has seen that a failed attempt landed and wants to send again: forget it (and, for EVM, its nonce's other attempts). */
-export function dismissLanded(p: Pending): void {
-  if (p.kind === 'evm') {
-    writeAll(readAll().filter((q) => !(q.kind === 'evm' && q.chainId === p.chainId && q.nonce === p.nonce)))
-    return
-  }
-  dropPending(p)
+export async function dismissLanded(p: Pending): Promise<void> {
+  if (p.kind !== 'evm') return dropPending(p)
+  await update((items) =>
+    ours(p) ? items.filter((q) => !(isEntry(q) && q.kind === 'evm' && q.chainId === p.chainId && q.nonce === p.nonce)) : null,
+  )
 }
 
 /**
@@ -276,7 +650,8 @@ export function dismissLanded(p: Pending): void {
  * only once it is older than EVM_UNKNOWN_GRACE_MS; younger, it blocks like a
  * pending one (a node that took it would show it, so "unknown" may be a
  * lying or lagging node). Not being able to ask blocks too: "couldn't check"
- * is never "safe to send".
+ * is never "safe to send". An attempt dated more than the grace ahead of the
+ * clock is dated now first (redateAhead).
  *
  * A same-nonce retry (`reuseNonce`) is not blocked by the attempts it
  * replaces — unless one of them has mined or reverted, which is reported so
@@ -287,10 +662,11 @@ export async function evmInFlightBlock(
   reuseNonce: number | undefined,
   status: (hash: string) => Promise<EvmAttemptStatus>,
 ): Promise<InFlightBlock<PendingEvm> | null> {
-  await refreshSecure(NAME)
+  await redateAhead('evm', chainId, EVM_UNKNOWN_GRACE_MS)
+  const entries = await withFreshSecure(NAME, () => pendingEvm(chainId))
   const now = Date.now()
   const byNonce = new Map<number, PendingEvm[]>()
-  for (const p of pendingEvm(chainId)) byNonce.set(p.nonce, [...(byNonce.get(p.nonce) ?? []), p])
+  for (const p of entries) byNonce.set(p.nonce, [...(byNonce.get(p.nonce) ?? []), p])
   for (const [nonce, attempts] of byNonce) {
     const resolved: { p: PendingEvm; s: EvmAttemptStatus }[] = []
     for (const p of attempts) {
@@ -300,18 +676,18 @@ export async function evmInFlightBlock(
     const settled = mined ?? resolved.find((r) => r.s === 'reverted')
     if (settled !== undefined) {
       if (reuseNonce === nonce) {
-        for (const r of resolved) dropPending(r.p)
+        for (const r of resolved) await dropPending(r.p)
         return { entry: settled.p, reason: settled.s === 'mined' ? 'mined' : 'reverted' }
       }
       if (mined !== undefined && mined.p.failed === true) return { entry: mined.p, reason: 'landed' }
-      for (const r of resolved) dropPending(r.p)
+      for (const r of resolved) await dropPending(r.p)
       continue
     }
     if (reuseNonce === nonce) continue // the retry replaces these; they stay recorded until settled
     for (const r of resolved) {
       if (r.s === 'unknown-to-network') {
         if (now - r.p.ts >= EVM_UNKNOWN_GRACE_MS) {
-          dropPending(r.p)
+          await dropPending(r.p)
           continue
         }
         return { entry: r.p, reason: 'pending' }
@@ -378,7 +754,7 @@ async function seenBlock<P extends Pending>(
   for (const p of entries) {
     const inWindow = blocking(p)
     if (!inWindow && p.failed !== true) {
-      dropPending(p)
+      await dropPending(p)
       continue
     }
     let wasSeen: boolean
@@ -392,11 +768,11 @@ async function seenBlock<P extends Pending>(
     }
     if (wasSeen) {
       if (p.failed === true) return { entry: p, reason: 'landed' }
-      dropPending(p)
+      await dropPending(p)
       continue
     }
     if (inWindow) return { entry: p, reason: 'pending' }
-    dropPending(p)
+    await dropPending(p)
   }
   return null
 }
@@ -409,17 +785,18 @@ async function seenBlock<P extends Pending>(
  * (SOL_TTL_MS). A "height" far beyond what the chain could have
  * produced since the attempt is not a block height (a slot, say — publicnode
  * answers getBlockHeight with the slot, bug audit 2026-10-27, BM2) and is
- * treated as unknown.
+ * treated as unknown. An attempt dated more than SOL_TTL_HARD_MS ahead of
+ * the clock is dated now first (redateAhead).
  */
 export async function solInFlightBlock(
   chainId: string,
   seen: (signature: string) => Promise<boolean>,
   blockHeight?: () => Promise<number>,
 ): Promise<InFlightBlock<PendingSol> | null> {
-  await refreshSecure(NAME)
+  await redateAhead('sol', chainId, SOL_TTL_HARD_MS)
+  const entries = await withFreshSecure(NAME, () => pendingSol(chainId))
   const now = Date.now()
   let height: number | null | undefined // undefined: not asked yet; null: couldn't ask
-  const entries = pendingSol(chainId)
   const inWindow = new Map<string, boolean>()
   for (const p of entries) {
     const age = now - p.ts
@@ -444,23 +821,54 @@ export async function tronInFlightBlock(
   chainId: string,
   seen: (txid: string) => Promise<boolean>,
 ): Promise<InFlightBlock<PendingTron> | null> {
-  await refreshSecure(NAME)
+  const entries = await withFreshSecure(NAME, () => pendingTron(chainId))
   const now = Date.now()
-  return seenBlock(pendingTron(chainId), (p) => p.txid, seen, (p) => now < (p.holdUntil ?? p.expiration))
+  return seenBlock(entries, (p) => p.txid, seen, (p) => now < (p.holdUntil ?? p.expiration))
+}
+
+/**
+ * Before a check of a chain's attempts (audit 2026-12-16): an entry dated
+ * more than `window` ahead of this device's clock was recorded while the
+ * clock ran fast, and the clock has since been set right. Its age read as
+ * below zero, so it held the next send until the clock caught up (a week
+ * fast, a week on hold, with nothing to dismiss), and it stayed on the
+ * ledger as long:
+ *   UTXO (utxo-3): "from the last half hour" (UTXO_TTL_MS) held every send
+ *     on its account, and Speed up;
+ *   Solana: neither the hard limit (SOL_TTL_HARD_MS) nor the chain's height
+ *     ended the hold, as a height read against an age below zero looked
+ *     like no block height at all and was set aside;
+ *   EVM: an attempt the network has never seen stayed younger than its
+ *     grace (EVM_UNKNOWN_GRACE_MS), and read as still waiting.
+ * Its true age can't be below zero, so it is dated now and written back: it
+ * holds one window more at most, and nothing is dropped unseen. An entry
+ * less than a window ahead keeps its date, and stamps keep theirs (gates
+ * compare them, never the clock).
+ */
+async function redateAhead(of: 'utxo' | 'sol' | 'evm', chainId: string | number, window: number): Promise<void> {
+  await update((items) => {
+    const now = Date.now()
+    const ahead = (q: unknown): q is Pending =>
+      isEntry(q) && q.kind === of && q.chainId === chainId && q.ts - now > window
+    return items.some(ahead) ? items.map((q) => (ahead(q) ? { ...q, ts: now } : q)) : null
+  })
 }
 
 /**
  * Same for the UTXO chains, with the provider's "is this txid known" as the
- * lookup. Holds a send back for at most UTXO_TTL_MS.
+ * lookup. Holds a send back for at most UTXO_TTL_MS from an attempt's date,
+ * once a date more than that ahead of the clock is made now
+ * (redateAhead).
  */
 export async function utxoInFlightBlock(
   chainId: string,
   seen: (txid: string) => Promise<boolean>,
   account?: string,
 ): Promise<InFlightBlock<PendingUtxo> | null> {
-  await refreshSecure(NAME)
+  await redateAhead('utxo', chainId, UTXO_TTL_MS)
+  const entries = await withFreshSecure(NAME, () => pendingUtxo(chainId).filter(forAccount(account)))
   const now = Date.now()
-  return seenBlock(pendingUtxo(chainId).filter(forAccount(account)), (p) => p.txid, seen, (p) => now - p.ts < UTXO_TTL_MS)
+  return seenBlock(entries, (p) => p.txid, seen, (p) => now - p.ts < UTXO_TTL_MS)
 }
 
 /**
@@ -469,7 +877,9 @@ export async function utxoInFlightBlock(
  * doesn't show yet. A scan can't see what such an attempt spends, so a
  * replacement built now could take the same coin and cancel it. Attempts
  * the network shows are in the scan and don't block; nothing is dropped
- * here (the next send's check does that, and reports a landed one).
+ * here (the next send's check does that, and reports a landed one). A date
+ * more than a window ahead of the clock is made now first, as for a send
+ * (redateAhead).
  */
 export async function utxoUnseenBlock(
   chainId: string,
@@ -477,9 +887,10 @@ export async function utxoUnseenBlock(
   replacing: string,
   account?: string,
 ): Promise<InFlightBlock<PendingUtxo> | null> {
-  await refreshSecure(NAME)
+  await redateAhead('utxo', chainId, UTXO_TTL_MS)
+  const entries = await withFreshSecure(NAME, () => pendingUtxo(chainId).filter(forAccount(account)))
   const now = Date.now()
-  for (const p of pendingUtxo(chainId).filter(forAccount(account))) {
+  for (const p of entries) {
     if (p.txid === replacing || now - p.ts >= UTXO_TTL_MS) continue
     let wasSeen: boolean
     try {

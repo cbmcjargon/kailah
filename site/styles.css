@@ -937,6 +937,15 @@ code {
   opacity: 0;
 }
 
+/* main.js shows it while the console animates; .btn's display would beat the attribute */
+.console-pause {
+  margin-top: 10px;
+}
+
+.console-pause[hidden] {
+  display: none;
+}
+
 .console-head {
   display: flex;
   align-items: baseline;
@@ -1608,7 +1617,10 @@ code {
 
 /* ---- scroll reveal ---------------------------------------------------------------------- */
 
-.reveal {
+/* Hidden only under the js class that js-on.js puts on <html> before the page is drawn,
+   so with scripts off or blocked every section shows (until 2026-12-16 everything below
+   the hero stayed invisible). main.js adds is-in as each one scrolls into view. */
+.js .reveal {
   opacity: 0;
   transform: translateY(18px);
   transition:
@@ -1616,7 +1628,7 @@ code {
     transform 700ms var(--ease);
 }
 
-.reveal.is-in {
+.js .reveal.is-in {
   opacity: 1;
   transform: none;
 }
@@ -1783,7 +1795,7 @@ code {
     transition-duration: 0.01ms !important;
   }
 
-  .reveal {
+  .js .reveal {
     opacity: 1;
     transform: none;
   }

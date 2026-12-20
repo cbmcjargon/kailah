@@ -17,12 +17,20 @@
 //      refused; TRX fees for new and existing recipients;
 //      Also (B9-B11): the zero address and the USDT contract are refused,
 //      other contracts flagged; zero-value TRC-20 rows aren't history; a
-//      rate-limited history half keeps its rows; a 429 reads plainly;
+//      rate-limited history half keeps its rows and marks the list partial,
+//      which the dashboard counts as a failed lookup; a 429 reads plainly;
 //   C. typed amounts: a decimal comma works on every form ("0,5"), a number
 //      that reads as a thousands grouping on this device ("1,234" in the US)
 //      or carries two marks is refused, and every amount the wallet fills
 //      in (a scanned request, Max) reads back exactly in every locale;
 //   E. UTXO fee rates from any service are clamped to 1-1,000 sat/vB.
+//   F. Solana staking: when SOL someone sent to the wallet's stake addresses
+//      leaves no slot free, the refusal says so (never "Withdraw a finished
+//      stake" while nothing is staked), and a slot answer that isn't one
+//      entry per slot is a failed read (audit 2026-12-16, engines-2).
+//   G. every symbol a card draws a 7-day sparkline for (as Dashboard hands
+//      them out, and App asks for them) has a price-history source: SOL and
+//      BNB had none (audit 2026-12-16, engines-7).
 const store = new Map()
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -427,6 +435,8 @@ console.log('--- B. TRON balances and fees ---')
   tn.native = 'fail'
   const h2b = await tron.fetchTronHistory(CH, ME, h1)
   check('B11a ...and the other way round: TRX rows survive while USDT is re-read', h2b.map((t) => t.id.slice(0, 2)).sort().join() === 'a1,b1', h2b.map((t) => t.id).join())
+  check('B11e ...and either way the list says it is partial: a new payment in the half that failed can be missing, so the card says some activity couldn\'t load and the next poll reads it again (audit 2026-12-16, engines-3); a list read whole is not partial',
+    h2.partial === true && h2b.partial === true && h1.partial === undefined, `${h2.partial} / ${h2b.partial} / ${h1.partial}`)
   tn.trc20 = 'fail'
   const h3 = await tron.fetchTronHistory(CH, ME, h1).catch((e) => e)
   check('B11b both halves failing is an error (the caller keeps what it had)', h3 instanceof Error)
@@ -492,8 +502,65 @@ console.log('--- B. TRON balances and fees ---')
   check('B12b TRON stake requests are paced with every other TRON request (review 2026-10-28; they went out together)',
     st.length === 2 && st[1].at - st[0].at >= 140, `${st.length} requests, ${st[1]?.at - st[0]?.at} ms apart`)
   tron.tronTuning.gapMs = 0
+
+  // Audit 2026-12-16 (r2money2-2): a phrase restored from another wallet can hold Stake 1.0
+  // and TRX it delegated to another account. The stake screen took voting power from the
+  // account's own Stake 2.0 alone ("Votes cast 9500 / 500"), listed neither kind, and
+  // offered no word on why Unstake couldn't free them. The chain counts both as power
+  // (java-tron getAllTronPower); TRX others delegated to the account (acquired_*) is theirs.
+  {
+    const { createElement } = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const { TronStakePosition } = await import('../src/components/TronStakeModal.tsx')
+    const shown = (view) => renderToStaticMarkup(createElement(TronStakePosition, { stake: view })).replace(/<[^>]+>/g, ' ').replace(/&#x27;|&rsquo;/g, '’').replace(/\s+/g, ' ')
+    const SR = 'TMadeUpRepresentative1111111111111'
+    tn.accounts[ME] = {
+      balance: 1_000_000_000,
+      frozen: [{ frozen_balance: 2_000_000_000, expire_time: 1_660_000_000_000 }],
+      account_resource: {
+        frozen_balance_for_energy: { frozen_balance: 3_000_000_000, expire_time: 1_660_000_000_000 },
+        delegated_frozenV2_balance_for_energy: 4_000_000_000,
+        acquired_delegated_frozenV2_balance_for_energy: 8_000_000_000,
+      },
+      acquired_delegated_frozenV2_balance_for_bandwidth: 7_000_000_000,
+      frozenV2: [{}, { type: 'ENERGY', amount: 500_000_000 }, { type: 'TRON_POWER' }],
+      votes: [{ vote_address: SR, vote_count: 9_500 }],
+    }
+    const view = await tronstake.fetchTronStake(CH, ME).catch((e) => e)
+    check('B16d the stake view takes voting power as the chain counts it: Stake 1.0 (5,000) and TRX delegated to another account (4,000) beside the account\'s own Stake 2.0 (500), so 9,500 votes use all 9,500 and none is spare; only the 500 is offered to Unstake (r2money2-2)',
+      view?.powerTotal === 9_500n && view.powerUsed === 9_500n && view.stakedEnergy === 500_000_000n && view.stakedBandwidth === 0n &&
+        view.legacyStaked === 5_000_000_000n && view.delegatedStaked === 4_000_000_000n && view.powerStaked === 0n,
+      view?.message ?? `power ${view?.powerTotal}, used ${view?.powerUsed}, legacy ${view?.legacyStaked}, delegated ${view?.delegatedStaked}`)
+    const text = view instanceof Error ? '' : shown(view)
+    check('B16e ...and the overview lists each kind as what it is and says another wallet manages it: "Staked (Stake 1.0) 5000 TRX", "Delegated to other accounts 4000 TRX", "Votes cast 9500 / 9500"',
+      /Staked \(Energy\) 500 TRX/.test(text) && /Staked \(Stake 1\.0\) 5000 TRX/.test(text) && /Delegated to other accounts 4000 TRX/.test(text) &&
+        /Votes cast 9500 \/ 9500/.test(text) && /Kailah doesn’t manage Stake 1\.0 and TRX delegated to another account\. Your voting power counts all of it, and it stays yours: use the wallet you staked it with to unstake it or take it back\./.test(text) &&
+        /<TronStakePosition stake=\{stake\} \/>/.test(stakeModal),
+      text.slice(0, 300))
+    // java-tron's three readings of power (getAllTronPower): with a snapshot of nothing
+    // (old_tron_power -1) only stake for voting power alone counts, with one it is the
+    // snapshot plus that stake; and votes past the power counted are never shown as "used / total"
+    tn.accounts[ME] = { balance: 1, old_tron_power: -1, tron_power: { frozen_balance: 300_000_000 }, frozenV2: [{ type: 'TRON_POWER', amount: 200_000_000 }, { amount: 1_000_000_000 }], votes: [{ vote_address: SR, vote_count: 600 }] }
+    const minusOne = await tronstake.fetchTronStake(CH, ME).catch((e) => e)
+    tn.accounts[ME] = { balance: 1, old_tron_power: 700_000_000, frozenV2: [{ type: 'TRON_POWER', amount: 100_000_000 }, { amount: 1_000_000_000 }] }
+    const snapshot = await tronstake.fetchTronStake(CH, ME).catch((e) => e)
+    const over = minusOne instanceof Error ? '' : shown(minusOne)
+    check('B16f ...old_tron_power -1: 300 + 200 TRX staked for voting power alone (500); a snapshot of 700: 700 + 100; 600 votes beside 500 read "Votes cast 600", and both kinds are listed (300 as Stake 1.0, 200 as voting power only) and left to the other wallet',
+      minusOne?.powerTotal === 500n && snapshot?.powerTotal === 800n && minusOne.legacyStaked === 300_000_000n && minusOne.powerStaked === 200_000_000n &&
+        /Votes cast 600 Unclaimed/.test(over) && !/600 \//.test(over) && /Staked \(voting power only\) 200 TRX/.test(over) &&
+        /Kailah doesn’t manage Stake 1\.0 and stake for voting power alone\./.test(over),
+      `${minusOne?.powerTotal ?? minusOne?.message} / ${snapshot?.powerTotal ?? snapshot?.message}; ${over.slice(0, 200)}`)
+    tn.accounts[ME] = { balance: 20_000_000 }
+  }
   check('B11d the dashboard hands the previous rows to the refresh, and the TRON review warns about a contract recipient',
     /fetchTronHistory\(chain, key\.address, prev\.txs\)/.test(app) && /step\.prepared\.recipientIsContract === true/.test(modal))
+  const refreshBody = (name, next) => app.slice(app.indexOf(`const refresh${name} = useCallback`), app.indexOf(next))
+  const tronRefresh = refreshBody('Tron', 'const refreshAll')
+  const solRefresh = refreshBody('Sol', 'const refreshTron = useCallback')
+  check('B11f ...and counts a partial list as a failed lookup, TRON\'s and Solana\'s as EVM\'s (engines-3): a read that kept old rows no longer says it read them all',
+    /const read = await lib\.fetchTronHistory\(chain, key\.address, prev\.txs\)/.test(tronRefresh) && /lookupFailed = read\.partial === true/.test(tronRefresh) && !/lookupFailed = false/.test(tronRefresh) &&
+      /lookupFailed =\s*txsRes\.status === 'rejected' \|\| stakeRes\.status === 'rejected' \|\| txsRes\.value\.partial === true/.test(solRefresh),
+    `${tronRefresh.length} / ${solRefresh.length} chars`)
   key.zero()
 }
 
@@ -537,10 +604,10 @@ console.log('--- C. typed amounts ---')
 
   // the forms: every amount field reads through readTypedAmount, every fill through formatTypedAmount
   const { readFileSync } = await import('node:fs')
-  const forms = ['SendModal', 'EvmSendModal', 'SolSendModal', 'SolSwapModal', 'SolStakeModal', 'TronSendModal', 'TronStakeModal']
+  const forms = ['SendModal', 'EvmSendModal', 'SolSendModal', 'SolSwapModal', 'SolStakeModal', 'TronSendModal', 'TronStakeModal', 'XSwapModal']
   const src = Object.fromEntries(forms.map((f) => [f, readFileSync(new URL(`../src/components/${f}.tsx`, import.meta.url), 'utf8')]))
   const notShared = forms.filter((f) => !/readTypedAmount\(amountStr,/.test(src[f]) || /\\d\*\\\.\?\\d\*/.test(src[f]) || /parseCoinAmount\(amountStr/.test(src[f]))
-  check('C8 all seven amount fields parse through readTypedAmount (no private dot-only parser left)', notShared.length === 0, notShared.join(', '))
+  check('C8 all eight amount fields parse through readTypedAmount (no private dot-only parser left)', notShared.length === 0, notShared.join(', '))
   const fills = forms.flatMap((f) => [...src[f].matchAll(/setAmountStr\(([^)]*\)?)\)/g)].map((m) => [f, m[1]]))
     .filter(([, arg]) => arg !== "''" && arg !== 'e.target.value')
   const badFills = fills.filter(([, arg]) => !arg.startsWith('formatTypedAmount('))
@@ -634,6 +701,53 @@ console.log('--- D. EVM: errors, history, display, alerts ---')
         /onOwnCredit\('TRX', stake\.unclaimedReward \+ ready\)\n    \}\n    settle\(broadcastTronSend/.test(read('components/TronStakeModal.tsx')) &&
         !/ownAction/.test(app + read('components/Dashboard.tsx')))
   }
+  {
+    // r2journeys-7 (audit 2026-12-16): the Settings row named "Payment alerts" turns the device's
+    // notifications on and off, never the "Received" messages inside the wallet (it defaults to Off,
+    // and those are the alert that always works); and its note called every refusal "blocked for this
+    // site", told an iPhone's Safari tab, which has no notifications, to allow them in the browser's
+    // settings, and a prompt merely dismissed "blocked". Settings is rendered here, on each kind of browser.
+    const { createElement } = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const { default: SettingsModal } = await import('../src/components/SettingsModal.tsx')
+    const noop = () => {}
+    const hadNotification = 'Notification' in globalThis
+    const before = globalThis.Notification
+    // the Notifications section's words, as shown, for a browser with this Notification API (or none)
+    const section = (api, notifyEnabled, notifyPermission) => {
+      if (api === undefined) delete globalThis.Notification
+      else globalThis.Notification = api
+      const html = renderToStaticMarkup(createElement(SettingsModal, {
+        mode: 'real', onRequestModeChange: noop, onLock: noop, onErase: noop, onClose: noop,
+        bioAvailable: false, bioEnrolled: false, onEnableBiometric: async () => {}, onDisableBiometric: noop,
+        notifyEnabled, notifyPermission, onToggleNotify: async () => {},
+        onExportCsv: noop, csvNetworks: [], csvCovers: ['Bitcoin'], hwRecords: [], onAddHardware: noop, onRemoveHardware: noop,
+        initialSection: null, shownNetworks: ['btc', 'base'], networksDecided: true, fundedNetworks: [], onSetNetworkShown: noop,
+        contactKnown: () => ({ own: [], counterparties: [] }),
+      }))
+      const at = html.indexOf('>Notifications</h3>')
+      return at < 0 ? 'no Notifications section' : html.slice(at + 1, html.indexOf('</section>', at)).replace(/<[^>]*>/g, ' ').replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim()
+    }
+    const blocked = 'System notifications are blocked for this site'
+    const seen = {
+      off: section({ permission: 'default' }, false, 'default'),
+      safariTab: section(undefined, true, 'denied'), // no Notification API: notify.ts reads it as 'denied'
+      dismissed: section({ permission: 'default' }, true, 'default'),
+      refused: section({ permission: 'denied' }, true, 'denied'),
+      allowed: section({ permission: 'granted' }, true, 'granted'),
+    }
+    if (hadNotification) globalThis.Notification = before
+    else delete globalThis.Notification
+    check('D5g Settings names the row for what it turns on and off, "System notifications", and says the "Received" messages inside the wallet show either way',
+      /^Notifications System notifications Off “Received” messages show inside the wallet whether this is on or off; this adds a notification from your device, with no amount\. Both come only while the wallet is open/.test(seen.off) &&
+        !/Payment alerts/.test(Object.values(seen).join()), seen.off)
+    check('D5h ...and its note while they are on but not shown goes by cause: a browser with no notifications (an iPhone\'s Safari tab) is told to add the wallet to the Home Screen; a prompt only dismissed, that it can be asked again; only a refusal is "blocked"; allowed, no note',
+      /This browser can’t show notifications here\. On iPhone or iPad, add the wallet to your Home Screen first\./.test(seen.safariTab) && !seen.safariTab.includes(blocked) &&
+        /Not allowed yet\. Turn this off and on again to be asked, or allow notifications for this site in your browser’s settings\./.test(seen.dismissed) && !seen.dismissed.includes(blocked) &&
+        seen.refused.includes(`${blocked}, so alerts will only appear inside the app. Allow notifications in your browser settings to get them on your lock screen.`) &&
+        !/Home Screen|Not allowed yet|blocked/.test(seen.allowed + seen.off),
+      JSON.stringify(seen))
+  }
   const card = read('components/EvmCard.tsx')
   check('D6 the BNB card names BNB, rows have unique keys, and a refresh the user asked for shows its error even when a poll superseded it (BL23)',
     /chain\.gasPrimary === true \? chain\.gas\.symbol : chain\.token\.symbol/.test(card) && /\$\{t\.direction\}-\$\{i\}/.test(card) && (app.match(/const manualFailed = manualWaitingRef\.current\[chain\.id\] === true/g) ?? []).length === 3)
@@ -669,6 +783,246 @@ console.log('--- E. UTXO fee rates from any service are clamped (review 2026-10-
   const src = (f) => readFileSync(new URL(`../src/lib/${f}`, import.meta.url), 'utf8')
   check('E4 BlockCypher and Bitcore fee answers go through the same toRate',
     /return toRate\(perKb \/ 1000\)/.test(src('blockcypher.ts')) && /return toRate\(Math\.round\(r\.feerate \* 1e8\) \/ 1000\)/.test(src('bitcore.ts')))
+}
+
+// ===========================================================================
+// F. Solana stake slots someone sent SOL to — a fake RPC (audit 2026-12-16, engines-2)
+console.log('--- F. Solana stake slots someone sent SOL to (audit 2026-12-16) ---')
+{
+  const sol = await import('../src/lib/sol.ts')
+  const solstake = await import('../src/lib/solstake.ts')
+  const CH = sol.SOL_CHAINS.sol
+  const key = sol.deriveSolKey(MN)
+  const SYSTEM = '11111111111111111111111111111111'
+  const VOTE = 'Vote111111111111111111111111111111111111111'
+  const slotAddr = Array.from({ length: solstake.MAX_STAKE_ACCOUNTS }, (_, i) => solstake.stakeAccountAddress(key.address, i))
+  // what each slot holds: null (no account), 'dust' (SOL a stranger sent: system-owned, no data) or 'stake'
+  let slots = []
+  let answer = 'whole' // or 'short' (three entries) or 'none' (no list)
+  const dust = () => ({ owner: SYSTEM, lamports: 890_880, executable: false, rentEpoch: 0, space: 0, data: ['', 'base64'] })
+  const stake = (parsed) => ({ owner: solstake.STAKE_PROGRAM, lamports: 3_282_880, executable: false, rentEpoch: 0, space: 200,
+    data: parsed
+      ? { program: 'stake', space: 200, parsed: { type: 'delegated', info: { stake: { delegation: { voter: VOTE, activationEpoch: '400', deactivationEpoch: '18446744073709551615' } } } } }
+      : ['AgAAAA==', 'base64'] })
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (_url, init) => {
+    const { id, method, params } = JSON.parse(init.body)
+    const ok = (result) => json({ jsonrpc: '2.0', id, result })
+    switch (method) {
+      case 'getMultipleAccounts': {
+        const parsed = params[1]?.encoding === 'jsonParsed'
+        const value = params[0].map((a) => {
+          const s = slots[slotAddr.indexOf(a)] ?? null
+          return s === 'dust' ? dust() : s === 'stake' ? stake(parsed) : null
+        })
+        return ok(answer === 'none' ? { context: { slot: 1 } } : { context: { slot: 1 }, value: answer === 'short' ? value.slice(0, 3) : value })
+      }
+      case 'getEpochInfo': return ok({ epoch: 500, blockHeight: 1_000, absoluteSlot: 22_001_000 })
+      case 'getStakeMinimumDelegation': return ok({ context: { slot: 1 }, value: 1_000_000_000 })
+      case 'getBalance': return ok({ context: { slot: 1 }, value: 10_000_000_000 })
+      case 'getMinimumBalanceForRentExemption': return ok(params[0] === 200 ? 2_282_880 : 890_880)
+      case 'getLatestBlockhash': return ok({ context: { slot: 1 }, value: { blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 1_150 } })
+      default: return json({ jsonrpc: '2.0', id, error: { code: -32601, message: `mock: no ${method}` } })
+    }
+  }
+  const stakeNow = () => solstake.prepareCreateStake(CH, key, 1_000_000_000n, VOTE).catch((e) => e)
+  const blamesStakes = (m) => /in use|Withdraw a finished stake/i.test(m)
+
+  slots = Array(8).fill('dust')
+  const listed = await solstake.fetchStakeAccounts(CH, key.address)
+  const f1 = (await stakeNow())?.message ?? ''
+  check('F1 SOL someone sent to all eight stake addresses: the list shows nothing staked, and Stake SOL is refused in words that name that cause, say the coins are safe and what still works, never "in use" or "Withdraw a finished stake" (audit 2026-12-16, engines-2)',
+    listed.length === 0 && /^Someone has sent SOL to all 8 addresses this wallet opens stakes at, and coins sitting there block a new stake\./.test(f1) &&
+      /Your coins are safe: nothing sent there can take from your balance/.test(f1) && /you can still send and receive SOL as usual\.$/.test(f1) && !blamesStakes(f1),
+    `${listed.length} listed; ${f1.slice(0, 90)}`)
+
+  slots = ['stake', 'dust', 'stake', 'dust', 'dust', 'stake', 'dust', 'dust']
+  const listed2 = await solstake.fetchStakeAccounts(CH, key.address)
+  const f2 = (await stakeNow())?.message ?? ''
+  check('F2 three stakes beside five such addresses: the refusal counts both as the list shows them, and offers withdrawing a finished stake',
+    listed2.length === 3 && /^Of the 8 addresses this wallet opens stakes at, 3 hold your stakes, and SOL someone has sent to the other 5 blocks new stakes there\. Your coins and stakes are safe/.test(f2) &&
+      /Withdraw a finished stake to free its address for a new one\.$/.test(f2),
+    f2.slice(0, 90))
+  slots = ['dust', 'dust', 'dust', 'stake', 'dust', 'dust', 'dust', 'dust']
+  const one = (await stakeNow())?.message ?? ''
+  slots = ['stake', 'stake', 'stake', 'stake', 'dust', 'stake', 'stake', 'stake']
+  const seven = (await stakeNow())?.message ?? ''
+  check('F2b ...one stake and seven blocked, seven stakes and one blocked',
+    /, 1 holds your stake, and SOL someone has sent to the other 7 blocks new stakes there\./.test(one) &&
+      /, 7 hold your stakes, and SOL someone has sent to the other one blocks a new stake there\./.test(seven),
+    `${one.slice(40, 120)} / ${seven.slice(40, 120)}`)
+
+  slots = Array(8).fill('stake')
+  const f3 = (await stakeNow())?.message ?? ''
+  check('F3 eight stakes of the wallet\'s own still read as before (control)', f3 === 'All 8 stake slots are in use. Withdraw a finished stake to free one.', f3)
+  slots = [...Array(7).fill('dust'), null]
+  const f4 = await stakeNow()
+  check('F4 seven blocked and one free: the stake opens at the free one, kailah:stake:7 (control)',
+    f4?.kind === 'create' && f4.stakeAccount === slotAddr[7] && f4.amount === 1_000_000_000n, f4?.message ?? f4?.stakeAccount)
+
+  slots = Array(8).fill('dust')
+  answer = 'short'
+  const short = (await stakeNow())?.message ?? ''
+  answer = 'none'
+  const none = (await stakeNow())?.message ?? ''
+  answer = 'whole'
+  check('F5 an answer with fewer than eight entries, or none, is a failed read, never "in use"',
+    [short, none].every((m) => /^Couldn't read your stake accounts from the Solana network\. Your coins are safe/.test(m) && !blamesStakes(m)),
+    `${short.slice(0, 60)} / ${none.slice(0, 60)}`)
+
+  // Audit 2026-12-16 (r2money2-4): the list reads only the eight addresses this wallet
+  // opens stakes at, so a Phantom or Solflare user's stakes for the same phrase were
+  // left out of the list, the card and the total, under "Nothing staked yet." The stake
+  // screen (both an empty and a filled list) and the card now say whose stakes they are.
+  {
+    const { createElement } = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const { default: SolStakeModal } = await import('../src/components/SolStakeModal.tsx')
+    const { default: SolCard } = await import('../src/components/SolCard.tsx')
+    const noop = () => {}
+    const text = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&#x27;|&rsquo;/g, '’').replace(/\s+/g, ' ')
+    const solState = (stakeAccounts) => ({ balance: 5_000_000_000n, usdcBalance: null, stakeAccounts, txs: [], loading: false, error: null })
+    const ownStake = { index: 0, address: slotAddr[0], lamports: 3_282_880n, state: 'active', validator: VOTE }
+    const list = (stakeAccounts) =>
+      renderToStaticMarkup(createElement(SolStakeModal, { chain: CH, solKey: key, state: solState(stakeAccounts), price: undefined, onClose: noop, onChanged: noop, onOwnCredit: noop }))
+    const empty = list([])
+    const filled = list([ownStake])
+    const NOTE = 'Only stakes made in Kailah are listed. Stakes made with this recovery phrase in another wallet aren’t listed here or counted in your total balance. They’re safe, and the wallet that made them still shows them. Your account on the explorer'
+    const link = `href="${CH.explorerAddr(key.address)}"`
+    check('F6 the stake screen says it lists only the stakes made in Kailah, that another wallet\'s stakes for the same phrase are safe and still shown there, and links the account on the explorer: with nothing staked ("Nothing staked in Kailah yet.") and with a stake listed (r2money2-4)',
+      text(empty).includes(NOTE) && text(empty).includes('Nothing staked in Kailah yet.') && !text(empty).includes('Nothing staked yet.') && empty.includes(link) &&
+        text(filled).includes(NOTE) && filled.includes(link) && text(filled).includes('0.003282 SOL'),
+      text(empty).slice(0, 400))
+    const card = text(renderToStaticMarkup(createElement(SolCard, {
+      chain: CH, address: key.address, state: solState([ownStake]), price: undefined, usdcPrice: undefined, history: undefined,
+      onRefresh: noop, onReceive: noop, onSend: noop, onBuy: noop, onSwap: noop, onStake: noop, onTxClick: noop,
+    })))
+    check('F6b ...and the card\'s stake row counts them as "SOL staked in Kailah"', /0\.003282 SOL staked in Kailah Manage/.test(card), card.slice(0, 300))
+
+    // Audit 2026-12-16 (r2money2-5): the form picks the same validator first every time, so
+    // two stakes with one validator are likely, and an Unstake's review showed only that
+    // validator and the fee: nothing said which of the two stake accounts the signature
+    // stops. It now names the account and its balance, as the list shows them.
+    const { SolStakeReviewRows } = await import('../src/components/SolStakeModal.tsx')
+    const { shortAddress } = await import('../src/lib/format.ts')
+    const review = (prepared) => text(renderToStaticMarkup(createElement(SolStakeReviewRows, { prepared })))
+    const second = { index: 2, address: slotAddr[2], lamports: 52_282_880n, state: 'activating', validator: VOTE }
+    const one = await solstake.prepareDeactivate(CH, key, ownStake).catch((e) => e)
+    const two = await solstake.prepareDeactivate(CH, key, second).catch((e) => e)
+    const r1 = one instanceof Error ? one.message : review(one)
+    const r2 = two instanceof Error ? two.message : review(two)
+    const { readFileSync } = await import('node:fs')
+    const modalSrc = readFileSync(new URL('../src/components/SolStakeModal.tsx', import.meta.url), 'utf8')
+    check('F7 an Unstake\'s review names the stake account, its status and its balance as the list shows them ("Balance", the deposit included, never "Amount staked"), so two stakes with the same validator read apart (r2money2-5; review of round 2)',
+      r1.includes(`Stake account ${shortAddress(slotAddr[0])}`) && r1.includes('Status Earning rewards') && r1.includes('Balance 0.003282 SOL') && r1.includes(`Validator ${VOTE}`) &&
+        r2.includes(`Stake account ${shortAddress(slotAddr[2])}`) && r2.includes('Status Starting up — earns from the next epoch') && r2.includes('Balance 0.052282 SOL') &&
+        !r1.includes('Amount staked') && !r2.includes('Amount staked') && r1 !== r2 &&
+        one.stakeAccount === slotAddr[0] && one.amount === ownStake.lamports && /<SolStakeReviewRows prepared=\{step\.prepared\} \/>/.test(modalSrc),
+      `${r1.slice(0, 160)} | ${r2.slice(0, 160)}`)
+    slots = [null, ...Array(7).fill('dust')]
+    const create = await stakeNow()
+    const rc = create instanceof Error ? create.message : review(create)
+    check('F7b ...while a Stake\'s review still shows "Amount" to the last unit and no stake account row (control)',
+      /Action Stake Amount 1 SOL Validator/.test(rc) && !rc.includes('Stake account') && !rc.includes('Amount staked') && !rc.includes('Status') && !rc.includes('Balance'), rc.slice(0, 200))
+  }
+
+  globalThis.fetch = realFetch
+  key.zero()
+}
+
+// ===========================================================================
+// G. Sparklines: every symbol a card draws a 7-day sparkline for has a
+// history source — a mock CoinGecko and Coinbase Exchange (audit 2026-12-16, engines-7)
+console.log('--- G. every card\'s sparkline has a price-history source (audit 2026-12-16) ---')
+{
+  const { readFileSync } = await import('node:fs')
+  const read = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8')
+  const dash = read('components/Dashboard.tsx')
+  const app = read('App.tsx')
+  const { CHAINS } = await import('../src/lib/networks.ts')
+  const { SOL_CHAINS } = await import('../src/lib/sol.ts')
+  const prices = await import('../src/lib/prices.ts')
+
+  // The history each card is handed, as Dashboard writes it. G1 fails when a
+  // card's line changes or a card is added: bring this table and `symbols` along.
+  const HANDED = {
+    ChainCard: 'priceHistory={historyFor(s.chain)}',
+    'evmUi.EvmCard': 'history={priceHistory[chain.gasPrimary === true ? chain.gas.priceSymbol : chain.token.priceSymbol]}',
+    'solUi.SolCard': 'history={priceHistory[chain.priceSymbol]}',
+    'tronUi.TronCard': null,
+  }
+  const cards = [...dash.matchAll(/<(ChainCard|\w+\.\w+Card)\b([\s\S]*?)\/>/g)]
+    .map(([, name, props]) => [name, props.match(/\b(?:priceHistory|history)=\{[^\n]*\}/)?.[0] ?? null])
+  check('G1 the cards are handed the history this check reads: a UTXO card its coin\'s, an EVM card its token\'s (its gas coin\'s on a gas-first network), the Solana card SOL\'s, the TRON card none',
+    cards.length === Object.keys(HANDED).length && cards.every(([name, prop]) => name in HANDED && HANDED[name] === prop) &&
+      /const historyFor = \(chain: ChainConfig\): PricePoint\[\] =>\n\s*chain\.priceSymbol !== undefined \? \(priceHistory\[chain\.priceSymbol\] \?\? \[\]\) : \[\]/.test(dash),
+    cards.map(([n, p]) => `${n}: ${p}`).join(' | '))
+  const symbols = [...new Set([
+    ...Object.values(CHAINS).flatMap((c) => (c.priceSymbol !== undefined ? [c.priceSymbol] : [])),
+    ...Object.values(evm.EVM_CHAINS).map((c) => (c.gasPrimary === true ? c.gas.priceSymbol : c.token.priceSymbol)),
+    ...Object.values(SOL_CHAINS).map((c) => c.priceSymbol),
+  ])].sort()
+
+  // App asks a history for each symbol of its price list, once per unlock
+  const list = app.match(/\nconst PRICE_SYMBOLS = \[\n([\s\S]*?)\n\]\n/)?.[1] ?? ''
+  const fromChains = /^\s*\.\.\.Object\.values\(CHAINS\)\.flatMap\(\(c\) => \(c\.priceSymbol !== undefined \? \[c\.priceSymbol\] : \[\]\)\),$/m.test(list)
+  const listed = new Set([
+    ...(fromChains ? Object.values(CHAINS).flatMap((c) => (c.priceSymbol !== undefined ? [c.priceSymbol] : [])) : []),
+    ...[...list.matchAll(/^\s*'(\w+)',?$/gm)].map((m) => m[1]),
+  ])
+  check('G2 ...and App asks a 7-day history for every one of them',
+    symbols.every((s) => listed.has(s)) && /for \(const symbol of PRICE_SYMBOLS\) \{\n\s*fetchPriceHistory\(symbol\)/.test(app),
+    `cards: ${symbols.join(' ')}; asked: ${[...listed].join(' ')}`)
+
+  const urls = []
+  let geckoDown = false
+  const now = Math.floor(Date.now() / 1000)
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    urls.push(u)
+    if (u.startsWith('https://api.coingecko.com/api/v3/coins/')) {
+      if (geckoDown) return new Response('{"status":{"error_code":429}}', { status: 429 })
+      return json({ prices: Array.from({ length: 169 }, (_, i) => [(now - (168 - i) * 3600) * 1000, 100 + i]) })
+    }
+    if (u.startsWith('https://api.exchange.coinbase.com/products/')) {
+      return json(Array.from({ length: 28 }, (_, i) => [now - i * 21_600, 99, 101, 100, 100 + i, 5]))
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const gecko = (id) => `https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=usd&days=7`
+  geckoDown = true
+  const solBackup = await prices.fetchPriceHistory('SOL')
+  geckoDown = false
+  check('G3 SOL\'s history is asked of CoinGecko by the id the Solana config names ("solana"), and comes from Coinbase\'s SOL-USD candles when CoinGecko fails',
+    urls[0] === gecko(SOL_CHAINS.sol.coingeckoId) && urls[1]?.startsWith('https://api.exchange.coinbase.com/products/SOL-USD/candles') === true && solBackup.length > 1,
+    `${urls.join(' ')} → ${solBackup.length} points`)
+  const points = {}
+  for (const s of symbols) points[s] = (await prices.fetchPriceHistory(s)).length
+  check('G4 every symbol a card draws a sparkline for gets a 7-day history, BNB (from CoinGecko\'s "binancecoin") and SOL included: both had no source, so their cards drew none (audit 2026-12-16, engines-7)',
+    symbols.includes('SOL') && symbols.includes('BNB') && symbols.every((s) => points[s] > 1) && urls.includes(gecko('binancecoin')),
+    Object.entries(points).map(([s, n]) => `${s} ${n}`).join(', '))
+  globalThis.fetch = realFetch
+}
+
+console.log('--- S. a scanned code never moves a typed amount to another coin (audit 2026-12-16) ---')
+{
+  // The Solana form switched to SOL on any scan without a token, keeping the amount typed for USDC (and
+  // MAX): "100" USDC became 100 SOL. The 0x form switched to the token on a request without an amount,
+  // keeping an ETH amount. Read from the forms' scan handlers, as T6 reads the send screens.
+  const { readFileSync } = await import('node:fs')
+  const sol = readFileSync(new URL('../src/components/SolSendModal.tsx', import.meta.url), 'utf8')
+  const evm = readFileSync(new URL('../src/components/EvmSendModal.tsx', import.meta.url), 'utf8')
+  const solScan = /const handleScanDecoded = \(text: string\): string \| null => \{([\s\S]*?)\n {2}\}\n/.exec(sol)?.[1] ?? ''
+  const evmScan = /const handleScanDecoded = \(text: string\): string \| null => \{([\s\S]*?)\n {2}\}\n/.exec(evm)?.[1] ?? ''
+  const bareFirst = solScan.search(/if \(!\/\^solana:\/i\.test\(text\.trim\(\)\)\) \{\s*setScanOpen\(false\)\s*return null\s*\}/)
+  check('S1 Solana: a bare address fills in the address and leaves the coin, the amount and MAX as chosen; only a payment request (solana:) names the coin',
+    bareFirst > 0 && bareFirst < solScan.indexOf('setAsset(') && (solScan.match(/setAsset\(/g) ?? []).length === 1)
+  check('S2 Solana: a request for the other coin that names no amount clears the amount typed and MAX, as the coin buttons do; one that names an amount fills it exactly',
+    /if \(wanted !== asset && units === undefined\) \{\s*setSendMax\(false\)\s*setAmountStr\(''\)\s*\}\s*setAsset\(wanted\)/.test(solScan) &&
+      /if \(units !== undefined\) \{\s*setSendMax\(false\)\s*setAmountStr\(formatTypedAmount\(units, wanted === 'usdc' \? chain\.usdc\.decimals : 9\)\)/.test(solScan))
+  check('S3 0x networks: a request for the token that names no amount clears an amount typed in the network\'s own coin, and MAX, before switching',
+    /if \(customToken === undefined && asset !== 'token' && !\(r\.amount !== undefined && r\.amount > 0n\)\) \{\s*setSendMax\(false\)\s*setAmountStr\(''\)\s*\}\s*if \(customToken === undefined\) setAsset\('token'\)/.test(evmScan))
 }
 
 console.log(failures === 0 ? '\nAll amount checks passed.' : `\n${failures} CHECK(S) FAILED.`)

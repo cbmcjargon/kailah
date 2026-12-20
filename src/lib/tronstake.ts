@@ -12,6 +12,13 @@
 // Honesty requirements carried into the UI: unstaking takes a fixed 14 days
 // before withdrawal; rewards require voting (staking alone earns nothing);
 // staking for ENERGY also makes USDT sends cheaper — often free.
+//
+// Stake made in another wallet with the same key is read and counted, never
+// managed: Stake 1.0 (unstaking it needs UnfreezeBalanceContract) and Stake
+// 2.0 delegated to another account (taking it back needs
+// UnDelegateResourceContract) are shown as what they are, count toward the
+// voting power as the chain counts them, and are left to the wallet that
+// made them. Managing them here would be a feature of its own.
 
 import { sha256 } from '@noble/hashes/sha2'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils'
@@ -21,7 +28,9 @@ import {
   decodeTronRawTx,
   hexAddrToBase58,
   tronCall,
+  tronOwnStake,
   type PreparedTronSend,
+  type TronAccountStakeJson,
   type TronChainConfig,
   type TronKey,
 } from './tron'
@@ -45,10 +54,20 @@ async function stakeCall<T>(chain: TronChainConfig, path: string, body: unknown)
 export type TronResource = 'BANDWIDTH' | 'ENERGY'
 
 export interface TronStakeView {
-  /** sun staked per resource (Stake 2.0 only) */
+  /** sun the account staked for itself per resource (Stake 2.0): what Unstake can free */
   stakedBandwidth: bigint
   stakedEnergy: bigint
-  /** whole-TRX voting power: total from stake, used by votes, spare */
+  /**
+   * sun of the account's own stake this screen can't unstake or take back,
+   * made in another wallet: Stake 1.0 (kept or delegated), Stake 2.0
+   * delegated to other accounts, and Stake 2.0 for voting power alone. Still
+   * the holder's TRX, and the chain counts all of it as voting power
+   * (audit 2026-12-16, r2money2-2).
+   */
+  legacyStaked: bigint
+  delegatedStaked: bigint
+  powerStaked: bigint
+  /** whole-TRX voting power the chain grants (getAllTronPower), and the votes using it */
   powerTotal: bigint
   powerUsed: bigint
   /** current votes */
@@ -59,10 +78,8 @@ export interface TronStakeView {
   pendingUnfreezes: { amount: bigint; availableAtMs: number; withdrawable: boolean }[]
 }
 
-interface GetAccountStake {
+interface GetAccountStake extends TronAccountStakeJson {
   address?: string
-  frozenV2?: { type?: 'ENERGY' | 'TRON_POWER'; amount?: number }[]
-  unfrozenV2?: { unfreeze_amount?: number; unfreeze_expire_time?: number }[]
   votes?: { vote_address?: string; vote_count?: number }[]
 }
 
@@ -76,14 +93,8 @@ export async function fetchTronStake(
       () => ({ reward: 0 }),
     ),
   ])
-  let stakedBandwidth = 0n
-  let stakedEnergy = 0n
-  for (const f of acc.frozenV2 ?? []) {
-    const amt = BigInt(f.amount ?? 0)
-    // absent type = BANDWIDTH; TRON_POWER entries exist but are legacy-only
-    if (f.type === 'ENERGY') stakedEnergy += amt
-    else if (f.type === undefined) stakedBandwidth += amt
-  }
+  // the same reading of the account as the card's (tron.ts getTronAccount)
+  const own = tronOwnStake(acc)
   const votes = (acc.votes ?? [])
     .filter((v) => v.vote_address !== undefined)
     .map((v) => {
@@ -93,7 +104,7 @@ export async function fetchTronStake(
         count: BigInt(v.vote_count ?? 0),
       }
     })
-  const powerTotal = (stakedBandwidth + stakedEnergy) / 1_000_000n
+  const powerTotal = own.votingPower / 1_000_000n
   const powerUsed = votes.reduce((s, v) => s + v.count, 0n)
   const now = Date.now()
   const pendingUnfreezes = (acc.unfrozenV2 ?? [])
@@ -104,8 +115,11 @@ export async function fetchTronStake(
       withdrawable: (u.unfreeze_expire_time ?? 0) <= now,
     }))
   return {
-    stakedBandwidth,
-    stakedEnergy,
+    stakedBandwidth: own.bandwidth,
+    stakedEnergy: own.energy,
+    legacyStaked: own.legacy,
+    delegatedStaked: own.delegated,
+    powerStaked: own.power,
     powerTotal,
     powerUsed,
     votes,

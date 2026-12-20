@@ -843,6 +843,28 @@ not exercised live.
    hex), measured at under one chance match in three million pairs of
    unrelated addresses (check-lookalike G). A fake that copies less than that
    still passes; the review screen shows the whole address.
+9. **Two windows writing at the same moment.** *2026-12-11, open by
+   decision:* every window of the wallet open on one site, or in the
+   extension, shares its encrypted records: the in-flight sends, the send
+   log, contacts and the caches. Each window follows the others' writes,
+   and a write to the in-flight record first reads it again from storage
+   and changes it with nothing awaited in between, so one window no longer
+   erases another's entries. But a write reaches storage a moment after it
+   is made, because it is encrypted first, so two windows writing in that
+   same moment can still lose one of the two writes. If the write lost is
+   the record of a send, the double-pay guard no longer knows of it, and a
+   second send of the same payment could go out while the first may still
+   land. Closing this needs a lock across windows (Web Locks), which the
+   wallet does not take.
+10. **Where a swap is sent.** *Since 2.9.0, open by decision:* a swap from
+    Bitcoin, Dogecoin or Litecoin pays the address the wallet works out from
+    the key the swap network's two public servers both name. They are run by
+    different operators, but their agreement is not proof: two servers lying
+    alike, or both compromised, could name a key of their own and take what
+    is sent. Proof would need the network's own signed blocks, which the
+    wallet does not check, so a swap is capped at $500
+    ([docs/cross-chain-swap.md](docs/cross-chain-swap.md) §4.1 and §5); §12
+    there lists what only real swaps can prove.
 
 ## Suggested fix order
 

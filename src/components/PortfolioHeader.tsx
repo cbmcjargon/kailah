@@ -8,10 +8,12 @@ export interface PortfolioSegment {
 }
 
 interface PortfolioHeaderProps {
-  /** one entry per asset whose price AND balance have loaded; [] → show "—" */
+  /** one entry per account or network with an asset whose price AND balance have loaded; [] → show "—" */
   segments: PortfolioSegment[]
   /** some networks are hidden (not scanned), so the total covers the shown ones only */
   partial?: boolean
+  /** shown networks with something the total leaves out: a balance or price that hasn't loaded (or failed to) */
+  notCounted?: number
 }
 
 /**
@@ -20,14 +22,25 @@ interface PortfolioHeaderProps {
  * for the assets that actually hold value. Pure display: the dashboard
  * computes the numbers.
  */
-export default function PortfolioHeader({ segments, partial = false }: PortfolioHeaderProps) {
+export default function PortfolioHeader({ segments, partial = false, notCounted = 0 }: PortfolioHeaderProps) {
   const total = segments.reduce((acc, s) => acc + s.usd, 0)
   const nonzero = segments.filter((s) => s.usd > 0.005)
+  // a network that didn't load is said, never summed as if it held nothing
+  // (audit 2026-12-16), and the hidden ones stay said beside it (final review)
+  const missing = `${notCounted} ${notCounted === 1 ? 'network' : 'networks'} not counted`
+  const label =
+    notCounted > 0
+      ? partial
+        ? `Total so far · shown networks · ${missing}`
+        : `Total so far · ${missing}`
+      : partial
+        ? 'Total · shown networks'
+        : 'Total balance'
 
   return (
     <div className="portfolio-header">
       <div className="portfolio-topline">
-        <span className="portfolio-label">{partial ? 'Total · shown networks' : 'Total balance'}</span>
+        <span className="portfolio-label">{label}</span>
         <span className="portfolio-total tnum">
           {segments.length === 0 ? '—' : formatUsd(total)}
         </span>

@@ -3,6 +3,7 @@ import { coinbaseOption, geminiOption, krakenOption } from '../lib/onramp'
 import Modal from './Modal'
 import CopyButton from './CopyButton'
 import ExchangeList from './BuyOptions'
+import PracticeAddressWarning from './PracticeAddressWarning'
 import { IconExternal } from './Icons'
 
 interface SolBuyModalProps {
@@ -29,6 +30,7 @@ export default function SolBuyModal({ chain, address, onClose }: SolBuyModalProp
             paste it. Test SOL pays the network fees; test {chain.usdc.symbol} goes to the same
             address.
           </p>
+          <PracticeAddressWarning network="Solana" coins="SOL or USDC" />
           <div className="address-block">
             <div className="mono address-full">{address}</div>
             <CopyButton text={address} label="Copy address" withText />

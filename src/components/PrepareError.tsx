@@ -13,22 +13,42 @@ interface PrepareErrorProps {
   onBack: () => void
   /** re-run the same preparation once the notice is dismissed; without it, go back */
   onSendAgain?: () => void
+  /** what the button that does so says, where "Send again anyway" would be the wrong word ("Swap anyway") */
+  againLabel?: string
   /** a way forward for an ordinary failure ("Replace it" for a send still waiting) */
   action?: { label: string; run: () => void }
 }
+
+/**
+ * A cross-chain swap's payment is marked as one in the in-flight ledger. It
+ * can turn up as the landed attempt on the swap screen and on that coin's
+ * send form alike (both wait for the same account's attempts), and "Your
+ * earlier send went through" would call a swap a send.
+ */
+const wasSwap = (landed: Pending): boolean => landed.kind === 'utxo' && landed.swap === true
 
 /**
  * The prepare-error step of every send, swap and stake form. For a landed
  * earlier attempt (bug audit 2026-10-27, BH1) it explains that a new send
  * would pay a second time and asks before allowing one.
  */
-export default function PrepareError({ title, message, landed, onBack, onSendAgain, action }: PrepareErrorProps) {
+export default function PrepareError({
+  title,
+  message,
+  landed,
+  onBack,
+  onSendAgain,
+  againLabel,
+  action,
+}: PrepareErrorProps) {
+  const headline =
+    landed === undefined ? title : wasSwap(landed) ? 'Your earlier swap went through' : 'Your earlier send went through'
   return (
     <div className="stack">
       <div className="warning-box" role="alert">
         <IconWarning size={20} />
         <div>
-          <strong>{landed !== undefined ? 'Your earlier send went through' : title}</strong>
+          <strong>{headline}</strong>
           <p>{message}</p>
         </div>
       </div>
@@ -57,11 +77,12 @@ export default function PrepareError({ title, message, landed, onBack, onSendAga
             type="button"
             className="btn btn-secondary"
             onClick={() => {
-              dismissLanded(landed)
-              ;(onSendAgain ?? onBack)()
+              // forgotten first: the next prepare reads the ledger again
+              const go = onSendAgain ?? onBack
+              void dismissLanded(landed).then(go, go)
             }}
           >
-            {onSendAgain !== undefined ? 'Send again anyway' : 'OK, continue'}
+            {onSendAgain !== undefined ? (againLabel ?? 'Send again anyway') : 'OK, continue'}
           </button>
         </div>
       )}

@@ -1,12 +1,13 @@
 // check-sitedemo.mjs — OFFLINE (no network). The marketing site's live demo,
 // site/rob/index.html ("Try to rob Kailah"), stages four attacks in the visitor's
 // browser against copies of the wallet's own checks in site/rob-checks.js: the
-// lookalike-address check (src/lib/lookalike.ts), the TRON send check
+// Solana and 0x address rules (src/lib/addrcheck.ts, with the Keccak-256 an 0x
+// checksum needs), the lookalike-address check (src/lib/lookalike.ts), the TRON send check
 // (tron.ts decodeTronRawTx, assertTronEnvelope, and prepareTronSend's TRX
 // path with verifyTxId) and a Dogecoin coin's ID (rawtxcache.ts). The page
 // says a test holds those copies to the wallet's code; this is that test.
 // It proves:
-//   A. the copies give the wallet's verdict, word for word, on 81,200 cases
+//   A. the copies give the wallet's verdict, word for word, on 86,200 cases
 //      from a seeded generator (SITEDEMO_SEED=<n> replays a run), and the
 //      page's list of cases says the same numbers;
 //   B. the wallet code the copy follows by hand still reads as it assumes:
@@ -15,21 +16,29 @@
 //   C. every staged TRON attack ends as the page says, by the wallet's check;
 //   D. every poisoning button does what its label says, by the wallet's
 //      lookalike check, and one character fewer is quiet; so does the first
-//      challenge's fake, and Alex's own address reads as the contact;
+//      challenge's fake, and Alex's own address reads as the contact; every
+//      address a button puts in the field is one, so the address test before
+//      the lookalike check hides none of them;
 //   E. the Dogecoin modes, by rawtxcache itself: the true bytes are kept,
 //      the 25 DOGE lie and every one-bit change of the true bytes refused;
 //   F. the words the page quotes are the wallet's (LookalikeWarning,
-//      RecipientNote, EvmSendWaiting, TRON's refusals), and so are its
-//      numbers (the 10 % replacement bump, the 30-minute UTXO hold);
+//      RecipientNote, EvmSendWaiting, TRON's refusals, the send forms' hints
+//      for what isn't an address), and so are its numbers (the 10 %
+//      replacement bump, the 30-minute UTXO hold);
 //   G. the page keeps the site's rules: index.html's CSP, no inline script,
 //      style or handler, only its own files, no version to go stale, every id
 //      rob.js asks for, no HTML sink, network or storage API in its scripts;
 //      the home page and the sitemap link it; its four challenges ask their
-//      questions in order and deal only cases C, D and E test; and an element
-//      marked hidden stays hidden.
+//      questions in order and deal only cases C, D and E test; an element
+//      marked hidden stays hidden; the home page shows every section to
+//      a visitor without scripts; the poisoning form tests the address
+//      before the lookalike check and the "who is this" line, as the wallet's
+//      forms do; and the home page's checks console can be paused (main.js
+//      run in a sandbox on the page's own markup).
 import { readFileSync } from 'node:fs'
 import { randomInt } from 'node:crypto'
 import { sha256 } from '@noble/hashes/sha2'
+import { keccak_256 } from '@noble/hashes/sha3'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils'
 
 let failures = 0
@@ -50,6 +59,8 @@ const tron = await import('../src/lib/tron.ts')
 const rawtx = await import('../src/lib/rawtxcache.ts')
 const pending = await import('../src/lib/pending.ts')
 const evm = await import('../src/lib/evm.ts')
+const sol = await import('../src/lib/sol.ts')
+const addrcheck = await import('../src/lib/addrcheck.ts')
 await import('../site/rob-checks.js')
 const P = globalThis.KAILAH
 
@@ -146,6 +157,54 @@ console.log('--- A. the page\'s copies against the wallet\'s modules ---')
 for (let i = 0; i < 3000; i++) {
   const m = bytes(int(0, 400))
   agree('sha256', bytesToHex(sha256(m)), P.hex(P.sha256(m)), `${m.length} bytes`)
+}
+for (let i = 0; i < 1000; i++) {
+  const m = bytes(int(0, 300))
+  agree('keccak', bytesToHex(keccak_256(m)), P.hex(P.keccak256(m)), `${m.length} bytes`)
+}
+
+// addrcheck.ts's Solana and 0x rules, as the send forms apply them before anything else
+// (SolSendModal's isValidSolAddress, EvmSendModal's isValidEvmAddress): the page's copy on
+// valid addresses, other networks' and junk (audit 2026-12-16, r2surfaces-3)
+{
+  const BECH = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+  const HEX = '0123456789abcdef'
+  const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+  const run = (alphabet, len) => Array.from({ length: len }, () => pick(alphabet)).join('')
+  const flip = (s) => {
+    const letters = [...s.slice(2)].map((c, i) => (/[a-fA-F]/.test(c) ? i + 2 : -1)).filter((i) => i >= 0)
+    if (letters.length === 0) return s
+    const at = pick(letters)
+    return s.slice(0, at) + (s[at] === s[at].toUpperCase() ? s[at].toLowerCase() : s[at].toUpperCase()) + s.slice(at + 1)
+  }
+  const JUNK = ['hello', 'Alex', 'not an address', '0x', '0X' + run(HEX, 40), 'solana:', 'T', '1', ' ', '\u00a0', 'ÄÖÜ', '<b>', '0xabc', 'bc1', 'LTC1']
+  const candidate = () => {
+    switch (int(0, 15)) {
+      case 0: return addr.sol()
+      case 1: return addr.evm()
+      case 2: return addrcheck.canonicalAddress('evm', addr.evm()) // with its checksum
+      case 3: return flip(addrcheck.canonicalAddress('evm', addr.evm())) // a checksum broken by one letter
+      case 4: return '0x' + addr.evm().slice(2).toUpperCase()
+      case 5: return addr.tron()
+      case 6: return pick(['bc1q', 'tb1q', 'ltc1q', 'bc1p']) + run(BECH, pick([38, 39, 58]))
+      case 7: return (pick(['bc1q', 'tb1q', 'ltc1q']) + run(BECH, pick([38, 39, 58]))).toUpperCase()
+      case 8: return 'D' + run(BASE58, 33)
+      case 9: return P.b58encode(bytes(pick([20, 31, 33, 64])))
+      case 10: return '0x' + run(HEX, pick([38, 39, 41, 64]))
+      case 11: return run(BASE58 + '0OIl+/=-_ ', int(1, 50))
+      case 12: { const a = addr.sol(); const at = int(0, a.length); return a.slice(0, at) + pick(['0', 'O', 'I', 'l']) + a.slice(at + 1) }
+      case 13: return 'solana:' + addr.sol()
+      default: return pick(JUNK)
+    }
+  }
+  for (let i = 0; i < 2000; i++) {
+    const a = candidate()
+    for (const net of ['sol', 'evm']) {
+      const form = net === 'sol' ? sol.isValidSolAddress(a) : evm.isValidEvmAddress(a)
+      const book = addrcheck.isAddressOn(net, '', a)
+      agree('address rules', `${form} ${book}`, `${P.address.isAddressOn(net, a)} ${P.address.isAddressOn(net, a)}`, `${net} ${JSON.stringify(a)}`)
+    }
+  }
 }
 
 for (let i = 0; i < 500; i++) {
@@ -250,6 +309,8 @@ rawtx.clearRawTxCache()
 
 const GROUPS = [
   ['sha256', 'SHA-256 of random bytes, beside @noble/hashes (the wallet\'s)'],
+  ['keccak', 'Keccak-256 of random bytes, beside @noble/hashes (the wallet\'s)'],
+  ['address rules', 'Solana and 0x address rules on valid, other networks\' and junk strings, beside the send forms\' validators'],
   ['tron address', 'made-up TRON addresses, valid to tron.ts'],
   ['knownAddresses', 'trusted-address lists from random histories'],
   ['findLookalike', 'lookalike verdicts on exact, random and part-copied addresses'],
@@ -268,8 +329,8 @@ const runCounts = [
   tally.findLookalike + tally.findKnown,
   tally['tron staged'],
   tally['tron damaged'],
-  tally.sha256,
-  tally['tron address'] + tally.knownAddresses + tally.doge,
+  tally.sha256 + tally.keccak,
+  tally['tron address'] + tally.knownAddresses + tally.doge + tally['address rules'],
 ]
 const listOk = json(pageCounts) === json(runCounts) && norm(robHtml).includes(`${n(total)} cases`)
 check(
@@ -413,6 +474,24 @@ check(
   )
 }
 
+{
+  // the page tests the address before the lookalike check (r2surfaces-3): every address a
+  // poisoning button puts in the field must be one, or the gate would hide what it stages
+  const wrong = []
+  for (const net of ['sol', 'evm']) {
+    const valid = (a) => (net === 'sol' ? sol.isValidSolAddress(a) : evm.isValidEvmAddress(a)) && P.address.isAddressOn(net, a)
+    const one = net === 'evm' ? 6 : 4
+    for (let i = 0; i < 100; i++) {
+      const alex = P.madeUp[net]()
+      for (const a of [alex, P.lookalike.fakeOf(net, alex, 4, 4), P.lookalike.fakeOf(net, alex, one, 0), P.lookalike.fakeOf(net, alex, 3, 3), P.madeUp[net]()]) {
+        if (!valid(a)) wrong.push(`${net} ${a}`)
+      }
+    }
+  }
+  check('D8 every address the poisoning buttons put in the field is an address on its network, by the send forms\' own validators and the page\'s copy (100 scenes a network), so testing it first hides none of them',
+    wrong.length === 0, firstOf(wrong))
+}
+
 console.log('--- E. the Dogecoin modes, by rawtxcache ---')
 {
   // the page's scene (rob.js dogeTx)
@@ -506,6 +585,27 @@ check(
     robJs.includes('same payment, fee +10%') &&
     norm(robHtml).includes('hold new sends for up to 30 minutes'),
 )
+{
+  // What isn't an address gets the send form's own hint (SolSendModal's three, EvmSendModal's
+  // two; the 0x form's as on Base, the network the page's later sections name), never the
+  // "New address" line and an enabled Continue (audit 2026-12-16, r2surfaces-3).
+  const solForm = ui('src/components/SolSendModal.tsx')
+  const evmForm = ui('src/components/EvmSendModal.tsx')
+  const base = evm.EVM_CHAINS.base
+  const SOL_HINTS = ["That's an Ethereum-style address — Solana addresses don't start with 0x.", 'That looks like a Bitcoin-family address, not a Solana address.', 'Not a valid Solana address']
+  const EVM_TEMPLATE = 'That looks like a Bitcoin-family address — ${chain.token.symbol} on ${chain.networkName} needs a 0x address.'
+  const evmHint = `That looks like a Bitcoin-family address — ${base.token.symbol} on ${base.networkName} needs a 0x address.`
+  const wrong = [
+    ...SOL_HINTS.filter((w) => !solForm.includes(w) || !robJs.includes(w)).map((w) => `Solana: ${w}`),
+    ...(evmForm.includes(EVM_TEMPLATE) && robJs.includes(`'${evmHint}'`) ? [] : [`0x: ${evmHint}`]),
+    ...(evmForm.includes("'Not a valid 0x address'") && robJs.includes("'Not a valid 0x address'") ? [] : ['0x: Not a valid 0x address']),
+    ...['/^0x/i.test(destTrimmed)', '/^(bc1|tb1|ltc1)/i.test(destTrimmed)'].filter((t) => !solForm.includes(t)).map((t) => `SolSendModal no longer tests ${t}`),
+    ...(evmForm.includes('/^(bc1|tb1|ltc1|D)/i.test(destTrimmed)') ? [] : ['EvmSendModal no longer tests /^(bc1|tb1|ltc1|D)/i']),
+    ...['/^(bc1|tb1|ltc1|D)/i.test(a)', '/^0x/i.test(a)', '/^(bc1|tb1|ltc1)/i.test(a)'].filter((t) => !robJs.includes(t)).map((t) => `rob.js doesn't test ${t}`),
+  ]
+  check('F6 an address that isn\'t one gets the send form\'s own hint, word for word, chosen by the form\'s own tests: SolSendModal\'s three and EvmSendModal\'s two (its network as on Base)',
+    wrong.length === 0, wrong.join('; '))
+}
 
 console.log('--- G. the page keeps the site\'s rules ---')
 const cspOf = (html) => html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1]
@@ -612,6 +712,199 @@ check(
   'G9 an element with the hidden attribute stays hidden: rob.css says so for the whole page, since a button\'s or a challenge card\'s own display would otherwise win (until 2026-11-25 "Flip another bit" showed in every mode)',
   /\.rb \[hidden\] \{\s*display: none !important;\s*\}/.test(read('site/rob.css')),
 )
+
+// The home page with scripts off (audit 2026-12-16, docs-1): every .reveal section sat at opacity 0
+// until main.js marked it, so with scripts off or blocked (Tor Browser at Safest, NoScript) the page
+// was blank below the hero, the honest limitations and the fee answer in the FAQ included.
+{
+  /** Every rule of a stylesheet: its selectors, its declarations and the at-rules it sits in. */
+  const cssRules = (css) => {
+    const rules = []
+    const open = []
+    let text = ''
+    for (const ch of css.replace(/\/\*[\s\S]*?\*\//g, '')) {
+      if (ch === '{') {
+        open.push(text.trim())
+        text = ''
+      } else if (ch === '}') {
+        const head = open.pop() ?? ''
+        if (!head.startsWith('@')) rules.push({ at: open.filter((h) => h.startsWith('@')).join(' '), selectors: head.split(',').map(norm), body: norm(text) })
+        text = ''
+      } else text += ch
+    }
+    return rules
+  }
+  const rules = cssRules(read('site/styles.css'))
+  const reveal = (s) => /\.reveal\b(?!-)/.test(s)
+  const names = (r) => r.selectors.some(reveal)
+  const hides = (body) => /(?:^|;)\s*(?:opacity:\s*0(?:\.0+)?\s*(?:;|$)|visibility:\s*hidden|display:\s*none|transform:(?!\s*none\b))/.test(body)
+  const ungated = rules.filter((r) => hides(r.body) && r.selectors.some((s) => reveal(s) && !/^(?:html)?\.js\s/.test(s)))
+  const gated = rules.filter((r) => names(r) && hides(r.body) && r.at === '' && !ungated.includes(r))
+  const calm = rules.filter((r) => /prefers-reduced-motion:\s*reduce/.test(r.at) && r.selectors.includes('.js .reveal') && /opacity:\s*1\b/.test(r.body))
+  const head = indexHtml.slice(0, indexHtml.indexOf('</head>'))
+  const headScripts = [...head.matchAll(/<script\b[^>]*>/g)].map((m) => m[0])
+  let code = '(no site/js-on.js)'
+  try {
+    code = norm(read('site/js-on.js').replace(/\/\/[^\n]*/g, ''))
+  } catch {}
+  const wrong = [
+    ...ungated.map((r) => `hidden outside the js class: ${r.selectors.join(', ')} { ${r.body} }`),
+    ...(gated.length > 0 && calm.length === 0 ? ['reduced motion no longer shows .js .reveal at once'] : []),
+    ...(json(headScripts) === json(['<script type="application/ld+json">', '<script src="js-on.js">']) ? [] : [`the head's scripts: ${json(headScripts)}`]),
+    ...(head.indexOf('<script src="js-on.js"></script>') < head.indexOf('<link rel="stylesheet" href="styles.css" />') ? [] : ['js-on.js comes after the styles']),
+    ...(indexHtml.includes('<script src="main.js" defer></script>') ? [] : ['main.js is no longer deferred at the end']),
+    ...(code === "document.documentElement.classList.add('js')" ? [] : [`js-on.js does more than set the class: ${code.slice(0, 80)}`]),
+  ]
+  check(
+    'G10 the home page shows every section with scripts off: styles.css hides a .reveal section only under the js class, which js-on.js (that one line and nothing else) puts on <html> from the head, before the styles and without defer, and reduced motion shows them at once (until 2026-12-16 the page was blank below the hero without scripts)',
+    rules.length > 100 && wrong.length === 0,
+    wrong.join('; ') || `${rules.length} rules, ${gated.length} hiding .reveal, under .js`,
+  )
+}
+
+{
+  // The poisoning form tests the address before anything else, as the wallet's forms do
+  // (SolSendModal: destValid, then useLookalike and RecipientNote only for a valid one, and
+  // canContinue needs it): any string got the lookalike check, "New address" and an enabled
+  // Continue (audit 2026-12-16, r2surfaces-3).
+  const at = robJs.indexOf('function poisonCheck()')
+  const body = robJs.slice(at, robJs.indexOf('\n  }\n', at))
+  const gate = body.indexOf("if (!A.isAddressOn(P.net, address.trim())) {\n      fill(out, h('p', { class: 'rb-hint-error' }, notAnAddress(P.net, address.trim())))\n      proceed.disabled = true\n      return\n    }")
+  const lookalike = body.indexOf('L.findLookalike(')
+  const known = body.indexOf('L.findKnown(')
+  const formOk = /const destValid = destTrimmed !== '' && isValidSolAddress\(destTrimmed\)/.test(read('src/components/SolSendModal.tsx')) &&
+    /useLookalike\(destValid \? destTrimmed : ''/.test(read('src/components/SolSendModal.tsx')) &&
+    /const canContinue = destValid && lookalike\.ok/.test(read('src/components/SolSendModal.tsx')) &&
+    /const destValid = destTrimmed !== '' && isValidEvmAddress\(destTrimmed\)/.test(read('src/components/EvmSendModal.tsx'))
+  check('G11 the page\'s poisoning form tests the address first, as the wallet\'s forms do: one that isn\'t an address on the network shows the form\'s hint, keeps Continue off and returns before the lookalike check and the "who is this" line',
+    at >= 0 && gate > 0 && lookalike > gate && known > lookalike && formOk && /\.rb-hint-error \{/.test(read('site/rob.css')),
+    `gate at ${gate}, lookalike at ${lookalike}, known at ${known}, forms ${formOk}`)
+}
+
+{
+  // The home page's checks console rewrote its title, rows, checks and verdict every few seconds
+  // for as long as it was in view, with no way to pause it: WCAG 2.2.2, Pause, Stop, Hide (audit
+  // 2026-12-16, r2surfaces-6). main.js runs here for real, in a sandbox, on the page's own console
+  // markup (a small parser and DOM, fake timers), and the pause button is pressed.
+  const vm = await import('node:vm')
+  const fakeEl = (tagName, attrs = {}) => {
+    const el = {
+      tagName, attrs: { ...attrs }, children: [], parentNode: null, listeners: {}, hidden: 'hidden' in attrs, _text: null,
+      get className() { return this.attrs.class ?? '' },
+      set className(v) { this.attrs.class = String(v) },
+      get firstChild() { return this.children[0] ?? null },
+      appendChild(c) { c.parentNode = this; this.children.push(c); return c },
+      removeChild(c) { this.children = this.children.filter((x) => x !== c); return c },
+      get textContent() { return this._text !== null ? this._text : this.children.map((c) => c.textContent).join('') },
+      set textContent(v) { this.children = []; this._text = String(v) },
+      setAttribute(k, v) { this.attrs[k] = String(v) },
+      getAttribute(k) { return this.attrs[k] ?? null },
+      addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn) },
+      click() { for (const fn of this.listeners.click ?? []) fn({ target: this }) },
+      cloneNode(deep) {
+        const c = fakeEl(this.tagName, this.attrs)
+        c._text = this._text
+        if (deep) for (const k of this.children) c.appendChild(k.cloneNode(true))
+        return c
+      },
+      querySelectorAll(sel) {
+        const out = []
+        const walk = (n) => { for (const k of n.children) { if (selects(k, sel)) out.push(k); walk(k) } }
+        walk(this)
+        return out
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null },
+    }
+    const names = () => el.className.split(/\s+/).filter(Boolean)
+    el.classList = {
+      add: (...c) => { el.className = [...new Set([...names(), ...c])].join(' ') },
+      remove: (...c) => { el.className = names().filter((x) => !c.includes(x)).join(' ') },
+      contains: (c) => names().includes(c),
+      toggle: (c, on) => { const want = on ?? !names().includes(c); if (want) el.classList.add(c); else el.classList.remove(c); return want },
+    }
+    return el
+  }
+  const selects = (el, sel) => (sel.startsWith('[') ? sel.slice(1, -1) in el.attrs : sel.startsWith('.') ? el.classList.contains(sel.slice(1)) : el.tagName === sel)
+  const parse = (html) => {
+    const VOID = new Set(['br', 'img', 'input', 'meta', 'link', 'hr', 'source'])
+    const root = fakeEl('#root')
+    const stack = [root]
+    for (const m of html.matchAll(/<(\/?)([a-zA-Z][\w-]*)((?:\s+[\w:-]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/g)) {
+      if (m[5] !== undefined) {
+        if (m[5].trim() !== '') { const t = fakeEl('#text'); t._text = m[5]; stack[stack.length - 1].appendChild(t) }
+        continue
+      }
+      const [, close, tag, attrText, selfClose] = m
+      if (close) { while (stack.length > 1 && stack.pop().tagName !== tag) {} continue }
+      const attrs = {}
+      for (const a of attrText.matchAll(/([\w:-]+)(?:="([^"]*)")?/g)) attrs[a[1]] = a[2] ?? ''
+      const el = fakeEl(tag, attrs)
+      stack[stack.length - 1].appendChild(el)
+      if (!selfClose && !VOID.has(tag)) stack.push(el)
+    }
+    return root
+  }
+  const figAt = indexHtml.indexOf('<figure class="console-fig')
+  const page = parse(indexHtml.slice(figAt, indexHtml.indexOf('</figure>', figAt) + '</figure>'.length))
+  let now = 0
+  let seq = 0
+  const pending = new Map()
+  const advance = (ms) => {
+    const end = now + ms
+    for (;;) {
+      let due = null
+      for (const [id, t] of pending) if (t.at <= end && (due === null || t.at < due[1].at)) due = [id, t]
+      if (due === null) break
+      pending.delete(due[0])
+      now = due[1].at
+      due[1].fn()
+    }
+    now = end
+  }
+  const docListeners = {}
+  const sandbox = {
+    window: {
+      matchMedia: () => ({ matches: false }), // motion allowed: the console animates
+      addEventListener: () => {},
+      scrollY: 0,
+      setTimeout: (fn, ms) => { pending.set(++seq, { at: now + ms, fn }); return seq },
+      clearTimeout: (id) => { pending.delete(id) },
+    },
+    document: {
+      hidden: false,
+      querySelector: (sel) => page.querySelector(sel),
+      querySelectorAll: () => [],
+      getElementById: () => null,
+      addEventListener: (type, fn) => { (docListeners[type] ??= []).push(fn) },
+    },
+  }
+  vm.runInNewContext(read('site/main.js'), sandbox) // no IntersectionObserver: it starts at once
+  const button = page.querySelector('[data-c-pause]')
+  const consoleEl = page.querySelector('[data-console]')
+  const title = () => page.querySelector('[data-c-title]').textContent
+  const verdict = page.querySelector('[data-c-verdict]')
+  const titlesOver = (ms) => { const seen = new Set(); for (let t = 0; t < ms; t += 250) { advance(250); seen.add(title()) } return seen.size }
+  const wrong = []
+  if (button === null || consoleEl === null) wrong.push('no [data-c-pause] button beside the console in site/index.html')
+  else {
+    if (!(button.tagName === 'button' && 'hidden' in button.attrs)) wrong.push('the button isn\'t a <button> hidden in the markup (scripts off, nothing moves)')
+    if (button.hidden !== false || button.textContent !== 'Pause animation') wrong.push(`with motion allowed the button shows "Pause animation" (hidden ${button.hidden}, "${button.textContent}")`)
+    if (titlesOver(30_000) < 2) wrong.push('the console doesn\'t cycle before the button is pressed (the control case)')
+    button.click()
+    const still = { title: title(), verdict: verdict.className, fading: consoleEl.classList.contains('is-switching') }
+    if (button.textContent !== 'Play animation') wrong.push(`pressed, the button reads "${button.textContent}", not "Play animation"`)
+    if (!/\bis-(ok|stop)\b/.test(still.verdict) || still.fading) wrong.push(`paused, the review on screen isn't whole (verdict "${still.verdict}", faded ${still.fading})`)
+    advance(60_000)
+    for (const fn of docListeners.visibilitychange ?? []) fn() // the tab shown again
+    advance(60_000)
+    if (title() !== still.title || verdict.className !== still.verdict || pending.size > 0) wrong.push(`paused, something still changes or waits to (title "${title()}", ${pending.size} timers)`)
+    button.click()
+    if (button.textContent !== 'Pause animation' || titlesOver(30_000) < 2) wrong.push('pressed again, it doesn\'t play on')
+  }
+  const css = read('site/styles.css')
+  check('G12 the home page\'s checks console can be paused (WCAG 2.2.2): main.js, run here on the page\'s own console, shows a "Pause animation" button while it animates; pressed, the review on screen is shown whole and nothing changes for two minutes, a tab shown again included; pressed again, it plays on. The button is hidden in the markup, and styles.css keeps the attribute stronger than .btn\'s display',
+    wrong.length === 0 && /\.console-pause\[hidden\] \{\s*display: none;\s*\}/.test(css), wrong.join('; '))
+}
 
 console.log(failures === 0 ? '\nAll site demo checks passed.' : `\n${failures} CHECK(S) FAILED.`)
 process.exit(failures === 0 ? 0 : 1)

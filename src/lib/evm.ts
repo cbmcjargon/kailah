@@ -24,12 +24,16 @@ import {
   EarlierSendLanded,
   evmInFlightBlock,
   evmReplacementFloor,
+  ledgerGate,
   markPendingFailed,
+  NotSent,
   recordPending,
   type EvmAttemptStatus,
+  type LedgerGate,
   type PendingEvm,
 } from './pending'
 import { recordSentTo } from './sentlog'
+import { storeWallet } from './securestore'
 import { formatEvmAmount } from './units'
 import { bytesToHex } from '@noble/hashes/utils'
 import {
@@ -275,9 +279,11 @@ const rpcDownUntil = new Map<string, number>()
  * viem's fallback asks the list in order on every call, and a hanging first
  * RPC cost every call its full timeout (bug audit 2026-10-27, BL22). Passing
  * over throws a plain error, which the fallback answers with the next RPC.
+ * Its requests name the wallet's address, so the browser keeps no copy of
+ * them (fetchOptions; audit 2026-12-16, r2storage-1).
  */
 function pausableHttp(url: string, all: readonly string[]): Transport {
-  const base = http(url, { timeout: evmTuning.rpcTimeoutMs })
+  const base = http(url, { timeout: evmTuning.rpcTimeoutMs, fetchOptions: { cache: 'no-store' } })
   const live = (u: string) => Date.now() >= (rpcDownUntil.get(u) ?? 0)
   return ((opts) => {
     const t = base(opts)
@@ -473,9 +479,14 @@ const DETECTED_TOKEN_CAP = 12
  * on a host that accepts a request and never answers, which kept a card
  * loading while Arbitrum's explorer crawled (review 2026-10-30). A lookup
  * that times out reads as any other failed lookup: "couldn't tell" (BM8).
+ * The browser keeps no copy: the URL names the wallet's address, and its own
+ * cache, on disk in the clear, outlasts a lock and an erase (audit
+ * 2026-12-16, r2storage-1). The RPCs' requests say the same (pausableHttp,
+ * submitEvmTx).
  */
 function explorerGet(url: string): Promise<Response> {
   return fetch(url, {
+    cache: 'no-store',
     signal:
       typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
         ? AbortSignal.timeout(evmTuning.explorerTimeoutMs)
@@ -692,6 +703,15 @@ export interface PreparedEvmSend {
   amount: bigint
   /** total network fee in wei (gasLimit x maxFeePerGas, the worst case) */
   feeWei: bigint
+  /**
+   * Where this send's in-flight check began (pending.ts LedgerGate), on a
+   * first try only. Its broadcast records under it, so a send another window
+   * records during the review refuses the Confirm (AnotherTryRecorded): at
+   * the same nonce and a fee 10 % higher, this one would replace it, and its
+   * payee would never be paid (review 2026-12-11). A same-nonce retry has
+   * none: it replaces attempts at its nonce on purpose.
+   */
+  gate?: LedgerGate
   request: {
     to: Hex
     value: bigint
@@ -723,6 +743,10 @@ export async function prepareEvmSend(args: EvmSendArgs): Promise<PreparedEvmSend
   const to = getAddress(args.to)
   const client = getEvmClient(chain)
 
+  // The gate comes first, before the nonce and the in-flight check: a send
+  // another window records after it is one this review never saw, and the
+  // Confirm refuses on it. A same-nonce retry takes none.
+  const gate = args.reuseNonce === undefined ? await ledgerGate('evm', chain.chainId) : undefined
   const [balances, fees, pendingNonce, minedCount] = await Promise.all([
     getEvmBalances(chain, key.address),
     client.estimateFeesPerGas(),
@@ -879,6 +903,7 @@ export async function prepareEvmSend(args: EvmSendArgs): Promise<PreparedEvmSend
       recipientIsContract,
       amount,
       feeWei,
+      ...(gate !== undefined && { gate }),
       request: {
         to: tokenContract,
         value: 0n,
@@ -952,6 +977,7 @@ export async function prepareEvmSend(args: EvmSendArgs): Promise<PreparedEvmSend
     recipientIsContract,
     amount,
     feeWei,
+    ...(gate !== undefined && { gate }),
     request: {
       to,
       value: amount,
@@ -1057,6 +1083,7 @@ async function submitEvmTx(chain: EvmChainConfig, signed: Hex): Promise<EvmSubmi
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendRawTransaction', params: [signed] }),
+        cache: 'no-store',
         signal:
           typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(15_000) : undefined,
       })
@@ -1100,7 +1127,8 @@ export function evmErrorText(e: unknown, chain?: EvmChainConfig): string {
     e instanceof EvmBroadcastError ||
     e instanceof EvmSendWaiting ||
     e instanceof EvmNonceSettled ||
-    e instanceof EarlierSendLanded
+    e instanceof EarlierSendLanded ||
+    e instanceof NotSent
   ) {
     return e.message
   }
@@ -1152,18 +1180,22 @@ export async function broadcastEvmSend(key: EvmKey, prepared: PreparedEvmSend): 
     maxFeePerGas: prepared.request.maxFeePerGas.toString(),
     maxPriorityFeePerGas: prepared.request.maxPriorityFeePerGas.toString(),
   }
-  recordPending(entry)
+  const wallet = storeWallet()
+  // a first try records under its review's gate (refused, with nothing
+  // sent, if another window recorded a send since); a retry under none
+  await recordPending(entry, prepared.gate !== undefined ? { gate: prepared.gate } : {})
   const outcome = await submitEvmTx(prepared.chain, signed)
   // The send log trusts an address the wallet has paid, or may have: never
-  // one whose send every node refused (bug audit 2026-10-27, BL19).
-  if (outcome.kind !== 'refused') recordSentTo(prepared.chain.id, prepared.to)
+  // one whose send every node refused (bug audit 2026-10-27, BL19), and only
+  // in the wallet that sent it (review 2026-12-09).
+  if (outcome.kind !== 'refused') recordSentTo(prepared.chain.id, prepared.to, wallet)
   if (outcome.kind === 'accepted') return hash
   if (outcome.kind === 'refused') {
     // every node asked validated it and said no: nothing was taken
-    dropPending(entry)
+    await dropPending(entry)
     throw new EvmBroadcastError(evmRefusalText(outcome.reason, prepared.chain), true)
   }
-  markPendingFailed(entry)
+  await markPendingFailed(entry)
   throw new EvmBroadcastError(
     `The network didn't confirm it received this send (${outcome.reason.slice(0, 100)}). It may still go through.`,
     false,

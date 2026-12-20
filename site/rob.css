@@ -417,6 +417,12 @@
   color: var(--text);
 }
 
+/* the send form's hint for what isn't an address (the wallet's field-hint-error) */
+.rb-hint-error {
+  color: var(--danger);
+  font-size: 14px;
+}
+
 /* ---- bytes ---------------------------------------------------------------- */
 
 .rb-bytes {

@@ -33,7 +33,9 @@
 //      2026-10-27): the failing exchange is named from the innermost log
 //      line, ONE fresh route is built around it and passes the whole gate
 //      again (a tampered fresh route is still refused), plumbing failures
-//      are not re-routed, and the market-price check behind the review.
+//      are not re-routed, and the market-price check behind the review,
+//      which takes only prices the feed gave in the last two minutes and
+//      says when it couldn't run (audit 2026-12-16).
 //   M. the 2026-10-29 upgrades: the rate and route the form and review show
 //      come from the quote itself, a Jupiter swap reads as a swap in Solana
 //      activity (never as "Received" the coin it bought), and the form's quote
@@ -47,7 +49,9 @@
 //      servers prune after hours to days): a finalized row seen once stays
 //      when the servers no longer list it and is never fetched again; it is
 //      ciphertext at rest, gone on erase, never written by a read that a lock
-//      or erase overtook, and never trusted beyond display.
+//      or erase overtook, and never trusted beyond display; README and
+//      PRIVACY.md state its cap of 100 an account; a read whose USDC-account
+//      list failed says it is partial (audit 2026-12-16).
 //   N. Solana activity reads version-1 transactions (a real one, recorded
 //      2026-10-29: solana-history-v1-tx.json), which it used to skip, and
 //      still skips what it can't read safely: a version the node refuses, a
@@ -511,10 +515,49 @@ for (const direction of ['sol-to-usdc', 'usdc-to-sol']) {
   const r = await run('sol-to-usdc', (w) => { w.feeAccountMissing = true })
   check('F a missing fee account stops the swap with a plain message, before signing', /Swaps are unavailable right now/.test(r.err?.message ?? ''), r.err?.message?.slice(0, 60))
   check('F the fee account constant is the fee wallet\'s USDC account', solUsdcAta(MAINNET, SWAP_FEE_WALLET) === SWAP_FEE_ACCOUNT && SWAP_FEE_BPS === 50)
+  const feesSrc = readFileSync(new URL('../src/lib/fees.ts', import.meta.url), 'utf8')
+  const swapSrc = readFileSync(new URL('../src/lib/solswap.ts', import.meta.url), 'utf8')
+  const { SWAP_FEE_BPS: STATED_BPS, feePercent } = await import('../src/lib/fees.ts')
+  check('F2 the rate the gate enforces is the one fees.ts states, written once: solswap.ts takes it from there, and fees.ts imports nothing, so Settings can state it without loading this engine',
+    STATED_BPS === SWAP_FEE_BPS && feePercent(SWAP_FEE_BPS) === '0.5%' && /import \{ SWAP_FEE_BPS \} from '\.\/fees'/.test(swapSrc) &&
+      !/\bconst SWAP_FEE_BPS\b/.test(swapSrc) && !/^\s*import\b/m.test(feesSrc))
+  // The name-and-logo policy tells forks which settings an official build keeps and where each is
+  // written: a constant that moves (SWAP_FEE_BPS went to fees.ts) must take the policy's pointer with it.
+  const trademark = readFileSync(new URL('../TRADEMARK.md', import.meta.url), 'utf8')
+  const kept = [...trademark.matchAll(/^\| [^|]+ \| (.+?) \| `(src\/lib\/[a-z]+\.ts)` \(([^)]+)\) \|$/gm)]
+  const stalePolicy = []
+  for (const [, value, file, names] of kept) {
+    const src = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+    const values = [...value.matchAll(/`([^`]+)`/g)].map((m) => m[1])
+    // A value the policy must not copy (the fee name's owner and paid address stay in xswapcfg.ts
+    // alone, check-xswap K10) reads "as set in" its file: the constant must be there, and set.
+    const asSet = value === `as set in ${file}`
+    ;[...names.matchAll(/`([A-Z0-9_]+)`/g)].map((m) => m[1]).forEach((name, i) => {
+      const def = new RegExp(`^(?:export )?const ${name}(?:: string)? = (?:'([^']*)'|(\\d+))$`, 'm').exec(src)
+      const stated = def === null ? null : (def[1] ?? def[2])
+      if (stated === null || (asSet ? stated === '' : stated !== values[i])) stalePolicy.push(`${name} (${file})`)
+    })
+  }
+  check('F3 TRADEMARK.md names, for every setting an official build keeps, the file that defines it and the value it has there (the three invite links; the SOL and USDC swap\'s rate, fee account and its wallet; the cross-chain swap\'s rate and fee name), and the fee name\'s owner and paid address as set in that file, which no other file copies',
+    kept.length === 8 && stalePolicy.length === 0, stalePolicy.length ? `stale: ${stalePolicy.join(', ')}` : `${kept.length} rows`)
   resetWorld('sol-to-usdc')
   const quote = await quoteFor('sol-to-usdc')
   const est = quote.estimatedFee
   check('F the form\'s fee estimate is 0.5% of the gross output', est > 0n && est * 10_000n / (quote.outAmount + est) >= 49n && est * 10_000n / (quote.outAmount + est) <= 50n, `${est}`)
+  // README sums the name-and-logo policy up in one line (audit 2026-12-16, docs-3). It named the fee
+  // account alone, so a build under the name that raised the rate into the same account read as
+  // allowed, which TRADEMARK.md and the site's FAQ forbid. Every row of the policy's table is in it.
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+  const policy = readFileSync(new URL('../TRADEMARK.md', import.meta.url), 'utf8')
+  const nameLine = (/\*\*License and name\.\*\*([\s\S]*?)\n\n/.exec(readme)?.[1] ?? '').replace(/\s+/g, ' ')
+  const keptRows = [...policy.matchAll(/^\| ([^|]+?) \| .+ \| `src\/lib\/[a-z]+\.ts` \(/gm)].map((m) => m[1])
+  const { XSWAP_NAME } = await import('../src/lib/xswapcfg.ts')
+  const SAYS = [[/ invite link$/, 'the referral links'], [/^Swap fee rate$/, 'its rate'], [/^Swap fee account$/, 'the account it is paid to'],
+    [/^Cross-chain swap fee rate$/, 'from Bitcoin, Dogecoin or Litecoin, its rate'], [/^Cross-chain swap fee name$/, `the fee name \`${XSWAP_NAME}\``],
+    [/^Cross-chain swap fee name's owner and paid address$/, "that name's owner and paid address"]]
+  const unsaid = keptRows.filter((row) => !SAYS.some(([re, words]) => re.test(row) && nameLine.includes(words)))
+  check('F4 README\'s "License and name" keeps what TRADEMARK.md keeps for a build under the name: the referral links and both swap fees, the SOL and USDC swap\'s rate and the account it is paid to, the cross-chain swap\'s rate, its fee name and that name\'s owner and paid address',
+    keptRows.length === 8 && unsaid.length === 0 && nameLine.includes('the swap fees'), unsaid.length ? `README leaves out: ${unsaid.join(', ')}` : `${keptRows.length} rows`)
 }
 
 console.log('--- G. the fee wallet swaps for itself ---')
@@ -626,7 +669,17 @@ console.log('--- J. the audit of 2026-10-26 ---')
   const initAccount = (ownerOf) => ix(TOKEN, [{ pubkey: OTHER, isSigner: false, isWritable: true }, { pubkey: WSOL_MINT, isSigner: false, isWritable: false }, { pubkey: ownerOf, isSigner: false, isWritable: false }, { pubkey: 'SysvarRent111111111111111111111111111111111', isSigner: false, isWritable: false }], [1])
   const initAccount3 = (ownerOf) => ix(TOKEN, [{ pubkey: OTHER, isSigner: false, isWritable: true }, { pubkey: WSOL_MINT, isSigner: false, isWritable: false }], [18, ...base58.decode(ownerOf)])
   const beforeSim = (r) => refused(r) && world.simulations.length === 0
+  // System CreateAccountWithSeed needs only our signature (we are funder and base) and funds a new
+  // account owned by any program it names: SOL leaving inside the slippage band (review 2026-12-16).
+  const SYS = '11111111111111111111111111111111'
+  const seedBytes = [...new TextEncoder().encode('skim')]
+  const createWithSeed = ix(SYS, [{ pubkey: OWNER, isSigner: true, isWritable: true }, { pubkey: OTHER, isSigner: false, isWritable: true }],
+    [3, 0, 0, 0, ...base58.decode(OWNER), ...u64(BigInt(seedBytes.length)), ...seedBytes, ...u64(400_000n), ...u64(0n), ...base58.decode(OTHER)])
+  const createAccount = ix(SYS, [{ pubkey: OWNER, isSigner: true, isWritable: true }, { pubkey: OTHER, isSigner: false, isWritable: true }],
+    [0, 0, 0, 0, ...u64(400_000n), ...u64(0n), ...base58.decode(OTHER)])
   const J = [
+    ['a System CreateAccountWithSeed funding an account another program owns', (w) => { w.build.setupInstructions.push(createWithSeed) }],
+    ['a System CreateAccount, in setup', (w) => { w.build.setupInstructions.push(createAccount) }],
     ['a Token Transfer out of our USDT account, in setup', (w) => { w.build.setupInstructions.push(transfer(TOKEN)) }],
     ['a Token TransferChecked out of our USDT account, as cleanup', (w) => { w.build.cleanupInstruction = transferChecked(TOKEN) }],
     ['a Token-2022 TransferChecked, in setup', (w) => { w.build.setupInstructions.push(transferChecked(TOKEN22)) }],
@@ -815,6 +868,72 @@ console.log('--- K. a route that fails in one exchange is named and re-routed on
       JSON.stringify([g0?.pct, g5?.pct, gUp?.pct, g4?.pct]))
     check('K market gap: no price, no verdict',
       swapMarketGap('sol-to-usdc', 1n, 1n, undefined, 1, 6) === null && swapMarketGap('usdc-to-sol', 1n, 1n, 100, undefined, 6) === null && swapMarketGap('sol-to-usdc', 1n, 1n, 0, 1, 6) === null)
+
+    // ...and an old price is no price (audit 2026-12-16, engines-6): the feed
+    // leaves out a symbol it can't read and the dashboard kept the last value
+    // it had, so the check could run against a price hours old
+    const sw = await import('../src/lib/solswap.ts')
+    const priced = typeof sw.swapMarketPrice === 'function' ? sw.swapMarketPrice : () => 'no such rule'
+    const now = { at: 1_800_000_000_000, mono: 900_000 }
+    const ago = (ms, monoMs = ms) => ({ at: now.at - ms, mono: now.mono - monoMs })
+    // 5% under the market by these prices: flagged when both are recent
+    const gapWith = (solStamp, usdcStamp) =>
+      swapMarketGap('sol-to-usdc', 1_000_000_000n, 95_000_000n, priced(100, solStamp, now), priced(1, usdcStamp, now), 6)
+    check('K market gap: only prices the feed gave in the last two minutes count; an older SOL or USDC price, or one never stamped, gives no verdict, as no price does',
+      sw.SWAP_PRICE_MAX_AGE_MS === 120_000 && gapWith(ago(119_000), ago(5_000))?.pct > MARKET_GAP_WARN_PCT &&
+        gapWith(ago(121_000), ago(5_000)) === null && gapWith(ago(5_000), ago(3 * 3_600_000)) === null && gapWith(undefined, ago(5_000)) === null &&
+        priced(undefined, ago(1_000), now) === undefined,
+      JSON.stringify([gapWith(ago(119_000), ago(5_000))?.pct, gapWith(ago(121_000), ago(5_000))?.pct]))
+    check('K ...by both clocks: a device clock set back since (an age below zero), or set back by less than the time since (the monotonic age is over), is no recent price; with no monotonic clock the device\'s clock decides',
+      priced(100, ago(-60_000, 1_000), now) === undefined && priced(100, ago(30_000, 600_000), now) === undefined &&
+        priced(100, { at: now.at - 30_000, mono: null }, now) === 100 && priced(100, ago(30_000), { ...now, mono: null }) === 100 && priced(100, ago(30_000), now) === 100)
+    // ...and the feed itself reuses a read only while it is under a minute old by BOTH clocks
+    // (prices.ts stillFresh, from the swap branch's review, 2026-12-09): the stamp App puts on a
+    // price is the moment it arrives, so a cached read the device's clock alone judged fresh
+    // (read "in the future" before the clock was put right) would have passed as new.
+    {
+      const prices = await import('../src/lib/prices.ts')
+      const realFetch = globalThis.fetch
+      const realNow = Date.now
+      const realPerf = performance.now.bind(performance)
+      let asked = 0
+      let clock = 1_800_000_000_000
+      let mono = 500_000
+      globalThis.fetch = async () => {
+        asked++
+        return new Response(JSON.stringify({ data: { amount: String(100 + asked) } }), { status: 200 })
+      }
+      Date.now = () => clock
+      performance.now = () => mono
+      try {
+        const ask = async () => (await prices.fetchPrices(['TESTCOIN'])).TESTCOIN
+        const first = await ask()
+        clock += 30_000; mono += 30_000
+        const kept = await ask()
+        clock -= 3_600_000; mono += 1_000
+        const afterSetBack = await ask()
+        // the device's clock says 10 s, the monotonic one a minute and more: read again
+        clock += 10_000; mono += 61_000
+        const monoOver = await ask()
+        check('K the price feed reuses a read under a minute old by both clocks, and reads again after the device\'s clock is set back, or when the monotonic clock says a minute has passed whatever the device\'s says',
+          first === 101 && kept === 101 && afterSetBack === 102 && monoOver === 103 && asked === 3, JSON.stringify([first, kept, afterSetBack, monoOver, asked]))
+      } finally {
+        globalThis.fetch = realFetch
+        Date.now = realNow
+        performance.now = realPerf
+      }
+    }
+    const swapForm = readFileSync(new URL('../src/components/SolSwapModal.tsx', import.meta.url), 'utf8')
+    const dash = readFileSync(new URL('../src/components/Dashboard.tsx', import.meta.url), 'utf8')
+    const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
+    check('K the form and the review check a quote only against those (gapOf takes the aged prices, never the bare ones), and say when the check couldn\'t run instead of staying silent',
+      /const solMarket = swapMarketPrice\(price, priceStamp\)/.test(swapForm) && /const usdcMarket = swapMarketPrice\(usdcPrice, usdcPriceStamp\)/.test(swapForm) &&
+        /const gapOf = [^\n]*\n\s*const gap = swapMarketGap\(d, inAmount, outAmount, solMarket, usdcMarket, chain\.usdc\.decimals\)/.test(swapForm) &&
+        !/swapMarketGap\([^)]*\bprice, usdcPrice\b/.test(swapForm) &&
+        /This quote couldn&rsquo;t be checked against the market/.test(swapForm) && /\{quote !== null && marketUnchecked\('continue'\)\}/.test(swapForm) && /\{marketUnchecked\('confirm'\)\}/.test(swapForm))
+    check('K ...and App stamps every price the feed gives, which the dashboard hands the swap beside the price',
+      /const at = priceStampNow\(\)\s*setPriceStamps\(\(prev\) => \(\{ \.\.\.prev, \.\.\.Object\.fromEntries\(Object\.keys\(p\)\.map\(\(s\) => \[s, at\]\)\) \}\)\)/.test(app) && /priceStamps=\{priceStamps\}/.test(app) &&
+        /priceStamp=\{priceStamps\[activeSolChain\.priceSymbol\]\}\s*usdcPriceStamp=\{priceStamps\[activeSolChain\.usdc\.priceSymbol\]\}/.test(dash))
   }
 }
 
@@ -919,13 +1038,22 @@ console.log('--- M. the 2026-10-29 upgrades: rate, route, swaps in activity, a q
       /t\.swap \? \(\s*<IconSwap/.test(card))
 
   const form = readFileSync(new URL('../src/components/SolSwapModal.tsx', import.meta.url), 'utf8')
-  check('M5 the quote refreshes every 20 s, only on the form, with a quote shown, while the page is visible',
+  check('M5 the quote refreshes every 20 s, only on the form, while it shows a quote or the error its last ask ended in, while the page is visible',
     /const QUOTE_REFRESH_MS = 20_000/.test(form) &&
-      /if \(step\.kind !== 'form' \|\| !hasQuote\) return/.test(form) &&
+      /if \(step\.kind !== 'form' \|\| !\(hasQuote \|\| hasQuoteError\)\) return/.test(form) &&
       /document\.visibilityState === 'visible'\) setRefreshTick/.test(form))
   check('M5b a refresh keeps the shown quote until its replacement lands, and a failed one keeps it unless stale',
     /if \(!isRefresh\) \{\s*setQuote\(null\)/.test(form) &&
       /if \(isRefresh && shown !== null && Date\.now\(\) - shown\.builtAt < QUOTE_STALE_MS\) return/.test(form))
+  check('M5d Kailah\'s fee is a line of its own on the form, outside the quote, so it shows before any quote and beside a failed one: the rate this wallet pays (swapFeeBpsFor: none for the fee wallet), with about how much once a quote is in; the review keeps its own row',
+    /const feeBps = swapFeeBpsFor\(chain, solKey\.address\)/.test(form) && /\? `Includes a \$\{feeBps \/ 100\}% Kailah fee, paid in USDC/.test(form) &&
+      /: 'No Kailah fee: this is the fee wallet\.'/.test(form) &&
+      /Enter an amount to see a live quote\.<\/span>\s*\)\}\s*<span className="field-hint">\{feeLine\}<\/span>\s*<\/div>/.test(form) &&
+      (form.match(/Kailah fee/g) ?? []).length >= 3 && /<dt>\s*Kailah fee\s*\{step\.prepared\.swapFeeBps > 0/.test(form))
+  check('M5e a failed quote is asked again on the refresh\'s beat (it was a dead end), and the form\'s warnings are groups named by their headline, not alerts a screen reader reads again at every refresh; the review\'s rate warning, which never changes, stays an alert (audit 2026-12-16)',
+    /const hasQuoteError = quoteError !== null/.test(form) && /\[step\.kind, hasQuote, hasQuoteError\]/.test(form) &&
+      /role=\{onReview \? 'alert' : 'group'\}/.test(form) && /<div className="warning-box" role="group" aria-label="Large price impact">/.test(form) &&
+      /quote\.direction, false\)\}/.test(form) && /step\.prepared\.direction,\s*true,\s*\)\}/.test(form) && !/<div className="warning-box" role="alert">\s*<IconWarning size=\{20\} \/>\s*<div>\s*<strong>Large price impact/.test(form))
   check('M5c the form and the review show the rate and the route',
     /1 SOL ≈ \{quoteRate\}/.test(form) && /via \{quoteRoute\.join/.test(form) && /<dt>Rate<\/dt>/.test(form) && /<dt>Route<\/dt>/.test(form))
 }
@@ -1063,6 +1191,8 @@ console.log('--- Q. Solana activity is remembered on the device ---')
   const details = new Map()
   let asked = []
   let down = false
+  // every server answers the USDC account's list with an error (busy, say)
+  let ataDown = false
   let gate = null
   const realFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
@@ -1071,6 +1201,7 @@ console.log('--- Q. Solana activity is remembered on the device ---')
     const answer = (result) => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), { status: 200 })
     if (method === 'getSignaturesForAddress') {
       asked.push(`list:${params[0] === ME ? 'me' : params[0] === ATA ? 'ata' : 'other'}`)
+      if (ataDown && params[0] === ATA) return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'Node is busy' } }), { status: 200 })
       return answer(params[0] === ME ? listed : [])
     }
     if (method === 'getTransaction') {
@@ -1110,6 +1241,15 @@ console.log('--- Q. Solana activity is remembered on the device ---')
   check('Q6 a remembered row the servers still list costs no request; only the new one is fetched',
     asked.filter((a) => a.startsWith('tx:')).join() === 'tx:D' && next.map((t) => t.signature.slice(0, 1)).join('') === 'DBA', asked.join())
   check('Q7 the earlier unfinalized payment (C), now gone from every list, is not shown: it was never kept', !next.some((t) => t.signature === sig('C')))
+  check('Q7b a list read whole is not partial', next.partial === undefined && first.partial === undefined && pruned.partial === undefined)
+
+  // 3b. the USDC account's list can't be read: an incoming USDC payment touches only that account
+  ataDown = true; asked = []
+  const halfRead = await fetchSolHistory(MAINNET, ME)
+  ataDown = false
+  check('Q7c the USDC account\'s list failing marks the read partial, keeping what the owner\'s list shows, so the card says some activity couldn\'t load and the next poll reads it again (audit 2026-12-16, engines-3; it read as a whole list)',
+    halfRead.partial === true && halfRead.map((t) => t.signature.slice(0, 1)).join('') === 'DBA' && asked.includes('list:ata'),
+    `${halfRead.partial} ${halfRead.map((t) => t.signature.slice(0, 1)).join('')} ${asked.join()}`)
 
   // 4. the detail budget: 12 unseen rows cost 8 requests now, the rest next time
   const many = 'EFGHJKLMNPQR'.split('')
@@ -1144,6 +1284,12 @@ console.log('--- Q. Solana activity is remembered on the device ---')
   rememberSolTxs('sol', PAYER, lots, sec.storeSession())
   const capped = rememberedSolTxs('sol', PAYER)
   check('Q12 at most 100 rows an account are kept: the oldest fall off', SOL_HISTORY_KEEP === 100 && capped.length === 100 && capped[0].time === 1_000 + 129 && capped[99].time === 1_000 + 30)
+  // README said the wallet keeps each payment it has shown, so it stays in Activity (audit 2026-12-16,
+  // docs-8); only finalized ones are kept, SOL_HISTORY_KEEP an account, as PRIVACY.md already said.
+  const flatDoc = (f) => readFileSync(new URL(`../${f}`, import.meta.url), 'utf8').replace(/\s+/g, ' ')
+  check('Q12b README and PRIVACY.md state that cap: README the last 100 finalized payments per account, the policy up to 100 entries per account',
+    flatDoc('README.md').includes(`keeps the last ${SOL_HISTORY_KEEP} finalized payments it has shown you, per account`) &&
+      flatDoc('PRIVACY.md').includes(`(up to ${SOL_HISTORY_KEEP} entries per account)`))
 
   // 8. what is stored is checked on the way back in: nothing but a well-formed row gets through
   const good = { s: sig('A'), d: 'in', a: '5', u: '0', t: 9, c: PAYER }

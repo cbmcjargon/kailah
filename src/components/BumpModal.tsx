@@ -22,18 +22,38 @@ import {
   verifiedRawTxInfo,
 } from '../lib/txbuild'
 import { assembleSigned, assertSignedByUs, buildSignRequest, fetchPrevTxs } from '../lib/hwsign'
-import { broadcastUtxo, replacementFloorFrom } from '../lib/utxosend'
+import { broadcastUtxo, replacementFloorFrom, replacementFloorText, UtxoBroadcastError } from '../lib/utxosend'
 import { scanAccount } from '../lib/scanner'
-import { agoText, utxoUnseenBlock } from '../lib/pending'
+import { agoText, AnotherTryRecorded, ledgerGate, RecordNotStored, utxoUnseenBlock, type LedgerGate } from '../lib/pending'
 import { isHardwareAccount, ledgerAccountKey } from '../lib/hwaccount'
 import { browserTransport, ledgerSigner } from '../lib/ledger'
 import { formatCoin } from '../lib/format'
+import { findXSwap, syncXSwaps } from '../lib/xswaplog'
 import Modal from './Modal'
 import CopyButton from './CopyButton'
 import HardwareReview from './HardwareReview'
 import LedgerPrompt, { useDevice } from './LedgerPrompt'
 import { IconBack, IconBolt, IconCheck, IconExternal, IconWarning, Spinner } from './Icons'
 import { errMessage } from './ui'
+import { inFlightName } from './xswapwords'
+
+/** Replace refused by the gate (pending.ts AnotherTryRecorded): nothing of this replacement was recorded or sent. */
+const FIRST_REFUSED =
+  "The replacement wasn't sent: the wallet has recorded another send from this account that it wasn't checked against, and it could spend the same coins and cancel that send. Close this and open Speed up again, and the wallet will check that send first."
+/**
+ * The same, for bytes an earlier Replace of this form already handed to the
+ * network with no clear answer, whose record has since left the ledger: this
+ * try wasn't sent, and nothing is said of the earlier one, which may be out.
+ */
+const AGAIN_REFUSED =
+  "The wallet didn't send the replacement again: it has recorded another send from this account that it wasn't checked against, and the two could spend the same coins. The earlier try may still have gone through. Close this and open Speed up again, and the wallet will check both first."
+/**
+ * Storage refused the record of a later try of those bytes (pending.ts
+ * RecordNotStored): this try wasn't sent, and the earlier one may be out
+ * (review of round 2, 2026-12-16; the send form's AGAIN_UNSTORED).
+ */
+const AGAIN_UNSTORED =
+  "The wallet didn't send the replacement again: it couldn't save its record of this try on this device (the browser refused to store it). The earlier try may still have gone through: check your history before you speed this payment up again."
 
 interface BumpModalProps {
   chain: ChainConfig
@@ -73,7 +93,7 @@ type Step =
   | { kind: 'choose' }
   | { kind: 'broadcasting'; built: BuiltTx }
   | { kind: 'success'; built: BuiltTx; txid: string }
-  | { kind: 'failed'; built: BuiltTx; message: string }
+  | { kind: 'failed'; built: BuiltTx; message: string; definite: boolean }
 
 /** rough vsize for the original tx, to back out its fee rate for presets */
 function estimateVbytes(segwit: boolean, nIn: number, nOut: number): number {
@@ -100,6 +120,11 @@ export default function BumpModal({
   // conflicting txs; a < b") — the retry rebuilds at >= b plus margin.
   const [nodeFloor, setNodeFloor] = useState<bigint | null>(null)
 
+  /** where the check below began; Replace records under it (handleBroadcast) */
+  const gateRef = useRef<LedgerGate | null>(null)
+  /** replacements this form handed to the network with no clear answer, by txid */
+  const handedOutRef = useRef(new Set<string>())
+
   const aliveRef = useRef(true)
   useEffect(() => {
     aliveRef.current = true
@@ -115,20 +140,41 @@ export default function BumpModal({
   useEffect(() => {
     let cancelled = false
     const prepare = async () => {
+      // A cross-chain swap is never replaced. The swap network follows the id
+      // of the payment that started it, and a replacement is another
+      // transaction with another id: the swap would be paid for and never
+      // found. The wallet's own record says which payments are swaps
+      // (xswaplog.ts); the in-flight entry's mark lasts half an hour at most.
+      // Another window may have sent the swap, so read storage first.
+      await syncXSwaps().catch(() => undefined)
+      if (cancelled) return
+      if (findXSwap(chain.id, tx.txid) !== undefined) {
+        setStep({
+          kind: 'error',
+          message: 'A swap can’t be sped up: the swap network follows this exact transaction.',
+        })
+        return
+      }
       // Build from a FRESH scan, like every send (bug audit 2026-10-27, BH5).
       // The dashboard's last scan can miss a payment sent since, and a
       // replacement that pulled in that payment's coin would cancel it. An
       // attempt the network doesn't show yet spends coins no scan can see,
       // so that waits first.
+      // The gate comes first: a payment another window records after it is
+      // one this check and the scan never saw, and Replace refuses on it
+      // (review 2026-12-11).
       let snap: AccountState
       try {
+        gateRef.current = await ledgerGate('utxo', chain.id, ledgerAccountKey(account))
         const block = await utxoUnseenBlock(chain.id, (txid) => client.txSeen(txid), tx.txid, ledgerAccountKey(account))
         if (block !== null) {
           const p = block.entry
+          // "send from a minute ago (to bc1q…)", or "swap from a minute ago": a swap is not named by the address it paid
+          const earlier = inFlightName(p, agoText(p.ts))
           throw new Error(
             block.reason === 'pending'
-              ? `Your send from ${agoText(p.ts)} (to ${p.to.slice(0, 10)}…) isn't showing on the network yet. Wait for it to appear before speeding this up — a replacement built now could cancel it.`
-              : `Couldn't check whether your send from ${agoText(p.ts)} (to ${p.to.slice(0, 10)}…) went through. Try again in a moment.`,
+              ? `Your ${earlier} isn't showing on the network yet. Wait for it to appear before speeding this up — a replacement built now could cancel it.`
+              : `Couldn't check whether your ${earlier} went through. Try again in a moment.`,
           )
         }
         snap = await scanAccount(account, client)
@@ -426,17 +472,32 @@ export default function BumpModal({
   }
 
   const handleBroadcast = (b: BuiltTx) => {
+    const gate = gateRef.current
+    if (gate === null) return // the check above hasn't run: nothing to replace yet
     setStep({ kind: 'broadcasting', built: b })
     // the replacement may land after a lost answer, like any send; once it
     // goes out it supersedes the original's record (an evicted original is
-    // never seen again and would hold sends back for half an hour)
-    broadcastUtxo(client, chain, b, { replaces: tx.txid, account: ledgerAccountKey(account) })
+    // never seen again and would hold sends back for half an hour). Every
+    // Replace records under the gate, which moves past this form's own tries.
+    broadcastUtxo(client, chain, b, { replaces: tx.txid, account: ledgerAccountKey(account), gate, laterTry: handedOutRef.current.has(b.txid) })
       .then((txid) => {
         onBumped()
         if (aliveRef.current) setStep({ kind: 'success', built: b, txid })
       })
       .catch((e) => {
-        if (aliveRef.current) setStep({ kind: 'failed', built: b, message: errMessage(e) })
+        // a try that may have gone out: a refusal of these bytes later must not say they weren't sent
+        if (e instanceof UtxoBroadcastError && !e.definite) handedOutRef.current.add(b.txid)
+        if (!aliveRef.current) return
+        setStep(
+          e instanceof AnotherTryRecorded
+            ? {
+                kind: 'error',
+                message: handedOutRef.current.has(b.txid) ? AGAIN_REFUSED : FIRST_REFUSED,
+              }
+            : e instanceof RecordNotStored && handedOutRef.current.has(b.txid)
+              ? { kind: 'error', message: AGAIN_UNSTORED }
+              : { kind: 'failed', built: b, message: errMessage(e), definite: e instanceof UtxoBroadcastError && e.definite },
+        )
       })
   }
 
@@ -678,10 +739,7 @@ export default function BumpModal({
               <div>
                 <strong>Replacement failed</strong>
                 <p>
-                  {floor !== null
-                    ? `Other pending transactions depend on this payment, so the network requires ` +
-                      `a total fee above ${floor.toString()} ${unit} to replace it. Nothing was sent.`
-                    : step.message}
+                  {floor !== null ? replacementFloorText(floor, unit, step.definite, chain.name) : step.message}
                 </p>
               </div>
             </div>

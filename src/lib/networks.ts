@@ -158,8 +158,12 @@ export const CHAINS: Record<ChainId, ChainConfig> = {
     network: { bech32: 'ltc', pubKeyHash: 0x30, scriptHash: 0x32, wif: 0xb0 },
     unitName: 'litoshis',
     decimals: 8,
-    // Conservative: above the p2wpkh dust floor under any common relay config.
-    dustLimit: 546n,
+    // Litecoin Core's DUST_RELAY_TX_FEE is 30,000 litoshi/kvB since 0.21.2
+    // (2022; litecoinspace.org runs 0.21.2.2): ten times Bitcoin's, so a
+    // p2wpkh output under 2,940 litoshi is dust and nodes refuse the send.
+    // 546 here let change between those through (review 2026-12-09).
+    dustLimit: 2_940n,
+    dustRelayFee: 30_000n,
     txVersion: 2,
     priceSymbol: 'LTC',
     color: '#345d9d',

@@ -162,21 +162,49 @@ if (devnetUsdc !== null) {
   skip('USDC insufficient-balance guard', 'no devnet balance read')
 }
 await sleep(2000)
-// The vector account's own devnet ATA is a known-live token account — the
-// exact kind of address the guard exists to reject.
+// The guard refuses an address the token program owns: a token account, the
+// classic paste mistake. The case was the vector account's own devnet ATA, but
+// the vector key is public and anyone can close that account (it was gone by
+// 2026-12-16), and an address with no account reads as an unfunded wallet, so
+// the send then stopped on the empty balance instead and this FAILed. The case
+// is now an address the token program owns, read live: that ATA while it
+// exists, else the devnet USDC mint itself (the token program owns it too, the
+// guard refuses it on the same test, and it is always there; the RPC's own
+// list of a mint's largest holders is rate-limited too often to lean on). With
+// neither read, the guard isn't exercised: a SKIP.
+const TOKEN_OWNERS = [solLib.TOKEN_PROGRAM, solLib.TOKEN_PROGRAM2022]
+const isTokenAccount = async (address) => {
+  const info = await solRpc(DEVNET, 'getAccountInfo', [address, { encoding: 'base64' }])
+  return TOKEN_OWNERS.includes(info?.value?.owner)
+}
+const ownAta = solUsdcAta(DEVNET, key0.address)
+let trapTo = null
+let trapWhy = ''
 try {
-  await withRetry(() =>
-    prepareSolSend({
-      chain: DEVNET,
-      key: key1,
-      asset: 'usdc',
-      to: solUsdcAta(DEVNET, key0.address),
-      amount: 1n,
-    }),
-  )
-  check('token-account-address trap guard', false, 'prepare unexpectedly succeeded')
+  if (await isTokenAccount(ownAta)) trapTo = ownAta
+  else if (await isTokenAccount(DEVNET.usdc.mint)) trapTo = DEVNET.usdc.mint
+  else trapWhy = "the vector account has no devnet USDC account any more, and the devnet USDC mint didn't read as the token program's"
 } catch (e) {
-  check('token-account-address trap guard', /token account, not a wallet/i.test(e.message), e.message)
+  trapWhy = `couldn't read a devnet token account to send to: ${String(e?.message ?? e).slice(0, 90)}`
+}
+if (trapTo === null) {
+  skip('token-account-address trap guard', trapWhy)
+} else {
+  const which = trapTo === ownAta ? "the vector account's own USDC account" : 'the devnet USDC mint'
+  try {
+    await withRetry(() =>
+      prepareSolSend({
+        chain: DEVNET,
+        key: key1,
+        asset: 'usdc',
+        to: trapTo,
+        amount: 1n,
+      }),
+    )
+    check(`token-account-address trap guard (${which})`, false, 'prepare unexpectedly succeeded')
+  } catch (e) {
+    check(`token-account-address trap guard (${which})`, /token account, not a wallet/i.test(e.message), e.message)
+  }
 }
 
 // --- 5. REAL devnet USDC end-to-end send ------------------------------------

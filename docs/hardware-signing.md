@@ -169,7 +169,17 @@ numbers or USB identifiers.
 software seed, decrypted into memory on unlock, ciphertext while locked —
 the same protection the scan caches already have. The xpub is not a secret
 but it maps every address and payment of the account, so it must not sit in
-the clear.
+the clear. Several windows of the wallet can be open at once and share the
+list: an add or a removal reads it again from storage and changes that
+copy, and a window takes up a list another one stored (audit 2026-12-16;
+written from a window's own copy, an add dropped an account another window
+had added). A window whose write storage refused (quota full) still reads
+what other windows store, with its own unsaved adds and removals put back
+on top by record id (`mergeHardwareRecords`), as the double-pay ledger and
+the contact book do. An account it added that storage already holds keeps
+the stored copy, one it removed and added again is no change, and one
+another window removed since it last read storage stays removed, so a
+removal made afterwards in another window sticks.
 
 **Decision on the cache key source.** A hardware account always lives *inside*
 an unlocked software wallet, so the seed-derived cache key exists whenever a
@@ -191,11 +201,15 @@ open device session is closed, `lockSecureStore()` drops the decrypted record
 list. Nothing secret existed, so nothing else needs wiping.
 
 **Erase.** `clearSecureStore()` removes `kailah.sec.hwaccounts` with every
-other `kailah.sec.*` blob (the name joins `KNOWN_NAMES`), so "erase clears
-every kailah.* key" still holds without a new plain key. Erase also calls
-`forget()` on every Ledger the origin was granted (WebHID/WebUSB) so the site
-loses device permission. The device and its funds are untouched; the wallet
-says so in the erase copy for users with hardware accounts.
+other `kailah.sec.*` blob (the name joins `KNOWN_NAMES`, and since audit
+2026-12-16 erase removes every `kailah.sec.*` key, a name a later build
+added included), so "erase clears every kailah.* key" still holds without a
+new plain key. A record this build can't read (a later build wrote it) is
+never used, and stays in storage through this build's adds and removals.
+Erase also calls `forget()` on every Ledger the origin was granted
+(WebHID/WebUSB) so the site loses device permission. The device and its
+funds are untouched; the wallet says so in the erase copy for users with
+hardware accounts.
 
 ## 6. The signer abstraction and the transaction flow
 
@@ -443,6 +457,16 @@ fixes land in `src/lib/ledger/*` with a new emulator case reproducing them.
 - **Multisig / other accounts**: the Bitcoin app supports registered wallet
   policies (`REGISTER_WALLET`, HMAC stored by the host); the record would gain
   the policy and its HMAC. Account indexes other than 0 are a field away.
+- **Swaps to another coin** ([cross-chain-swap.md](cross-chain-swap.md);
+  built for seed accounts; new in 2.9.0): a Ledger account
+  is not offered the swap. `buildSwapTx` signs with the seed's keys and
+  returns signed bytes; nothing in it plans an unsigned transaction for a
+  device. A hardware path would need that planner beside `prepareTxV2` for
+  the swap's shape (an `OP_RETURN` output that carries the instruction, and
+  change that returns to the first input's address, not to the next change
+  address), `assembleSigned` holding the result to the same plan, and an
+  emulator case for each app. What each Ledger app shows for an `OP_RETURN`
+  output, and whether it accepts that change as change, is unverified.
 
 ## 12. Found while implementing
 

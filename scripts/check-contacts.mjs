@@ -15,7 +15,10 @@
 //      rename, remove, the cap;
 //   E. storage: ciphertext at rest, nothing readable while locked, gone on
 //      erase, another wallet can't read it, and every record is checked on
-//      the way back in;
+//      the way back in; a window whose change the browser refused still
+//      reads other windows' contacts, its own unsaved changes on top, and
+//      the banner's Try again stores the book (audit 2026-12-16,
+//      r2storage-3);
 //   F. the lookalike check: a contact is trusted, an address that imitates
 //      one warns under the contact's name, and "who is this" (findKnown)
 //      speaks for contacts, own addresses and the send log only, never for a
@@ -24,7 +27,14 @@
 //      addContact, none of them fed from a history row; no engine is pulled
 //      into the App chunk (the whole static import graph is walked); the
 //      forms show the name beside the full address; activity names only
-//      what this wallet sent.
+//      what this wallet sent, and never a cross-chain swap's payment, whose
+//      other side is the swap network's address: no name, no copy button,
+//      no way to save it;
+//   H. (audit 2026-12-16) screens everyone can read: small print at WCAG AA
+//      contrast, computed from the stylesheets; Settings hints that wrap
+//      inside their row; a recovery-phrase countdown a screen reader isn't
+//      made to read out every second; no "12 words" on screens that serve
+//      restored phrases of up to 24.
 // Every address here is made up (a hash of a label) or the public BIP39 test
 // vector's: a real wallet's counterparties don't belong in a public test.
 import { readFileSync } from 'node:fs'
@@ -428,14 +438,146 @@ console.log('--- E. storage ---')
   check('E12 the parsed book hangs off the store\'s own object and nowhere else, so a lock or an erase drops it; the revision differs across lock and unlock',
     /const parsedOf = new WeakMap<object, Parsed>\(\)/.test(lib) && !/^let cache\b/m.test(lib) && r2 === 0 && r1 !== 0 && r3 !== 0 && r3 !== r1 && allContacts().length === 3)
 
+  // After one change the browser refused, a window kept its own copy of the
+  // book for good: syncContacts left it as it was, so the window never saw a
+  // contact another window saved, and its next change that landed erased
+  // that contact with no word in either window. Saving the contact again,
+  // as the banner said, was refused ("already saved"), so nothing reached
+  // the disk (audit 2026-12-16, r2storage-3). Window M writes as another
+  // window of the wallet would.
+  {
+    const realSet = globalThis.localStorage.setItem
+    /** `act` with the browser refusing every write, until the refused ones have settled */
+    const refusing = async (act) => {
+      globalThis.localStorage.setItem = () => { throw new Error('QuotaExceededError') }
+      try {
+        const out = await act()
+        await new Promise((r) => setTimeout(r, 60))
+        return out
+      } finally {
+        globalThis.localStorage.setItem = realSet
+      }
+    }
+    const windowM = await import('../src/lib/securestore.ts?window=contacts-merge')
+    await windowM.unlockSecureStore(MN)
+    /** the other window saves a contact, built on what storage holds; its write lands */
+    const theirs = async (entry) => {
+      await windowM.refreshSecure('contacts')
+      windowM.secureSet('contacts', { v: 1, list: [...(windowM.secureGet('contacts')?.list ?? []), entry] })
+      await windowM.securePersisted('contacts')
+    }
+    const names = (list) => list.map((c) => c.name).sort().join(', ')
+    const disk = async () => {
+      await sec.securePersisted('contacts')
+      await windowM.refreshSecure('contacts')
+      return names(windowM.secureGet('contacts')?.list ?? [])
+    }
+    const made = (label, name, added) => ({ id: bytes(`id ${label}`, 6).reduce((s, b) => s + b.toString(16).padStart(2, '0'), ''), name, address: solAddr(label), chain: 'sol', added })
+
+    sec.secureSet('contacts', { v: 1, list: [] })
+    const alice = addContact({ name: 'Alice', address: solAddr('m alice'), chain: 'sol' })
+    await sec.securePersisted('contacts')
+    const bob = await refusing(() => addContact({ name: 'Bob', address: solAddr('m bob'), chain: 'sol' }))
+    const bobUnstored = contactsUnstored()
+    await theirs(made('m carol', 'Carol', 9))
+    await syncContacts()
+    const seen = names(allContacts())
+    const stillUnstored = contactsUnstored()
+    renameContact(alice.id, 'Alicia')
+    const e13 = await disk()
+    check('E13 after a change the browser refused, this window still reads what another window stored: it shows that window\'s contact beside its own unsaved one (still marked unstored), and its next change that lands keeps both, where it used to erase the other window\'s contact',
+      bobUnstored && seen === 'Alice, Bob, Carol' && stillUnstored && e13 === 'Alicia, Bob, Carol' && !contactsUnstored(), `shows ${seen}; storage ${e13}`)
+
+    const dan = made('m shared', 'Dan', 10)
+    const eve = made('m eve', 'Eve', 11)
+    await refusing(() => {
+      addContact({ name: 'Dave', address: dan.address, chain: 'sol' })
+      renameContact(bob.id, 'Eve')
+    })
+    await theirs(dan)
+    await theirs(eve)
+    await syncContacts()
+    check('E13b ...and where its unsaved change would take the address or the name of a contact stored since (one name per address and one address per name within a scope), the stored contact stands: the unsaved contact goes and the unsaved rename is undone',
+      findContact('sol', dan.address)?.name === 'Dan' && findContact('sol', bob.address)?.name === 'Bob' && findContact('sol', eve.address)?.name === 'Eve' && names(allContacts()) === 'Alicia, Bob, Carol, Dan, Eve',
+      names(allContacts()))
+
+    const frank = solAddr('m frank')
+    await refusing(() => addContact({ name: 'Frank', address: frank, chain: 'sol' }))
+    const frankUnstored = contactsUnstored()
+    const savedAgain = refuses(() => addContact({ name: 'Frank', address: frank, chain: 'sol' }))
+    await theirs(made('m grace', 'Grace', 12))
+    const stored = await contacts.storeContactsAgain?.()
+    const e14 = await disk()
+    check('E14 the banner\'s Try again stores the book once there is room, with what another window stored meanwhile, and the banner goes; saving the contact again still can\'t (the book holds it already)',
+      frankUnstored && savedAgain instanceof ContactError && stored === true && !contactsUnstored() && e14 === 'Alicia, Bob, Carol, Dan, Eve, Frank, Grace', `${stored}; storage ${e14}`)
+    await refusing(() => addContact({ name: 'Heidi', address: solAddr('m heidi'), chain: 'sol' }))
+    const stillFull = await refusing(() => contacts.storeContactsAgain?.())
+    check('E14b ...while the browser still refuses, Try again says so (false) and the banner stays', stillFull === false && contactsUnstored())
+    const banner = readFileSync(new URL('../src/components/ContactsUnstored.tsx', import.meta.url), 'utf8')
+    check('E14c the banner offers Try again, which stores the book again, says when that was refused too, and no longer asks to save the contact again',
+      /void storeContactsAgain\(\)/.test(banner) && /onClick=\{retry\}/.test(banner) && /'Try again'/.test(banner) && /It still wasn&rsquo;t stored\./.test(banner) && !/save the contact again/.test(banner))
+    windowM.lockSecureStore()
+  }
+
+  // What another build of the wallet wrote (audit 2026-12-16, r2storage-5).
+  // A tab still running this build, open beside a newer one, wrote back only
+  // what it could read: a contact the newer build saved on a network this
+  // one doesn't know was erased by the next rename, add or removal here, and
+  // a book whose `v` a newer build raised read as empty and was replaced
+  // whole by the next contact saved here. The blob opens only with this
+  // wallet's key, so such an entry can only come from another build.
+  {
+    const KEY = 'kailah.sec.contacts'
+    const onDisk = async () => {
+      await sec.securePersisted('contacts')
+      await sec.refreshSecure('contacts')
+      return sec.secureGet('contacts')
+    }
+    const later = { id: '1a'.repeat(6), name: 'On a newer network', address: 'nw1' + 'q'.repeat(38), chain: 'newnet', added: 13 }
+    const noId = { name: 'No id', address: solAddr('e15 no id'), chain: 'newnet', added: 14 }
+    sec.secureSet('contacts', { v: 1, list: [later, noId] })
+    await sec.securePersisted('contacts')
+    const ivan = addContact({ name: 'Ivan', address: solAddr('e15 ivan'), chain: 'sol' })
+    renameContact(ivan.id, 'Ivan K')
+    const judy = addContact({ name: 'Judy', address: solAddr('e15 judy'), chain: 'sol' })
+    removeContact(judy.id)
+    const after = await onDisk()
+    const kept = (after?.list ?? []).filter((x) => x.chain === 'newnet')
+    check('E15 a contact this build can\'t read (another build saved it, on a network this one doesn\'t know) is kept as stored through an add, a rename and a removal here, and never shown; an entry with no id, which can\'t be told from rubbish, goes',
+      kept.length === 1 && JSON.stringify(kept[0]) === JSON.stringify(later) && allContacts().map((c) => c.name).join() === 'Ivan K' && findContact('sol', later.address) === undefined,
+      JSON.stringify((after?.list ?? []).map((x) => x.name)))
+    const ok = { id: '2b'.repeat(6), name: 'Kept by a newer build', address: solAddr('e15 newer'), chain: 'sol', added: 15 }
+    sec.secureSet('contacts', { v: 2, list: [ok] })
+    await sec.securePersisted('contacts')
+    const blob = store.get(KEY)
+    const refusedAdd = refuses(() => addContact({ name: 'Mallory', address: solAddr('e15 mallory'), chain: 'sol' }))
+    await contacts.storeContactsAgain?.() // nor does the banner's Try again
+    check('E15b a book a newer version of the wallet wrote (its v above 1) reads as empty and is never written over: saving a contact here is refused in words that say why and what to do, and storage keeps that book as it was',
+      allContacts().length === 0 && refusedAdd instanceof ContactError && refusedAdd.message === contacts.CONTACTS_NEWER &&
+        /^Your contacts were saved by a newer version of the wallet\. Reload this window; if this stays, update the wallet\.$/.test(refusedAdd.message) &&
+        store.get(KEY) === blob && (await onDisk())?.v === 2,
+      refusedAdd?.message)
+    sec.secureSet('contacts', { v: 1, list: [] })
+    await sec.securePersisted('contacts')
+  }
+
   sec.secureSet('contacts', { v: 1, list: [] })
   addContact({ name: 'Last', address: A.sol, chain: 'sol' })
   await settle()
   const had = store.has('kailah.sec.contacts')
+  // blobs under names this build doesn't know, as a later build writes them
+  // (kailah.sec.xswaps was one for 2.8.2, whose list of names lacks it; this
+  // build knows it, so kailah.sec.somethingnew is the name it doesn't)
+  store.set('kailah.sec.xswaps', 'a later build\'s blob')
+  store.set('kailah.sec.somethingnew', 'another')
+  globalThis.localStorage.key = (i) => [...store.keys()][i] ?? null
+  Object.defineProperty(globalThis.localStorage, 'length', { get: () => store.size, configurable: true })
   sec.clearSecureStore()
   check('E9 erase removes kailah.sec.contacts with the rest', had && !store.has('kailah.sec.contacts') && allContacts().length === 0 && [...store.keys()].filter((k) => k.startsWith('kailah.sec.')).length === 0)
-  const src = readFileSync(new URL('../src/lib/securestore.ts', import.meta.url), 'utf8')
-  check('E9b ...because the secure store knows the name (erase walks its list)', /const KNOWN_NAMES = \[[^\]]*'contacts'[^\]]*\]/.test(src))
+  check('E9b ...and every kailah.sec.* blob, a name this build doesn\'t know included: it no longer walks only the names it knows (audit 2026-12-16, r2storage-5)',
+    !store.has('kailah.sec.xswaps') && !store.has('kailah.sec.somethingnew'))
+  delete globalThis.localStorage.key
+  delete globalThis.localStorage.length
   await sec.unlockSecureStore(MN)
 }
 
@@ -486,7 +628,7 @@ console.log('--- F. the lookalike check ---')
   // the book and the send log together, as a send form reads them
   sec.secureSet('contacts', { v: 1, list: [] })
   const saved = addContact({ name: 'Landlord', address: friend, chain: 'sol' })
-  recordSentTo('sol', paid)
+  recordSentTo('sol', paid, sec.storeWallet())
   const live = knownAddresses([me], [fakeFriend], sentToAddresses('sol'), contactsFor('sol'))
   check('F11 a send form\'s view, from the stored book and send log: the contact is known by name, the paid address as paid, the lookalike warns',
     findKnown(friend, live, SOL_FORMAT)?.name === 'Landlord' && findKnown(paid, live, SOL_FORMAT)?.relation === 'sent' && findLookalike(fakeFriend, live, SOL_FORMAT)?.name === 'Landlord')
@@ -571,10 +713,13 @@ console.log('--- G. who writes a contact, and what the screens show ---')
     }
     return seen
   }
-  const heavy = ['evm', 'sol', 'tron', 'solswap', 'solstake', 'tronstake', 'txbuild'].map((n) => `src/lib/${n}.ts`)
+  // xswap: the module that calls the swap network (2026-12-08). What the App
+  // chunk needs of it (the fee, the servers' list, the records) is in
+  // xswapcfg.ts and xswaplog.ts, which import nothing that runs a network call.
+  const heavy = ['evm', 'sol', 'tron', 'solswap', 'solstake', 'tronstake', 'txbuild', 'xswap'].map((n) => `src/lib/${n}.ts`)
   const early = closure(['src/main.tsx', 'src/Shell.tsx', 'src/App.tsx'])
   const pulled = heavy.filter((f) => early.has(f))
-  check(`G7 nothing the shell or the unlocked wallet loads at once reaches an engine or the transaction builder: the whole static import graph from main, Shell and App (${early.size} modules, the book's among them) holds none`,
+  check(`G7 nothing the shell or the unlocked wallet loads at once reaches an engine, the transaction builder or the swap network's module: the whole static import graph from main, Shell and App (${early.size} modules, the book's among them) holds none`,
     pulled.length === 0 && early.size > 40 && ['src/lib/contacts.ts', 'src/lib/addrcheck.ts', 'src/lib/utxoaddr.ts', 'src/components/SettingsModal.tsx', 'src/components/ContactName.tsx'].every((f) => early.has(f)), pulled.join() || `${early.size} modules`)
   const bookScreens = closure(['src/components/ContactsPanel.tsx', 'src/components/ContactPicker.tsx', 'src/components/SaveContact.tsx', 'src/components/RecipientNote.tsx'])
   check('G7b ...and neither do the book\'s own screens, which load later (the walker is no dummy: from a send form it does find its engine)',
@@ -582,6 +727,15 @@ console.log('--- G. who writes a contact, and what the screens show ---')
   const settingsSrc = read('src/components/SettingsModal.tsx')
   check('G7c the Contacts page is a chunk of its own inside a boundary of its own: failing to load it shows a message there, and never reaches the shell\'s boundary, which would zero the keys',
     /const ContactsPanel = lazy\(\(\) => import\('\.\/ContactsPanel'\)\)/.test(settingsSrc) && /<ChunkBoundary fallback=\{<ChunkFailed \/>\}>\s*<Suspense[\s\S]{0,260}<ContactsPanel mode=\{mode\} knownFor=\{contactKnown\} \/>\s*<\/Suspense>\s*<\/ChunkBoundary>/.test(settingsSrc))
+  // An Activity row names a swap from the wallet's record of it, so the
+  // record's module, the hooks and the words load with the unlocked wallet.
+  // They, and the screens that show a swap's row, must stop short of the
+  // module that calls the swap network (2026-12-08).
+  const swapWords = ['src/components/xswapwords.ts', 'src/components/useXSwaps.ts', 'src/lib/xswaplog.ts', 'src/lib/xswapcfg.ts']
+  const swapScreens = ['TxRow', 'TxDetailModal', 'XSwapStatus', 'BumpModal', 'SendModal'].map((f) => `src/components/${f}.tsx`)
+  check('G7d what names a swap\'s row (its words, its hooks, the records) loads with the unlocked wallet and reaches no engine, no transaction builder and not the swap network\'s module; no screen that shows such a row reaches that module either',
+    swapWords.every((f) => early.has(f)) && heavy.every((f) => !closure(swapWords).has(f)) && swapScreens.every((f) => !closure([f]).has('src/lib/xswap.ts')),
+    [...swapWords.filter((f) => !early.has(f)), ...heavy.filter((f) => closure(swapWords).has(f)), ...swapScreens.filter((f) => closure([f]).has('src/lib/xswap.ts'))].join())
   const forms = Object.entries(sendForms).filter(([f, to]) => {
     const s = read(`src/components/${f}.tsx`)
     return /const contacts = useContactsFor\(chain\.id\)/.test(s) && /sentToAddresses\(chain\.id\),?\s*contacts,?\s*\)/.test(s) && /\{destValid && lookalike\.match === null && \(\s*<RecipientNote/.test(s) &&
@@ -600,7 +754,8 @@ console.log('--- G. who writes a contact, and what the screens show ---')
   check('G10 activity rows and transaction details show a contact\'s name for exactly its address (findContact), on all four kinds of network', rows.length === 5 && /useContact\(chainId, address\)/.test(name) && /findContact\(chainId, address\)/.test(read('src/components/useContacts.ts')))
   // who a payment came FROM is another's word: a token's contract writes it
   const guards = {
-    TxRow: /\{!unknown && tx\.direction === 'out' && \(\s*<ContactName /,
+    // ...and not the payment that started a swap: its other side is the swap network's address (2026-12-08)
+    TxRow: /\{!unknown && swap === undefined && tx\.direction === 'out' && \(\s*<ContactName /,
     TxDetailModal: /\{tx\.direction === 'out' && \(\s*<ContactName /,
     EvmCard: /\{t\.direction === 'out' && t\.tokenSymbol === undefined && \(\s*<ContactName /,
     SolCard: /\{!t\.swap && t\.direction === 'out' && \(\s*<ContactName /,
@@ -609,6 +764,33 @@ console.log('--- G. who writes a contact, and what the screens show ---')
   const unguarded = Object.entries(guards).filter(([f, re]) => { const src = read(`src/components/${f}.tsx`); return !re.test(src) || (src.match(/<ContactName\b/g) ?? []).length !== 1 || /prefix=\{?["']?from /.test(src) }).map(([f]) => f)
   check('G10b ...and only on what this wallet sent: never on a payment that arrived (a scam token\'s contract can write a contact\'s address as its sender), and never on a token the wallet doesn\'t vouch for',
     unguarded.length === 0, unguarded.join())
+  // A cross-chain swap pays the swap network's address of the hour. A plain
+  // payment to that address carries no note for the swap network and would
+  // be lost, and a name on it would vouch for whoever holds it next. So the
+  // row and the detail of a swap's payment show no contact name, offer no
+  // copy button for that address, and can't save it (2026-12-08).
+  const txRow = read('src/components/TxRow.tsx')
+  const txDetail = read('src/components/TxDetailModal.tsx')
+  const swapStatus = read('src/components/XSwapStatus.tsx')
+  const swapWordsSrc = read('src/components/xswapwords.ts')
+  const copies = (s) => [...s.matchAll(/<CopyButton\s+text=\{([^}]*)\}/g)].map((m) => m[1])
+  // what runs: comments may say "vault", the screens may not hold one
+  const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+  check('G10c the payment that started a swap is named from the wallet\'s own record of it (useXSwap), and its row and its detail show no contact name: the one name in each sits where no swap is',
+    /const swap = useXSwap\(chain\.id, tx\.txid\)/.test(txRow) && /const swap = useXSwap\(chain\.id, tx\.txid\)/.test(txDetail) &&
+      /\{tx\.counterparty !== null && !unknown && swap === undefined && incoming === undefined && \(\s*<div className="review-row">\s*<dt>\{cpLabel\}<\/dt>\s*<dd className="tx-detail-cp">\s*\{tx\.direction === 'out' && \(\s*<ContactName /.test(txDetail))
+  check('G10d the swap network\'s address is shown short and never offered to copy: the detail\'s copy buttons are the ordinary counterparty\'s (no swap) and the transaction id\'s, and the status display copies only the two transaction ids of a swap\'s ending',
+    copies(txDetail).join() === 'tx.counterparty,tx.txid' && /<span className="mono text-tertiary">\{shortAddress\(swap\.vault\)\}<\/span>/.test(txDetail) && (txDetail.match(/swap\.vault/g) ?? []).length === 1 &&
+      copies(swapStatus).join() === 'id' && (swapStatus.match(/<IdRow\b/g) ?? []).length === 2 && /<IdRow label="Payout ID" id=\{outId\}/.test(swapStatus) && /id=\{refundId\}/.test(swapStatus) &&
+      !/vault|toAddress|refundAddress|counterparty/.test(code(swapStatus)) && !/vault/.test(code(txRow)),
+    `${copies(txDetail).join()} | ${copies(swapStatus).join()}`)
+  check('G10e a row the swap network paid or returned is labelled on its word alone (useXSwapByOut), only when it arrived, and gets no name and no copy button for its sender; with a swap, the transaction has no Speed up',
+    /const incoming = swap === undefined && !unknown && tx\.direction === 'in' \? fromSwap : undefined/.test(txRow) && /const incoming = swap === undefined && !unknown && tx\.direction === 'in' \? fromSwap : undefined/.test(txDetail) &&
+      /\{incoming !== undefined && tx\.counterparty !== null && \(\s*<div className="review-row">\s*<dt>From<\/dt>\s*<dd className="review-to">\s*<span>the swap network<\/span>\s*<span className="mono text-tertiary">\{shortAddress\(tx\.counterparty\)\}<\/span>\s*<\/dd>/.test(txDetail) &&
+      /\{tx\.bumpable && onBump && swap === undefined && \(/.test(txDetail))
+  const swapUi = [txRow, txDetail, swapStatus, swapWordsSrc, read('src/components/useXSwaps.ts')]
+  check('G10f nothing that names or shows a swap writes the send log or the book: a swap\'s record is display, and makes no address trusted',
+    swapUi.every((s) => !/recordSentTo|addContact|renameContact|sentToAddresses|SaveContact|ContactPicker/.test(s)) && !/from '\.\/(?:sentlog|contacts)'/.test(read('src/lib/xswaplog.ts')))
   const css = read('src/styles.css')
   check('G11 a name can\'t reorder an address or an amount beside it: every element that shows one isolates its direction (names in a sentence of an error message are ordinary text, and hold no direction controls)', /\.recipient-name,\s*\.contact-name,\s*\.review-contact,\s*\.contact-row-name,\s*\.contact-item-name,\s*\.lookalike-name \{[^}]*unicode-bidi: isolate/.test(css))
   const scripts = readdirSync(new URL('../scripts', import.meta.url)).filter((f) => /\.mjs$/.test(f)).map((f) => `scripts/${f}`)
@@ -616,6 +798,96 @@ console.log('--- G. who writes a contact, and what the screens show ---')
   check('G13 no source file or check holds an invisible or direction-changing character: they are written as escapes, so what a reviewer sees is what runs', raw.length === 0, raw.join())
   const pkg = JSON.parse(read('package.json'))
   check('G12 this check runs in the offline suite CI runs', /\bcontacts\b/.test(pkg.scripts['check:offline']))
+}
+
+console.log('--- a11y and totals (audit 2026-12-16) ---')
+{
+  const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8')
+  const css = read('src/styles.css')
+  // WCAG 2.x contrast ratio of two #rrggbb colors
+  const channel = (v) => {
+    const s = v / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  const luminance = (hex) => {
+    const n = parseInt(hex.slice(1), 16)
+    return 0.2126 * channel(n >> 16) + 0.7152 * channel((n >> 8) & 255) + 0.0722 * channel(n & 255)
+  }
+  const contrast = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
+    return (hi + 0.05) / (lo + 0.05)
+  }
+  const root = /:root \{([^}]*)\}/.exec(css)?.[1] ?? ''
+  const token = (name) => new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6});`).exec(root)?.[1]
+  const [bg, surface, surface2, text2, text3] = ['bg', 'surface', 'surface-2', 'text-2', 'text-3'].map(token)
+  const read3 = [bg, surface, surface2].every(Boolean) && text3 !== undefined ? [bg, surface, surface2].map((b) => contrast(text3, b)) : []
+  // the formula is no dummy: black on white is 21:1, #777777 on white just misses 4.5:1
+  const formulaOk = Math.abs(contrast('#000000', '#ffffff') - 21) < 1e-9 && Math.abs(contrast('#777777', '#ffffff') - 4.48) < 0.01
+  check('H1 small print (--text-3: the fee lines, "at least" figures, field and Settings hints, the "new address" note) reads at least 4.5:1 on the page, a card and a raised card (WCAG AA), and stays a step below --text-2 (audit 2026-12-16, shell-4)',
+    formulaOk && read3.length === 3 && read3.every((r) => r >= 4.5) && text2 !== undefined && luminance(text3) < luminance(text2), read3.map((r) => r.toFixed(2)).join(' / '))
+  const offline = read('public/offline.css')
+  const offlineBg = /body \{[^}]*background: (#[0-9a-fA-F]{6});/.exec(offline)?.[1]
+  const offlineNote = /\.note \{[^}]*color: (#[0-9a-fA-F]{6});/.exec(offline)?.[1]
+  const noteRatio = offlineBg !== undefined && offlineNote !== undefined ? contrast(offlineNote, offlineBg) : 0
+  // A selected fee pill is tinted (--accent-soft, translucent) over whatever is behind it: its
+  // small print is held to 4.5:1 on that tint over the page, a card and a raised card.
+  const soft = /--accent-soft:\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\);/.exec(root)
+  const over = (hex) => {
+    const n = parseInt(hex.slice(1), 16)
+    const [r, g, b, a] = [Number(soft[1]), Number(soft[2]), Number(soft[3]), Number(soft[4])]
+    const mix = (fg, bgc) => Math.round(a * fg + (1 - a) * bgc)
+    return `#${[mix(r, n >> 16), mix(g, (n >> 8) & 255), mix(b, n & 255)].map((v) => v.toString(16).padStart(2, '0')).join('')}`
+  }
+  const rule = /\.fee-pill\.is-selected \.fee-pill-eta,\s*\.fee-pill\.is-selected \.fee-pill-eta \.text-tertiary \{\s*color: var\(--([a-z0-9-]+)\);\s*\}/.exec(css)
+  const etaColor = rule === null ? undefined : token(rule[1])
+  const tinted = soft !== null && [bg, surface, surface2].every(Boolean) ? [bg, surface, surface2].map(over) : []
+  const onTint = etaColor !== undefined && tinted.length === 3 ? tinted.map((b) => contrast(etaColor, b)) : []
+  check('H1c ...and on a selected fee pill\'s tint, its small print (the time estimate and the figure inside it) reads at least 4.5:1 over the page, a card and a raised card (final review 2026-12-16)',
+    onTint.length === 3 && onTint.every((r) => r >= 4.5) && text3 !== undefined && tinted.every((b) => contrast(text3, b) < 4.5),
+    `${rule?.[1] ?? 'no rule'}: ${onTint.map((r) => r.toFixed(2)).join(' / ')}`)
+  check('H1b ...and so does the offline screen\'s note ("Your keys and money are safe"), which had the same color written out', noteRatio >= 4.5, noteRatio.toFixed(2))
+
+  // every innermost rule of the stylesheet, comments dropped (a rule inside
+  // @media is found on its own)
+  const rules = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ sel: m[1].trim(), decls: m[2] }))
+  const keepsWidth = (decls) => /flex-shrink:\s*0\b|flex:\s*(?:none\b|\d+\s+0\b)/.test(decls)
+  const hint = rules.find((r) => r.sel === '.settings-row-hint')
+  const pinned = rules.filter((r) => /\.settings-row-hint\b|\.net-state\b/.test(r.sel) && keepsWidth(r.decls)).map((r) => r.sel)
+  const netSwitch = rules.find((r) => r.sel === '.net-switch')
+  check('H2 a Settings row\'s hint shrinks and wraps beside its label instead of running past the button (the CSV export\'s "One file: Bitcoin, Litecoin and Dogecoin history" is wider than a phone gives the row), and the networks\' on/off switch keeps its size (audit 2026-12-16, shell-8)',
+    hint !== undefined && pinned.length === 0 && /min-width:\s*0\b/.test(hint.decls) && /overflow-wrap:\s*anywhere\b/.test(hint.decls) &&
+      netSwitch !== undefined && keepsWidth(netSwitch.decls) && keepsWidth('flex-shrink: 0') && keepsWidth('flex: none') && !keepsWidth('flex: 0 1 auto'),
+    pinned.join(', '))
+
+  // A live region is read out whenever its text changes: the reveal
+  // countdown was one, so a screen reader said "58s", "57s", … every second,
+  // over each word its user was writing down.
+  const settings = read('src/components/SettingsModal.tsx')
+  const live = [...settings.matchAll(/<(\w+)\b([^>]*\b(?:aria-live=|role="(?:status|alert|log)")[^>]*)>([\s\S]*?)<\/\1>/g)]
+  const countdown = /<(\w+)\b([^>]*)>\s*Hides automatically in \{secondsLeft\}s\.\s*<\/\1>/.exec(settings)
+  const said = [...settings.matchAll(/setRevealNote\(([^)]*)\)/g)].map((m) => m[1]).filter((a) => a !== "''")
+  const srOnly = rules.find((r) => r.sel === '.sr-only')
+  check('H3 revealing the recovery phrase, the countdown on screen is no live region; a screen reader is told only when the words show and once when ten seconds are left, from a region of its own that takes no room on screen (audit 2026-12-16, shell-7)',
+    countdown !== null && !/aria-live=|role="(?:status|alert|log)"/.test(countdown[2]) && live.length >= 4 && live.every((m) => !m[3].includes('secondsLeft')) &&
+      live.some((m) => /className="sr-only"/.test(m[2]) && /^\s*\{revealNote\}\s*$/.test(m[3])) && said.length === 2 &&
+      /onReveal=\{\(\) => \{\s*setPhraseShown\(true\)\s*setRevealNote\(`The words are showing\./.test(settings) &&
+      /if \(left <= 10 && !warned\) \{\s*warned = true\s*setRevealNote\(`The words hide in /.test(settings) &&
+      srOnly !== undefined && /position:\s*absolute/.test(srOnly.decls) && /clip-path:\s*inset\(50%\)/.test(srOnly.decls) && /width:\s*1px/.test(srOnly.decls),
+    countdown === null ? 'no countdown found' : `${live.length} live regions; ${said.length} announcements`)
+
+  // A restored phrase can have 12, 15, 18, 21 or 24 words; only the create
+  // flow, which always makes 12 (128 bits), may count them.
+  const { readdirSync } = await import('node:fs')
+  const screens = [
+    ...readdirSync(new URL('../src/components', import.meta.url)).filter((f) => /\.tsx?$/.test(f)).map((f) => `src/components/${f}`),
+    ...readdirSync(new URL('../src', import.meta.url)).filter((f) => /\.tsx$/.test(f)).map((f) => `src/${f}`),
+  ]
+  const twelve = /\b(?:12|twelve)(?:\s|-|&nbsp;)+words?\b/i
+  const counting = screens.filter((f) => f !== 'src/components/CreateFlow.tsx' && twelve.test(read(f)))
+  check('H4 no screen says "12 words" of a phrase that may have been restored with up to 24 (Settings\' reveal prompt said it, then showed 24); the create flow, which always makes 12, alone counts them (audit 2026-12-16, shell-10)',
+    counting.length === 0 && screens.length > 40 && twelve.test('your 12\n            words') && twelve.test(read('src/components/CreateFlow.tsx')) &&
+      /bip39GenerateMnemonic\(wordlist, 128\)/.test(read('src/lib/keys.ts')) && /PHRASE_LENGTHS: readonly number\[\] = \[12, 15, 18, 21, 24\]/.test(read('src/components/RestoreFlow.tsx')),
+    counting.join(', '))
 }
 
 console.log(failures === 0 ? '\nAll contact checks passed.' : `\n${failures} CHECK(S) FAILED.`)

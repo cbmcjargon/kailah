@@ -3,6 +3,7 @@ import * as QRCode from 'qrcode'
 import type { SolChainConfig } from '../lib/sol'
 import Modal from './Modal'
 import CopyButton from './CopyButton'
+import PracticeAddressWarning from './PracticeAddressWarning'
 
 interface SolReceiveModalProps {
   chain: SolChainConfig
@@ -34,8 +35,9 @@ export default function SolReceiveModal({ chain, address, onClose }: SolReceiveM
   }, [address])
 
   return (
-    <Modal title="Receive SOL" onClose={onClose}>
+    <Modal title={chain.mainnet ? 'Receive SOL' : 'Receive test SOL'} onClose={onClose}>
       <div className="stack receive-body">
+        {!chain.mainnet && <PracticeAddressWarning network="Solana" coins="SOL or USDC" />}
         <div className="qr-frame">
           {qr ? (
             <img src={qr} width={240} height={240} alt={`QR code for your ${chain.name} address`} />
@@ -51,7 +53,7 @@ export default function SolReceiveModal({ chain, address, onClose }: SolReceiveM
         </div>
         <p className="text-tertiary path-caption">
           {chain.mainnet
-            ? 'Your Solana address — restorable in Phantom or Solflare with the same 12 words.'
+            ? 'Your Solana address — restorable in Phantom or Solflare with the same recovery phrase.'
             : 'Practice address on Solana devnet. Use "Get coins" for free test SOL.'}
         </p>
       </div>

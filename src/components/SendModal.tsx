@@ -31,9 +31,32 @@ import SaveContact from './SaveContact'
 import { useContactsFor } from './useContacts'
 import { knownAddresses, UTXO_FORMAT } from '../lib/lookalike'
 import { sentToAddresses } from '../lib/sentlog'
-import { agoText, EarlierSendLanded, utxoInFlightBlock, type Pending } from '../lib/pending'
+import {
+  agoText,
+  EarlierSendLanded,
+  ledgerGate,
+  NotSent,
+  RecordNotStored,
+  utxoInFlightBlock,
+  type LedgerGate,
+  type Pending,
+} from '../lib/pending'
 import { broadcastUtxo, UtxoBroadcastError } from '../lib/utxosend'
 import PrepareError from './PrepareError'
+import { inFlightName, landedAfter } from './xswapwords'
+
+/**
+ * A Retry refused before it went out (pending.ts NotSent), of bytes this form
+ * already handed to the network with no clear answer, whose record has since
+ * left the ledger: this try wasn't sent, and nothing is said of the first,
+ * which may be out (audit 2026-12-16, utxo-1; Speed up's AGAIN_REFUSED). The
+ * gate refused it: a send recorded since may spend the same coins.
+ */
+const AGAIN_REFUSED =
+  "The wallet didn't send this again: it has recorded another send from this account since, and the two could spend the same coins. The first try may still have gone through: check your history before you send this payment again."
+/** The same, when the browser refused to store the try's record (pending.ts RecordNotStored). */
+const AGAIN_UNSTORED =
+  "The wallet didn't send this again: it couldn't save its record of this try on this device (the browser refused to store it). The first try may still have gone through: check your history before you send this payment again."
 
 interface SendModalProps {
   chain: ChainConfig
@@ -50,13 +73,15 @@ interface SendModalProps {
 type Step =
   | { kind: 'form' }
   | { kind: 'preparing' }
-  | { kind: 'prepare-error'; message: string; landed?: Pending }
-  | { kind: 'review'; built: BuiltTx }
+  | { kind: 'prepare-error'; message: string; landed?: Pending; title?: string }
+  // `gate`: where the in-flight check began; Confirm's first try records under it
+  | { kind: 'review'; built: BuiltTx; gate: LedgerGate }
   // hardware account: reviewed unsigned; the device signs on demand
-  | { kind: 'hw-review'; unsigned: UnsignedTx; prevTxs: Map<string, Uint8Array> }
+  | { kind: 'hw-review'; unsigned: UnsignedTx; prevTxs: Map<string, Uint8Array>; gate: LedgerGate }
   | { kind: 'broadcasting'; built: BuiltTx }
   | { kind: 'success'; built: BuiltTx; txid: string }
-  | { kind: 'failed'; built: BuiltTx; message: string; definite: boolean }
+  // `gate`: the form's, which the Retry records under too
+  | { kind: 'failed'; built: BuiltTx; gate: LedgerGate; message: string; definite: boolean }
 
 export default function SendModal({
   chain,
@@ -90,6 +115,8 @@ export default function SendModal({
       aliveRef.current = false
     }
   }, [])
+  /** transactions this form handed to the network with no clear answer, by txid */
+  const handedOutRef = useRef(new Set<string>())
 
   useEffect(() => {
     let alive = true
@@ -160,18 +187,31 @@ export default function SendModal({
     setStep({ kind: 'preparing' })
     // One send in flight at a time: an attempt from the last half hour that
     // the network doesn't report yet could still land beside a new one
-    // (the failed screen's Retry re-sends the SAME bytes, which is safe).
-    utxoInFlightBlock(chain.id, (txid) => client.txSeen(txid), ledgerAccountKey(account))
+    // (the failed screen's Retry re-sends the SAME bytes, under this gate).
+    // The gate comes first: a send another window records after it is one
+    // this check and the scan below never saw, and Confirm refuses on it
+    // (review 2026-12-11).
+    const key = ledgerAccountKey(account)
+    let gate: LedgerGate | null = null
+    ledgerGate('utxo', chain.id, key)
+      .then((g) => {
+        gate = g
+        return utxoInFlightBlock(chain.id, (txid) => client.txSeen(txid), key)
+      })
       .then((block) => {
         if (block !== null) {
           const p = block.entry
+          // "send from a minute ago (to bc1q…)", or "swap from a minute ago": a
+          // swap is not named by the address it paid, the swap network's own
+          const earlier = inFlightName(p, agoText(p.ts))
           if (block.reason === 'landed') {
-            throw new EarlierSendLanded(p, `Your send from ${agoText(p.ts)} (to ${p.to.slice(0, 10)}…) on ${chain.name}`)
+            // after a swap, a new send repeats nothing: the notice says so (landedAfter)
+            throw new EarlierSendLanded(p, `Your ${earlier} on ${chain.name}`, landedAfter(p, 'send'))
           }
           throw new Error(
             block.reason === 'pending'
-              ? `A send from ${agoText(p.ts)} (to ${p.to.slice(0, 10)}…) may still be on its way on ${chain.name}. Wait for it to show up, or for half an hour, before sending again — sending now could pay twice.`
-              : `Couldn't check whether your send from ${agoText(p.ts)} (to ${p.to.slice(0, 10)}…) went through on ${chain.name}. Try again in a moment — sending without knowing could pay twice.`,
+              ? `A ${earlier} may still be on its way on ${chain.name}. Wait for it to show up, or for half an hour, before sending again — sending now could pay twice.`
+              : `Couldn't check whether your ${earlier} went through on ${chain.name}. Try again in a moment — sending without knowing could pay twice.`,
           )
         }
         // Always build from a FRESH scan — never a cached one. A stale UTXO set
@@ -182,7 +222,7 @@ export default function SendModal({
         return scanAccount(account, client)
       })
       .then(async (state) => {
-        if (!aliveRef.current) return
+        if (!aliveRef.current || gate === null) return
         try {
           // A sweep must see every coin: if any address's utxos failed to
           // load in THIS scan, "send everything" would quietly leave some
@@ -207,7 +247,7 @@ export default function SendModal({
             })
             const prevTxs = await fetchPrevTxs(chain, client, unsigned)
             device.reset()
-            if (aliveRef.current) setStep({ kind: 'hw-review', unsigned, prevTxs })
+            if (aliveRef.current) setStep({ kind: 'hw-review', unsigned, prevTxs, gate })
             return
           }
           const built = buildTxV2({
@@ -220,7 +260,7 @@ export default function SendModal({
             sendMax,
             changeAddress: state.nextChange.address,
           })
-          setStep({ kind: 'review', built })
+          setStep({ kind: 'review', built, gate })
         } catch (e) {
           // With some coins unreadable (a data service busy, or BlockCypher's
           // budget spent: Dogecoin's coins need its raw transactions), "not
@@ -243,30 +283,55 @@ export default function SendModal({
       })
   }
 
-  const handleBroadcast = (built: BuiltTx) => {
+  /**
+   * Every try records under the form's gate: Confirm, Sign on Ledger, and the
+   * failed screen's Retry. A Retry of bytes still on record passes it
+   * (pending.ts recordPending). Once their record is gone (a check dropped
+   * it, unseen past its half hour, or it landed and was dismissed), a send
+   * recorded since may spend the same coins, and on Bitcoin and Litecoin the
+   * Retry could replace it: the gate refuses it then (audit 2026-12-16,
+   * utxo-1). A Retry used to go without the gate.
+   */
+  const handleBroadcast = (built: BuiltTx, gate: LedgerGate) => {
     setStep({ kind: 'broadcasting', built })
     // recorded BEFORE the send (broadcastUtxo): an attempt whose answer never
     // arrives must still block the next send until the network reports it
-    broadcastUtxo(client, chain, built, { account: ledgerAccountKey(account) })
+    // bytes this form handed out with no clear answer are a later try even with their record gone
+    const opts = { account: ledgerAccountKey(account), gate, laterTry: handedOutRef.current.has(built.txid) }
+    broadcastUtxo(client, chain, built, opts)
       .then((txid) => {
         onSent()
         if (aliveRef.current) setStep({ kind: 'success', built, txid })
       })
       .catch((e) => {
-        if (aliveRef.current) {
-          setStep({
-            kind: 'failed',
-            built,
-            message: errMessage(e),
-            definite: e instanceof UtxoBroadcastError && e.definite,
-          })
+        // a try that may have gone out: a refusal of these bytes later must not say they weren't sent
+        if (e instanceof UtxoBroadcastError && !e.definite) handedOutRef.current.add(built.txid)
+        if (!aliveRef.current) return
+        // Nothing recorded, nothing sent this time (another window's send
+        // since this review's check, or a record storage refused): back to
+        // the form, whose Continue checks again, never the failed screen.
+        // Bytes this form already handed out may be out: AGAIN_* say so.
+        if (e instanceof NotSent) {
+          if (handedOutRef.current.has(built.txid)) {
+            setStep({ kind: 'prepare-error', title: 'Didn’t send it again', message: e instanceof RecordNotStored ? AGAIN_UNSTORED : AGAIN_REFUSED })
+            return
+          }
+          setStep({ kind: 'prepare-error', title: 'Not sent', message: e.message })
+          return
         }
+        setStep({
+          kind: 'failed',
+          built,
+          gate,
+          message: errMessage(e),
+          definite: e instanceof UtxoBroadcastError && e.definite,
+        })
       })
   }
 
   // Hardware: the device signs the reviewed object; the wallet verifies every
   // signature against its own digest before anything is broadcast.
-  const handleHardwareSign = async (unsigned: UnsignedTx, prevTxs: Map<string, Uint8Array>) => {
+  const handleHardwareSign = async (unsigned: UnsignedTx, prevTxs: Map<string, Uint8Array>, gate: LedgerGate) => {
     if (!isHardwareAccount(account)) return
     const built = await device.run(async (onStatus) => {
       const sigs = await ledgerSigner(account, browserTransport(true), onStatus).sign(
@@ -274,7 +339,7 @@ export default function SendModal({
       )
       return assembleSigned(unsigned, sigs)
     })
-    if (built !== null && aliveRef.current) handleBroadcast(built)
+    if (built !== null && aliveRef.current) handleBroadcast(built, gate)
   }
 
   // Scanner: parse the decoded text; null return accepts the code and closes
@@ -496,7 +561,7 @@ export default function SendModal({
 
       {step.kind === 'prepare-error' && (
         <PrepareError
-          title="Couldn’t prepare this transaction"
+          title={step.title ?? 'Couldn’t prepare this transaction'}
           message={step.message}
           landed={step.landed}
           onBack={() => setStep({ kind: 'form' })}
@@ -560,7 +625,7 @@ export default function SendModal({
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => handleBroadcast(step.built)}
+              onClick={() => handleBroadcast(step.built, step.gate)}
             >
               Confirm &amp; send
             </button>
@@ -602,7 +667,7 @@ export default function SendModal({
               type="button"
               className="btn btn-primary"
               disabled={device.busy}
-              onClick={() => void handleHardwareSign(step.unsigned, step.prevTxs)}
+              onClick={() => void handleHardwareSign(step.unsigned, step.prevTxs, step.gate)}
             >
               <IconShield size={16} />
               {device.ui.phase === 'error' ? 'Try again' : 'Sign on Ledger'}
@@ -677,7 +742,7 @@ export default function SendModal({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => handleBroadcast(step.built)}
+                onClick={() => handleBroadcast(step.built, step.gate)}
               >
                 Retry
               </button>

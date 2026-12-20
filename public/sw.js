@@ -9,14 +9,16 @@
 //   1. PWA installability + native notifications (registration.showNotification)
 //   2. A friendly offline screen when a navigation fails with no network
 
-const OFFLINE_CACHE = 'kailah-offline-v1'
+const OFFLINE_CACHE = 'kailah-offline-v2'
 const OFFLINE_ASSETS = ['/offline.html', '/offline.css', '/icon.svg']
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(OFFLINE_CACHE)
-      .then((cache) => cache.addAll(OFFLINE_ASSETS))
+      // fetched past the browser's HTTP cache: a new cache name must get the
+      // files as they are now, never a copy the HTTP cache kept from before
+      .then((cache) => cache.addAll(OFFLINE_ASSETS.map((path) => new Request(path, { cache: 'reload' }))))
       .then(() => self.skipWaiting()),
   )
 })

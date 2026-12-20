@@ -3,6 +3,7 @@ import { krakenOption, type BuyOption } from '../lib/onramp'
 import Modal from './Modal'
 import CopyButton from './CopyButton'
 import ExchangeList from './BuyOptions'
+import PracticeAddressWarning from './PracticeAddressWarning'
 import { IconExternal } from './Icons'
 
 interface TronBuyModalProps {
@@ -20,6 +21,7 @@ export default function TronBuyModal({ chain, address, onClose }: TronBuyModalPr
             Free test TRX comes from the Nile faucet — copy your address, open the faucet, and
             paste it there (it asks you to log in with a social account to stop bots).
           </p>
+          <PracticeAddressWarning network="TRON" coins="TRX or USDT" />
           <div className="address-block">
             <div className="mono address-full">{address}</div>
             <CopyButton text={address} label="Copy address" withText />

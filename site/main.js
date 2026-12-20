@@ -78,7 +78,10 @@
     })
   }
 
-  /* ---- scroll reveal ---- */
+  /* ---- scroll reveal ----
+     styles.css hides a .reveal section only under the js class that js-on.js
+     put on <html>, so a visitor without scripts sees every section. Here each
+     one fades in as it scrolls into view, or all at once with reduced motion. */
 
   var reveals = document.querySelectorAll('.reveal')
   if (reduced.matches || !('IntersectionObserver' in window)) {
@@ -105,7 +108,10 @@
   /* ---- the "checked before signing" console ----
      Cycles through three illustrative reviews. Each check ticks in turn,
      then the verdict appears. The markup already holds the first scenario
-     completed, which is what reduced-motion and no-JS visitors see. */
+     completed, which is what reduced-motion and no-JS visitors see. A
+     button under it pauses the cycle, with the review on screen shown
+     whole, until it is pressed again (WCAG 2.2.2: it changed every few
+     seconds for as long as it was in view; audit 2026-12-16). */
 
   var SCENARIOS = [
     {
@@ -173,10 +179,12 @@
 
     var checkTemplate = checksEl ? checksEl.querySelector('.check') : null
     var rowTemplate = rowsEl ? rowsEl.querySelector('.row') : null
+    var pauseBtn = document.querySelector('[data-c-pause]')
     var index = 0
     var timers = []
     var visible = false
     var running = false
+    var paused = false
 
     function later(fn, ms) {
       timers.push(window.setTimeout(fn, ms))
@@ -253,7 +261,7 @@
     }
 
     function start() {
-      if (running) return
+      if (running || paused) return
       running = true
       clearTimers()
       build(SCENARIOS[index])
@@ -265,9 +273,39 @@
     function stop() {
       running = false
       clearTimers()
+      // stopped mid-switch, the console would stay faded out
+      consoleEl.classList.remove('is-switching')
+    }
+
+    // The review on screen, whole and still: its checks up to the first
+    // that stops, and the verdict.
+    function settle(s) {
+      build(s)
+      var items = checksEl.querySelectorAll('.check')
+      for (var i = 0; i < items.length; i++) {
+        var ok = s.checks[i][1]
+        items[i].classList.add(ok ? 'is-ok' : 'is-stop')
+        if (!ok) break
+      }
+      verdictEl.classList.add(s.verdict[0] === 'ok' ? 'is-ok' : 'is-stop')
+    }
+
+    function togglePause() {
+      paused = !paused
+      pauseBtn.textContent = paused ? 'Play animation' : 'Pause animation'
+      if (paused) {
+        stop()
+        settle(SCENARIOS[index])
+      } else if (visible) {
+        start()
+      }
     }
 
     if (titleEl && netEl && rowsEl && checksEl && verdictEl && verdictText && checkTemplate && rowTemplate) {
+      if (pauseBtn) {
+        pauseBtn.hidden = false
+        pauseBtn.addEventListener('click', togglePause)
+      }
       if ('IntersectionObserver' in window) {
         new IntersectionObserver(
           function (entries) {

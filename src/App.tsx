@@ -26,9 +26,9 @@ import type {
 } from './lib/types'
 import { CHAINS, chainsForMode } from './lib/networks'
 import { deriveAccount } from './lib/keys'
-import { expectCredit, newAlertBook, receivedAmount } from './lib/alerts'
+import { expectCredit, newAlertBook, receivedAmount, utxoAlertBaseline, utxoReceived, type UtxoScan } from './lib/alerts'
 import { scanAccount } from './lib/scanner'
-import { afterScanFailure, pollDue, pollMayStart, type PollBackoff } from './lib/pollbackoff'
+import { afterScanFailure, partialRescanDue, pollDue, pollMayStart, type PollBackoff } from './lib/pollbackoff'
 import {
   forgetStateSnapshot,
   loadStateSnapshot,
@@ -37,10 +37,12 @@ import {
 } from './lib/statecache'
 import { forget as forgetAddrCache } from './lib/addrcache'
 import {
+  addHardwareRecord,
   hardwareAccount,
   hardwareSlotKey,
   loadHardwareRecords,
-  saveHardwareRecords,
+  onHardwareRecordsChange,
+  removeHardwareRecord,
 } from './lib/hwaccount'
 import type { EvmChainConfig, EvmChainId, EvmKey, EvmUiState } from './lib/evm'
 import { formatEvmAmount } from './lib/units'
@@ -48,6 +50,8 @@ import { formatEvmAmount } from './lib/units'
 import { txsToCsv } from './lib/csvexport'
 import { getClient } from './lib/api'
 import { fetchPrices, fetchPriceHistory } from './lib/prices'
+import { priceStampNow } from './lib/pricestamp'
+import type { PriceStamp } from './lib/pricestamp'
 import { formatCoin } from './lib/format'
 import { biometricAvailable, disableBiometric, enrollBiometric, hasBiometricVault } from './lib/biometric'
 import { IS_EXTENSION } from './platform'
@@ -62,14 +66,17 @@ import type { TronChainConfig, TronChainId, TronKey, TronUiState } from './lib/t
 import type { SolChainConfig, SolChainId, SolKey, SolUiState } from './lib/sol'
 import { loadEvm, loadSol, loadTron, useEngine } from './engines'
 import {
+  autoPickNote,
+  decideNetworks,
   decideShown,
   engineShown,
   isNetworkShown,
   loadNetworkPrefs,
   networksForMode,
+  onNetworkPrefsChange,
   REAL_NETWORKS,
   realNetworkActivity,
-  saveNetworkPrefs,
+  setNetworkShown,
   type NetworkPrefs,
   type RealNetworkId,
 } from './lib/netprefs'
@@ -97,8 +104,6 @@ const HardwareImportModal = lazy(() => import('./components/HardwareImportModal'
 /** A slot never scanned yet (a just-added hardware account has no initial entry). */
 const EMPTY_SLOT = { account: null, loading: false, error: null }
 const PRICE_REFRESH_MS = 60 * 1000
-/** A scan that missed some coins is scanned in full again this often, not on every poll. */
-const PARTIAL_RESCAN_MS = 10 * 60 * 1000
 const PRICE_SYMBOLS = [
   ...Object.values(CHAINS).flatMap((c) => (c.priceSymbol !== undefined ? [c.priceSymbol] : [])),
   'USDC',
@@ -179,6 +184,8 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   const [mode, setMode] = useState<NetMode>(readStoredMode)
   const [chainStates, setChainStates] = useState<ChainStates>(initialChainStates)
   const [prices, setPrices] = useState<Record<string, number>>({})
+  // when the price feed last gave each price: a check that leans on one asks its age
+  const [priceStamps, setPriceStamps] = useState<Record<string, PriceStamp>>({})
   const [priceHistory, setPriceHistory] = useState<Record<string, PricePoint[]>>({})
   const [settingsOpen, setSettingsOpen] = useState(false)
   // the dashboard's "N networks hidden — show" opens Settings at that section
@@ -379,8 +386,8 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   // overwrite a fresher one, and nothing writes after lock/erase (which
   // advance the map, orphaning every in-flight scan).
   const balanceSeqRef = useRef<Partial<Record<string, number>>>({})
-  // last known total (confirmed + pending) per chain, for received-coin alerts
-  const lastTotalsRef = useRef<Partial<Record<string, bigint>>>({})
+  // the last complete scan per chain (its total and its rows), for received-coin alerts
+  const lastTotalsRef = useRef<Partial<Record<string, UtxoScan>>>({})
   // manual refresh pressed while a scan was in flight → run a real scan after
   const pendingManualScanRef = useRef<Partial<Record<string, { quick: boolean }>>>({})
   // stable self-reference so the finally-handler can relaunch without a
@@ -491,15 +498,13 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
       // the snapshot's own flag: a real scan that missed some coins isn't one,
       // and treating it as one made every poll a full scan (bug audit BL10).
       // But a quick pass that finds the balance unchanged keeps that partial
-      // scan until the balance moves, missing coins and all: it gets a full
-      // scan again every PARTIAL_RESCAN_MS, not every poll (review
-      // 2026-10-28; DOGE stays quick, for BlockCypher's budget).
+      // scan until the balance moves, missing coins or history and all: it
+      // gets a full scan again every PARTIAL_RESCAN_MS, not every poll
+      // (pollbackoff.ts partialRescanDue; DOGE stays quick, for BlockCypher's
+      // budget).
       const snapshotOnly = baseline?.snapshot === true
       const budgetChain = chain.providers[0]?.kind === 'blockcypher'
-      const partialDue =
-        baseline?.incomplete?.utxos === true &&
-        baseline.snapshot !== true &&
-        Date.now() - (fullScanAtRef.current[key] ?? 0) >= PARTIAL_RESCAN_MS
+      const partialDue = partialRescanDue(baseline, fullScanAtRef.current[key], Date.now())
       const prevAccount =
         opts?.quick === true && baseline !== undefined && (budgetChain || (!snapshotOnly && !partialDue))
           ? baseline
@@ -535,11 +540,14 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
             }))
             return
           }
-          const total = state.balance.confirmed + state.balance.unconfirmed
-          const prev = lastTotalsRef.current[key]
-          lastTotalsRef.current[key] = total
-          if (prev !== undefined && total > prev) {
-            const msg = `Received ${formatCoin(total - prev, chain.decimals)} ${chain.ticker}`
+          // the growth, less what the account's own sends that left the network
+          // gave back (lib/alerts.ts; audit 2026-12-16, utxo-5)
+          const got = utxoReceived(lastTotalsRef.current[key], state)
+          // a scan whose history came back short is no baseline, unless there
+          // is none yet (alerts.ts utxoAlertBaseline)
+          lastTotalsRef.current[key] = utxoAlertBaseline(lastTotalsRef.current[key], state)
+          if (got !== null) {
+            const msg = `Received ${formatCoin(got, chain.decimals)} ${chain.ticker}`
             pushToast(label, msg)
             // The OS notification stays generic on purpose — it can surface on a
             // locked screen, so the exact amount lives only in the in-app toast.
@@ -746,7 +754,9 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
             // before, rather than nothing (they prune after a few days anyway)
             else if (txs.length === 0) txs = lib.rememberedSolHistory(chain, key.address)
             if (stakeRes.status === 'fulfilled') stakeAccounts = stakeRes.value
-            lookupFailed = txsRes.status === 'rejected' || stakeRes.status === 'rejected'
+            // a list with rows missing (the USDC account's couldn't be read) is one too
+            lookupFailed =
+              txsRes.status === 'rejected' || stakeRes.status === 'rejected' || txsRes.value.partial === true
           }
           if (!isCurrent()) return
           manualWaitingRef.current[chain.id] = false
@@ -832,8 +842,10 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
               },
             }))
             try {
-              txs = await lib.fetchTronHistory(chain, key.address, prev.txs)
-              lookupFailed = false
+              const read = await lib.fetchTronHistory(chain, key.address, prev.txs)
+              txs = read
+              // a half that kept its old rows is a lookup that failed too
+              lookupFailed = read.partial === true
             } catch {
               // history is best-effort, but the card says it couldn't load
               lookupFailed = true
@@ -944,30 +956,66 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
     for (const chain of shownIn(tron.lib.tronChainsForMode(mode), netPrefsRef.current)) refreshTron(chain)
   }, [mode, tron.lib, tronKey, refreshTron])
 
+  // ---- networks shown: a new choice ---------------------------------------
+  // Hiding just stops scanning and polling (in-flight scans settle unseen).
+  // Showing starts a normal refresh of whatever appeared in the current mode —
+  // in practice mode that is the test twin, if any. An engine not loaded yet
+  // loads now (its `wanted` flips on this render) and its effect above runs
+  // the first scan. A choice made here, picked below or stored by another
+  // window of the wallet is taken up the same way. Every change is built on a
+  // fresh read of storage (lib/netprefs.ts), never on this window's copy,
+  // which is read once, at unlock: a toggle here put back a network another
+  // window had hidden, or hid one it had shown, and from then on it was never
+  // scanned (audit 2026-12-16, r2storage-2).
+  const applyNetPrefs = useCallback(
+    (prefs: NetworkPrefs | null) => {
+      const before = netPrefsRef.current
+      if ((before?.shown.join() ?? null) === (prefs?.shown.join() ?? null)) return
+      netPrefsRef.current = prefs
+      setNetPrefs(prefs)
+      const m = modeRef.current
+      const appeared = (c: { id: string }) =>
+        !isNetworkShown(before, c.id) && isNetworkShown(prefs, c.id)
+      for (const chain of chainsForMode(m).filter(appeared)) startChain(chain)
+      for (const chain of (evmRef.current?.evmChainsForMode(m) ?? []).filter(appeared)) refreshEvm(chain)
+      for (const chain of (solRef.current?.solChainsForMode(m) ?? []).filter(appeared)) refreshSol(chain)
+      for (const chain of (tronRef.current?.tronChainsForMode(m) ?? []).filter(appeared)) refreshTron(chain)
+    },
+    [startChain, refreshEvm, refreshSol, refreshTron],
+  )
+  // another window's choice, as soon as a re-read brings it in (and one that
+  // came in between this window's first render and now)
+  useEffect(() => {
+    const off = onNetworkPrefsChange(() => applyNetPrefs(loadNetworkPrefs()))
+    applyNetPrefs(loadNetworkPrefs())
+    return off
+  }, [applyNetPrefs])
+
   // An undecided wallet (one that predates the chooser, or a restore) picks
   // its networks once its first real-mode scan of all nine has answered:
   // the defaults plus every network with funds or history, plus any whose
   // scan couldn't tell (an engine that failed to load counts as that).
-  // Never hides funds the user already holds.
+  // Never hides funds the user already holds. The pick is stored only while
+  // storage holds no choice at all (decideNetworks): one another window made
+  // meanwhile stands, and is taken up here instead.
+  const pickedRef = useRef(false)
   useEffect(() => {
-    if (mode !== 'real' || netPrefs !== null) return
-    const shown = decideShown(
-      realNetworkActivity(
-        { utxo: chainStates, evm: evmStates, sol: solStates, tron: tronStates },
-        { evm: evm.failed, sol: sol.failed, tron: tron.failed },
-      ),
+    if (mode !== 'real' || netPrefs !== null || pickedRef.current) return
+    const activity = realNetworkActivity(
+      { utxo: chainStates, evm: evmStates, sol: solStates, tron: tronStates },
+      { evm: evm.failed, sol: sol.failed, tron: tron.failed },
     )
-    if (shown === null || netPrefsRef.current !== null) return
-    const prefs = saveNetworkPrefs(shown)
-    netPrefsRef.current = prefs
-    setNetPrefs(prefs)
-    const hidden = REAL_NETWORKS.length - prefs.shown.length
-    if (hidden > 0) {
-      pushToast(
-        'Networks',
-        `${hidden} ${hidden === 1 ? 'network with no funds or history is' : 'networks with no funds or history are'} now hidden and not checked. Show ${hidden === 1 ? 'it' : 'them'} any time in Settings › Networks shown.`,
-      )
-    }
+    const shown = decideShown(activity)
+    if (shown === null) return
+    pickedRef.current = true
+    void decideNetworks(shown).then((outcome) => {
+      if (outcome === null || outcome.prefs === null) return
+      applyNetPrefs(outcome.prefs)
+      // only a pick this window made is announced; found nothing anywhere: it
+      // also says to check the phrase (netprefs.ts)
+      const note = outcome.picked ? autoPickNote(activity, outcome.prefs.shown) : null
+      if (note !== null) pushToast('Networks', note)
+    })
   }, [
     mode,
     netPrefs,
@@ -979,6 +1027,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
     sol.failed,
     tron.failed,
     pushToast,
+    applyNetPrefs,
   ])
 
   // Hardware accounts get their own effect: adding or removing one must not
@@ -1059,7 +1108,11 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
     const load = () => {
       fetchPrices(PRICE_SYMBOLS)
         .then((p) => {
-          if (!cancelled) setPrices((prev) => ({ ...prev, ...p }))
+          if (cancelled) return
+          setPrices((prev) => ({ ...prev, ...p }))
+          // a symbol the feed left out keeps its value, and its old stamp
+          const at = priceStampNow()
+          setPriceStamps((prev) => ({ ...prev, ...Object.fromEntries(Object.keys(p).map((s) => [s, at])) }))
         })
         .catch(() => {
           /* keep last known prices */
@@ -1206,64 +1259,76 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   }, [])
 
   // ---- networks shown -------------------------------------------------------
-  // Hiding just stops scanning and polling (in-flight scans settle unseen).
-  // Showing starts a normal refresh of whatever appeared in the current mode —
-  // in practice mode that is the test twin, if any. An engine not loaded yet
-  // loads now (its `wanted` flips on this render) and its effect above runs
-  // the first scan.
+  // A toggle in Settings, on a fresh read of storage (applyNetPrefs above).
   const handleSetNetworkShown = useCallback(
     (id: RealNetworkId, show: boolean) => {
-      const before = netPrefsRef.current
-      const current = before?.shown ?? REAL_NETWORKS
-      const next = show ? [...current, id] : current.filter((x) => x !== id)
-      if (next.length === 0) return // at least one network stays shown
-      const prefs = saveNetworkPrefs(next)
-      netPrefsRef.current = prefs
-      setNetPrefs(prefs)
-      const m = modeRef.current
-      const appeared = (c: { id: string }) =>
-        !isNetworkShown(before, c.id) && isNetworkShown(prefs, c.id)
-      for (const chain of chainsForMode(m).filter(appeared)) startChain(chain)
-      for (const chain of (evmRef.current?.evmChainsForMode(m) ?? []).filter(appeared)) refreshEvm(chain)
-      for (const chain of (solRef.current?.solChainsForMode(m) ?? []).filter(appeared)) refreshSol(chain)
-      for (const chain of (tronRef.current?.tronChainsForMode(m) ?? []).filter(appeared)) refreshTron(chain)
+      void setNetworkShown(id, show).then((prefs) => {
+        if (prefs !== null) applyNetPrefs(prefs)
+      })
     },
-    [startChain, refreshEvm, refreshSol, refreshTron],
+    [applyNetPrefs],
   )
 
   // ---- hardware accounts: add / remove ------------------------------------
+  // Every change is built on a fresh read of storage (addHardwareRecord,
+  // removeHardwareRecord), never on this window's copy, which is read once,
+  // at unlock: an add here dropped a Ledger account another window had
+  // added, and a removal put back one it had removed (audit 2026-12-16,
+  // r2storage-2). A list another window stored is taken up the same way, so
+  // its accounts show (and its import's duplicate check sees them) here too.
   // Storage writes stay outside state updaters (StrictMode may run those twice).
-  const handleHardwareAdded = useCallback((rec: HardwareAccountRecord) => {
-    const next = [...hwRecordsRef.current.filter((r) => r.id !== rec.id), rec]
-    saveHardwareRecords(next)
+  const applyHwRecords = useCallback((next: HardwareAccountRecord[]) => {
+    const before = hwRecordsRef.current
+    if (JSON.stringify(before) === JSON.stringify(next)) return
+    for (const rec of before) {
+      if (next.some((r) => r.id === rec.id)) continue
+      const key = hardwareSlotKey(rec)
+      const acct = hwAccountsRef.current.find((a) => a.record.id === rec.id)
+      // its cached view of the chain goes too (public data, but this account's map)
+      forgetStateSnapshot(key)
+      if (acct !== undefined) forgetAddrCache(acct.xpubs.xpub)
+      balanceSeqRef.current[key] = (balanceSeqRef.current[key] ?? 0) + 1
+      // A scan in flight for it can't release its guard any more (the bump
+      // above orphans it): clear the slot's bookkeeping, or re-adding the same
+      // account spun until lock (bug audit 2026-10-27, BM29)
+      delete scanInFlightRef.current[key]
+      delete pendingManualScanRef.current[key]
+      delete escalatedRef.current[key]
+      delete lastTotalsRef.current[key]
+      setChainStates((s) => {
+        const copy = { ...s }
+        delete copy[key]
+        return copy
+      })
+    }
+    hwRecordsRef.current = next
     setHwRecords(next)
   }, [])
+  // another window's list, as soon as a re-read brings it in (and one that
+  // came in between this window's first render and now)
+  useEffect(() => {
+    const off = onHardwareRecordsChange(() => applyHwRecords(loadHardwareRecords()))
+    applyHwRecords(loadHardwareRecords())
+    return off
+  }, [applyHwRecords])
 
-  const handleHardwareRemove = useCallback((id: string) => {
-    const rec = hwRecordsRef.current.find((r) => r.id === id)
-    if (rec === undefined) return
-    const next = hwRecordsRef.current.filter((r) => r.id !== id)
-    saveHardwareRecords(next)
-    const key = hardwareSlotKey(rec)
-    const acct = hwAccountsRef.current.find((a) => a.record.id === id)
-    // its cached view of the chain goes too (public data, but this account's map)
-    forgetStateSnapshot(key)
-    if (acct !== undefined) forgetAddrCache(acct.xpubs.xpub)
-    balanceSeqRef.current[key] = (balanceSeqRef.current[key] ?? 0) + 1
-    // A scan in flight for it can't release its guard any more (the bump
-    // above orphans it): clear the slot's bookkeeping, or re-adding the same
-    // account spun until lock (bug audit 2026-10-27, BM29)
-    delete scanInFlightRef.current[key]
-    delete pendingManualScanRef.current[key]
-    delete escalatedRef.current[key]
-    delete lastTotalsRef.current[key]
-    setChainStates((s) => {
-      const copy = { ...s }
-      delete copy[key]
-      return copy
-    })
-    setHwRecords(next)
-  }, [])
+  const handleHardwareAdded = useCallback(
+    (rec: HardwareAccountRecord) => {
+      void addHardwareRecord(rec).then((next) => {
+        if (next !== null) applyHwRecords(next)
+      })
+    },
+    [applyHwRecords],
+  )
+
+  const handleHardwareRemove = useCallback(
+    (id: string) => {
+      void removeHardwareRecord(id).then((next) => {
+        if (next !== null) applyHwRecords(next)
+      })
+    },
+    [applyHwRecords],
+  )
 
   // ---- CSV export: one combined file for all visible chains with history ----
   // A single download (browsers block multiple downloads from one gesture);
@@ -1332,7 +1397,8 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
 
   // ---- render --------------------------------------------------------------
   const modeHwAccounts = hwAccounts.filter((a) => chainsForMode(mode).some((c) => c.id === a.chain))
-  // the networks handleExportCsv will write, named on the Settings row
+  // the networks handleExportCsv reads, and the ones it will write, named on the Settings row
+  const csvCovers = [...shownIn(chainsForMode(mode), netPrefs), ...modeHwAccounts.map((a) => CHAINS[a.chain])].map((c) => c.name)
   const csvNetworks = [
     ...shownIn(chainsForMode(mode), netPrefs).filter((c) => (chainStates[c.id]?.account?.txs.length ?? 0) > 0),
     ...modeHwAccounts.filter((a) => (chainStates[hardwareSlotKey(a.record)]?.account?.txs.length ?? 0) > 0).map((a) => CHAINS[a.chain]),
@@ -1340,6 +1406,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
 
   // counted from netprefs' own id lists: an engine that never loaded has no chain configs here
   const hiddenCount = networksForMode(mode).filter((id) => !isNetworkShown(netPrefs, id)).length
+  const shownNetworks = networksForMode(mode).filter((id) => isNetworkShown(netPrefs, id))
   // real networks known to hold something — hiding one of these takes a second tap
   const realActivity = realNetworkActivity({
     utxo: chainStates,
@@ -1372,11 +1439,13 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
         tronKey={tronKey}
         tronStates={tronStates}
         hiddenCount={hiddenCount}
+        shownNetworks={shownNetworks}
         onShowHidden={() => {
           setSettingsSection('networks')
           setSettingsOpen(true)
         }}
         prices={prices}
+        priceStamps={priceStamps}
         priceHistory={priceHistory}
         onRequestModeChange={requestModeChange}
         onRefreshChain={refreshChain}
@@ -1414,6 +1483,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           onToggleNotify={handleToggleNotify}
           onExportCsv={handleExportCsv}
           csvNetworks={csvNetworks}
+          csvCovers={csvCovers}
           hwRecords={hwRecords}
           onAddHardware={() => setHwImportOpen(true)}
           onRemoveHardware={handleHardwareRemove}

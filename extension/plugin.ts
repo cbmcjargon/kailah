@@ -28,7 +28,15 @@ const ICON_SIZES = [16, 32, 48, 128] as const
 const FROM_PUBLIC = [
   'icon.svg', // favicon link in index.html
   'icon-192.png', // notification icon (src/lib/notify.ts)
+  'badge-96.png', // the notification's monochrome badge (src/lib/notify.ts; Android draws its alpha alone)
 ]
+
+/**
+ * index.html's own message inside #root, with a link that reloads the page,
+ * for when the app's script doesn't load; React replaces it on its first
+ * render. check-headers G holds the web build's page to the same pattern.
+ */
+export const BOOT_FALLBACK = /<div id="root">\s*<p class="boot-fallback">[^<]+<a href="">[^<]+<\/a>[^<]*<\/p>/
 
 /** Web-only files that must never appear in the extension package. */
 const FORBIDDEN = ['sw.js', '_headers', 'manifest.webmanifest', 'offline.html', 'offline.css', 'apple-touch-icon.png']
@@ -73,6 +81,9 @@ function checkPackage(bundle: OutputBundle, webCsp: string): void {
     if (!/\bsrc="\/assets\/[\w.-]+\.js"/.test(tag)) throw new Error(`index.html has a non-packaged script: ${tag}`)
   }
   if (/<script\b[^>]*>[^<\s]/.test(html)) throw new Error('index.html has an inline script')
+  // Words of its own inside #root, with a reload link, for when the app's
+  // script doesn't load: never an empty page (audit 2026-12-16, r2surfaces-2).
+  if (!BOOT_FALLBACK.test(html)) throw new Error('index.html lost its message for an app that does not load (#root)')
 
   // The background worker caches nothing, intercepts nothing, fetches nothing.
   const bg = source(bundle, 'background.js')

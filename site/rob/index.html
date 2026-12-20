@@ -66,10 +66,10 @@
             Four ways crypto gets stolen or lost, staged right here. First, see whether you can catch each one
             yourself. Then play the thief and watch Kailah stop you. Its checks are copied line for line from the
             wallet's own source code, and a test in the wallet's suite runs them beside the wallet's code on every
-            change: the same verdict on 81,200 cases.
+            change: the same verdict on 86,200 cases.
           </p>
           <p class="honest">
-            Hobby-grade and maintained by one person. Its security reviews were AI-assisted, not a third-party audit.
+            Maintained by one person. Its security reviews were AI-assisted, not a third-party audit.
             Keep amounts small.
           </p>
           <noscript>
@@ -400,8 +400,8 @@
           <ul class="rb-grid">
             <li class="card">
               <span class="card-ico"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-swap" /></svg></span>
-              <h3>Swaps can't hide a drain</h3>
-              <p>A swap service builds the swap. Kailah reads every instruction, allows only the programs a swap needs, pins where tokens leave and arrive to your own accounts, and refuses any extra transfer.</p>
+              <h3>Solana swaps can't hide a drain</h3>
+              <p>On Solana, a swap service builds the swap. Kailah reads every instruction, allows only the programs a swap needs, pins where tokens leave and arrive to your own accounts, and refuses any extra transfer.</p>
             </li>
             <li class="card">
               <span class="card-ico"><svg class="ico" aria-hidden="true" focusable="false"><use href="#i-usb" /></svg></span>
@@ -469,8 +469,9 @@
             <p class="eyebrow">How this page is checked</p>
             <h2 class="h2" id="proof-title">Copied, then held to the original.</h2>
             <p class="sub">
-              The lookalike check, the TRON decoder and the Dogecoin hash check on this page are copies of
-              <code>src/lib/lookalike.ts</code>, <code>src/lib/tron.ts</code> and <code>src/lib/rawtxcache.ts</code>.
+              The address rules, the lookalike check, the TRON decoder and the Dogecoin hash check on this page are
+              copies of <code>src/lib/addrcheck.ts</code>, <code>src/lib/lookalike.ts</code>, <code>src/lib/tron.ts</code>
+              and <code>src/lib/rawtxcache.ts</code>.
               A test in the wallet's suite, <code>scripts/check-sitedemo.mjs</code>, runs them beside the wallet's own
               modules on every change, on the cases below, and fails if a single verdict differs. The retry lanes
               illustrate the rule in <code>src/lib/evm.ts</code>; everything else here runs for real, in your browser.
@@ -480,8 +481,8 @@
               <li><b>60,000</b> address checks</li>
               <li><b>6,600</b> staged node replies</li>
               <li><b>9,000</b> randomly damaged transactions</li>
-              <li><b>3,000</b> SHA-256 hashes</li>
-              <li><b>2,600</b> more: addresses, histories, Dogecoin IDs</li>
+              <li><b>4,000</b> SHA-256 and Keccak-256 hashes</li>
+              <li><b>6,600</b> more: addresses, histories, Dogecoin IDs</li>
             </ul>
             <div class="cta-row">
               <a class="btn btn-primary btn-lg" href="https://kailah-wallet.netlify.app">

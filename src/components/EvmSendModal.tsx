@@ -26,7 +26,7 @@ import SaveContact from './SaveContact'
 import { useContactsFor } from './useContacts'
 import { EVM_FORMAT, knownAddresses } from '../lib/lookalike'
 import { sentToAddresses } from '../lib/sentlog'
-import { agoText, EarlierSendLanded, type Pending, type PendingEvm } from '../lib/pending'
+import { agoText, EarlierSendLanded, NotSent, type Pending, type PendingEvm } from '../lib/pending'
 import PrepareError from './PrepareError'
 
 interface EvmSendModalProps {
@@ -48,7 +48,7 @@ type Asset = 'token' | 'gas'
 type Step =
   | { kind: 'form' }
   | { kind: 'preparing' }
-  | { kind: 'prepare-error'; message: string; landed?: Pending; waiting?: PendingEvm }
+  | { kind: 'prepare-error'; message: string; landed?: Pending; waiting?: PendingEvm; title?: string }
   | { kind: 'review'; prepared: PreparedEvmSend }
   | { kind: 'broadcasting' }
   | { kind: 'success'; hash: string; prepared: PreparedEvmSend }
@@ -161,20 +161,28 @@ export default function EvmSendModal({
         }
       })
       .catch((e) => {
-        if (aliveRef.current) {
-          const definite = e instanceof EvmBroadcastError && e.definite
-          // An unclear failure may hide a transaction that actually reached
-          // the mempool (e.g. a timeout after acceptance), so any retry must
-          // reuse this nonce rather than take a fresh one. A refusal by every
-          // node took nothing, so it changes nothing about the nonce, not
-          // even "nonce too low": when a replacement is refused that way, the
-          // send it replaced has usually just mined, and only a retry at the
-          // same nonce finds that out and says so. prepareEvmSend ends the
-          // retry once the nonce is used (EvmNonceSettled); clearing it here
-          // let the next try pay a second time (review 2026-10-28).
-          if (!definite) setRetryNonce(prepared.request.nonce)
-          setStep({ kind: 'failed', prepared, message: evmErrorText(e, chain), definite })
+        if (!aliveRef.current) return
+        if (e instanceof NotSent) {
+          // refused before anything went out (another window's send since
+          // this review's check, or a record storage refused), its record
+          // taken back: Continue checks again. The retry nonce stays as it
+          // was: a first try's nonce was never used, and a retry's earlier
+          // attempt may still land.
+          setStep({ kind: 'prepare-error', title: 'Not sent', message: e.message })
+          return
         }
+        const definite = e instanceof EvmBroadcastError && e.definite
+        // An unclear failure may hide a transaction that actually reached
+        // the mempool (e.g. a timeout after acceptance), so any retry must
+        // reuse this nonce rather than take a fresh one. A refusal by every
+        // node took nothing, so it changes nothing about the nonce, not
+        // even "nonce too low": when a replacement is refused that way, the
+        // send it replaced has usually just mined, and only a retry at the
+        // same nonce finds that out and says so. prepareEvmSend ends the
+        // retry once the nonce is used (EvmNonceSettled); clearing it here
+        // let the next try pay a second time (review 2026-10-28).
+        if (!definite) setRetryNonce(prepared.request.nonce)
+        setStep({ kind: 'failed', prepared, message: evmErrorText(e, chain), definite })
       })
   }
 
@@ -187,6 +195,12 @@ export default function EvmSendModal({
         const sendable = customToken?.address ?? chain.token.address
         if (r.token.toLowerCase() !== sendable.toLowerCase()) {
           return `That payment code asks for a different token (contract ${r.token.slice(0, 10)}…) — this form sends ${customToken?.symbol ?? chain.token.symbol}.`
+        }
+        // switching to the token with no amount named clears the amount typed for the other coin, as the
+        // asset buttons do (audit 2026-12-16): an amount typed in ETH never stands as the same figure in USDC
+        if (customToken === undefined && asset !== 'token' && !(r.amount !== undefined && r.amount > 0n)) {
+          setSendMax(false)
+          setAmountStr('')
         }
         if (customToken === undefined) setAsset('token')
         const d = customToken?.decimals ?? chain.token.decimals
@@ -408,7 +422,7 @@ export default function EvmSendModal({
 
       {step.kind === 'prepare-error' && (
         <PrepareError
-          title={step.waiting !== undefined ? 'An earlier send is still waiting' : 'Couldn’t prepare this transaction'}
+          title={step.title ?? (step.waiting !== undefined ? 'An earlier send is still waiting' : 'Couldn’t prepare this transaction')}
           message={step.message}
           landed={step.landed}
           onBack={() => setStep({ kind: 'form' })}

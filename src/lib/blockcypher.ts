@@ -178,7 +178,10 @@ export class BlockcypherProvider implements ProviderApi {
       typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
         ? AbortSignal.timeout(15_000)
         : undefined
-    const res = await fetch(this.base + path, { signal })
+    // The browser keeps no copy: the path names the wallet's addresses, and
+    // its own cache, on disk in the clear, outlasts a lock and an erase
+    // (audit 2026-12-16, r2storage-1).
+    const res = await fetch(this.base + path, { cache: 'no-store', signal })
     const text = await res.text()
     if (!res.ok) {
       // BlockCypher error bodies are usually {"error":"..."}; surface the reason.
@@ -337,6 +340,7 @@ export class BlockcypherProvider implements ProviderApi {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ tx: txHex }),
       ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal && { signal: AbortSignal.timeout(20_000) }),
+      cache: 'no-store',
     })
     // fetch's TypeError (network) is left to propagate so api.ts can tell a
     // never-sent broadcast from a node rejection.

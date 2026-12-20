@@ -358,5 +358,57 @@ check(
   `fee=${aTr.fee} vbytes=${aTr.vbytes}`,
 )
 
+// ===========================================================================
+// Case X: one outpoint is one coin (review 2026-12-09); the legacy builder
+// takes the same check as buildTxV2 (check-txv2 Case X).
+// ===========================================================================
+console.log('--- Case X: a coin listed twice ---')
+{
+  const utxoA2 = { txid: 'ac'.repeat(32), vout: 1, value: 30000n }
+  const send = (utxos, extra = {}) => buildTx({ chain: btc, key: btcKey, utxos, toAddress: btcKey.address, amount: 120000n, feeRate: 2n, ...extra })
+  const once = send([utxoA, utxoA2])
+  const twice = send([utxoA, { ...utxoA }, utxoA2])
+  check('X1 a coin listed twice is spent once: the same transaction as listing it once', twice.hex === once.hex && RawTx.decode(hex.decode(twice.hex)).inputs.length === 2,
+    `inputs=${RawTx.decode(hex.decode(twice.hex)).inputs.map((i) => hex.encode(i.txid).slice(0, 4)).join(',')}`)
+  const sweep = (utxos) => buildTx({ chain: btc, key: btcKey, utxos, toAddress: btcKey.address, amount: 0n, feeRate: 2n, sendMax: true })
+  check('X2 a sweep sends what the coins hold, not more', sweep([utxoA, { ...utxoA }]).hex === aMax.hex)
+  checkThrows('X3 copies that disagree on the amount are refused in plain words', () => send([utxoA, { ...utxoA, value: 99999n }, utxoA2]), /listed the coin abab.*twice.*Nothing was signed/s)
+  const dogeSweep = (utxos) => buildTx({ chain: doge, key: dogeKey, utxos, toAddress: dogeKey.address, amount: 0n, feeRate: dogeRate, sendMax: true })
+  check('X4 legacy: identical copies (same funding bytes) are one coin', dogeSweep([utxoB, { ...utxoB }]).hex === dogeSweep([utxoB]).hex)
+  checkThrows('X5 legacy: copies whose funding bytes differ are refused', () => dogeSweep([utxoB, { ...utxoB, rawTxHex: utxoB.rawTxHex + '00' }]), /listed the coin .*twice/s)
+}
+
+// ===========================================================================
+// Case P: ordinary sends stay byte-identical (review 2026-12-09): the sha256
+// of the signed bytes main built before the coin-list check.
+// ===========================================================================
+console.log('--- Case P: ordinary sends, pinned ---')
+{
+  const pin = (x) => hex.encode(sha256(hex.decode(x.hex)))
+  for (const [label, built, want] of [
+    ['A (BTC)', a, 'ac025ded69af7799a0324c2b5f68b2dcd741267d2bbf1ab1c5a112c3ee1e2025'],
+    ['A sweep (BTC)', aMax, '3f6bf50286baf8ed2e772a4a9fb53fcd186d5b48e92acc3a71e2a5e8c13cba23'],
+    ['B (DOGE legacy)', b, '91139758a84f1169a60c358da2b0a2e4d78ba5798995fc31dc1dbc62e938824c'],
+  ]) check(`P ${label} is byte-identical`, pin(built) === want, pin(built))
+}
+
+// ===========================================================================
+// Case N: a send with no change output, and a dust coin behind it (audit
+// 2026-12-16, utxo-4); the legacy builder takes the same rule as buildTxV2
+// (check-txv2 Case N): the shortest run of coins that pays without change.
+// ===========================================================================
+console.log('--- Case N: no change output, with a dust coin behind ---')
+{
+  const big = { txid: 'f1'.repeat(32), vout: 0, value: 1_000_000n }
+  const dust = { txid: 'f2'.repeat(32), vout: 5, value: 546n }
+  const send = (utxos, amount) => () => buildTx({ chain: btc, key: btcKey, utxos, toAddress: btcKey.address, amount, feeRate: 50n })
+  let beside = null
+  try { beside = send([dust, big], 994_500n)() } catch (e) { beside = e }
+  check('N1 994,500 at 50 sat/vB builds beside a 546-sat coin: the 1,000,000 coin alone, fee 5,500, no change; the same transaction as without the dust',
+    !(beside instanceof Error) && RawTx.decode(hex.decode(beside.hex)).inputs.length === 1 && beside.fee === 5_500n && beside.change === 0n &&
+      beside.hex === send([big], 994_500n)().hex, beside instanceof Error ? beside.message : `fee ${beside.fee}`)
+  checkThrows('N2 one sat more is short by one sat (it said 0.00002855 BTC)', send([dust, big], 994_501n), /^Insufficient funds: you need 0\.00000001 BTC more /)
+}
+
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : `${failures} CHECK(S) FAILED`}`)
 process.exit(failures === 0 ? 0 : 1)

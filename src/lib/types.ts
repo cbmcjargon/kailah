@@ -7,13 +7,14 @@
 // keys.ts
 //   generateMnemonic(): string                  — new 12-word BIP39 phrase (english)
 //   isValidMnemonic(m: string): boolean
+//   unknownWords(m: string): UnknownWord[]     — entries not on the list, each with its position
 //   deriveKey(mnemonic: string, chain: ChainConfig): DerivedKey
 //
 // vault.ts
 //   hasVault(): boolean
 //   saveVault(mnemonic: string, password: string): Promise<void>
 //   createVault(mnemonic: string, password: string): Promise<void> — a NEW wallet (Create, Restore): refuses when a vault exists by the time it would be written
-//   unlockVault(password: string, onProgress?): Promise<string> — resolves mnemonic, throws on wrong password; legacy PBKDF2 vaults are re-saved as Argon2id
+//   unlockVault(password: string, onProgress?): Promise<string> — resolves mnemonic, throws on wrong password; legacy PBKDF2 vaults are re-saved as Argon2id, the new record naming the one it replaced (vaultUpgradedFrom)
 //   clearVault(): void
 //
 // api.ts
@@ -70,8 +71,15 @@ export interface ChainConfig {
   unitName: string
   /** smallest units per coin = 10^decimals; 8 for both BTC and DOGE */
   decimals: number
-  /** outputs below this (in smallest units) are rejected by the network */
+  /** outputs below this (in smallest units) are rejected by the network; the wallet's own change script's figure */
   dustLimit: bigint
+  /**
+   * The nodes' dust relay fee, smallest units per 1,000 vbytes: an output
+   * worth less than the fee to create and spend it at this rate is dust, so
+   * each destination script has its own floor (txbuild destinationDustLimit).
+   * Absent: Bitcoin Core's 3,000.
+   */
+  dustRelayFee?: bigint
   txVersion: number
   /** flat fee rate in smallest units per vbyte; when set, skip the fee API */
   fixedFeeRate?: bigint
@@ -184,7 +192,8 @@ export interface ChainClient {
 //
 // csvexport.ts
 //   txsToCsv(chain: ChainConfig, txs: TxSummary[]): string
-//   csvExportHint(networks: string[]): string — the Settings row's hint
+//   csvExportHint(networks: string[], covers: readonly string[]): string — the Settings row's hint
+//   csvExportScope(covers: readonly string[]): string — what the file leaves out
 //
 // txbuild.ts (additions)
 //   buildTxV2(args: BuildTxArgsV2): BuiltTx
@@ -304,9 +313,12 @@ export interface AccountState {
    * Set when a per-address fetch failed mid-scan, so consumers can avoid acting
    * on undercounted data: `balance` true → the total may be too low (suppress
    * received-coin alerts); `utxos` true → the spendable set may be short (warn
-   * before a MAX sweep). Absent/both-false on a fully successful scan.
+   * before a MAX sweep); `history` true → an address's history couldn't be
+   * read, so the list may be short (it can't tell whether a send of the
+   * account's own left the network: no received-coin alert from it).
+   * Absent/all-false on a fully successful scan.
    */
-  incomplete?: { balance: boolean; utxos: boolean }
+  incomplete?: { balance: boolean; utxos: boolean; history?: boolean }
   /** restored from the last-known snapshot (statecache.ts), not scanned this session */
   snapshot?: true
 }
@@ -463,6 +475,14 @@ export interface PricePoint {
 // hwaccount.ts
 //   hardwareAccount(record): HardwareAccountKeys — throws on an invalid record
 //   loadHardwareRecords() / saveHardwareRecords(records) — securestore 'hwaccounts'
+//   addHardwareRecord(record) / removeHardwareRecord(id): Promise<records | null>
+//     — on a fresh read of storage (another window may have changed the
+//     list); null when the wallet locked meanwhile
+//   onHardwareRecordsChange(listener) — a list another window stored came in
+//   mergeHardwareRecords(base, mine, fresh) — the secure store's merge for
+//     a window whose write storage refused: its unsaved adds and removals
+//     on a fresh copy, by record id; an account storage already holds keeps
+//     its stored copy (registered through setSecureMerge)
 //   isHardwareAccount(a): a is HardwareAccountKeys
 //
 // ledger/*.ts
@@ -624,13 +644,27 @@ export interface UtxoSigner {
 // netprefs.ts
 //   loadNetworkPrefs(): NetworkPrefs | null — securestore 'netprefs'; null =
 //     undecided (every network shows, as before the chooser)
-//   saveNetworkPrefs(shown): NetworkPrefs — throws on an empty list
+//   saveNetworkPrefs(shown, byHand?): NetworkPrefs — throws on an empty
+//     list; the stored choice names `byHand` as set by hand, beside the
+//     networks the choice it replaces names (a pick names none)
+//   setNetworkShown(id, show): Promise<NetworkPrefs | null> — one toggle, on
+//     a fresh read of storage; null when it would hide the last network
+//   decideNetworks(shown) — an undecided wallet's pick, stored only while
+//     storage holds no choice at all (another window's stands)
+//   onNetworkPrefsChange(listener) — a choice another window stored came in
+//   mergeNetworkPrefs(base, mine, fresh) — the secure store's merge for a
+//     window whose write storage refused: its unsaved toggles on a fresh
+//     copy, by network; while no choice was stored, a network either copy
+//     names as set by hand goes over an automatic pick, the fresh copy's
+//     over this window's
 //   isNetworkShown(prefs, chainId): boolean — any engine's id; practice
 //     networks mirror their real twin
 //   utxoActivity / evmActivity / solActivity / tronActivity(uiState):
 //     NetworkActivity — funded | used | unused | unknown | pending
 //   decideShown(activity): RealNetworkId[] | null — an undecided wallet's
 //     pick: defaults + funded/used/unknown; null while any is pending
+//   autoPickNote(activity, shown): string | null — what that pick says when
+//     it hides networks; with nothing found anywhere, to check the phrase
 //   realNetworkActivity(states, failed?) — all nine; a failed engine chunk
 //     reads as unknown
 //   engineShown(prefs, 'evm' | 'sol' | 'tron', mode): boolean — load that
@@ -640,3 +674,77 @@ export interface UtxoSigner {
 // Hidden networks are never scanned or polled (App.tsx filters every scan
 // loop through isNetworkShown) and an all-hidden engine is never loaded;
 // hardware accounts always show.
+
+// ===========================================================================
+// v5 — swap deposits (Bitcoin, Litecoin and Dogecoin, seed accounts)
+// ===========================================================================
+//
+// A swap to another chain starts with one ordinary transaction that pays the
+// swap network's address and carries the instruction in an OP_RETURN.
+// xswap.ts decides what it says; txbuild.ts only builds and checks it.
+//
+// txbuild.ts (additions)
+//   buildSwapTx(args: SwapTxArgs): BuiltSwapTx — SIGNED, like buildTxV2:
+//     confirmed coins only, each once, the network's address at output 0,
+//     change back to input 0's address (where the network would refund), the
+//     instruction last; its own bytes are decoded and compared before it
+//     returns
+//   decodeSwapTx(chain, hex): DecodedSwapTx — what raw bytes say, nothing
+//     else; an output's address only from the exact script the wallet writes
+//     for it
+//   swapCoins(utxos): AccountUtxo[] — the coin list with a coin named twice
+//     counted once (unconfirmed if any copy says so); throws when the copies
+//     differ. buildSwapTx selects from it, and whoever checks the built
+//     transaction against the coin list must read the same one
+//
+// utxosend.ts
+//   broadcastUtxo(…, { swap: true }) marks the in-flight record (PendingUtxo
+//     .swap) and keeps the network's address out of the trusted send log;
+//     with `gate` (every try of a swap: the prepared swap's gate) it records
+//     under that ledger gate, as an ordinary send's Confirm does, and moves
+//     the gate past its own record
+
+export interface SwapTxArgs {
+  chain: ChainConfig
+  /** the fresh scan's coins; only confirmed ones are spent, and a coin listed twice counts once */
+  utxos: AccountUtxo[]
+  keyFor: (u: AccountUtxo) => DerivedKey
+  vaultAddress: string
+  amount: bigint
+  /** the instruction: printable ASCII, 1 to 80 bytes */
+  memo: string
+  feeRate: bigint
+  maxFee: bigint
+}
+
+/** A signed swap deposit; `toAddress` is the swap network's address (the vault). */
+export interface BuiltSwapTx extends BuiltTx {
+  /** input 0's address: change returns here, and the network refunds here */
+  refundAddress: string
+  memo: string
+}
+
+/**
+ * What a transaction's raw bytes say, read as a swap deposit. Nothing here
+ * is checked against a plan: the caller compares every field with its own.
+ * An `address` is null unless the output's script is, byte for byte, the one
+ * the wallet writes for that address: a hash pushed the long way reads as the
+ * same address through the library's decoder and is not that payment.
+ */
+export interface DecodedSwapTx {
+  txid: string
+  version: number
+  locktime: number
+  inputs: { prevTxid: string; prevVout: number; sequence: number }[]
+  /** output 0 */
+  vault: { address: string | null; value: bigint }
+  /** the one other value output, if any: output 1 of exactly three */
+  change: { address: string | null; value: bigint } | null
+  /**
+   * the last output's single push, as text; null if it isn't a zero-value
+   * OP_RETURN of printable ASCII (1 to 80 bytes, pushed the short way), or if
+   * the transaction has any output besides vault, change and instruction
+   */
+  memo: string | null
+  outputCount: number
+}

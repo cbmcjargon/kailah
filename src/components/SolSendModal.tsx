@@ -30,7 +30,7 @@ import SaveContact from './SaveContact'
 import { useContactsFor } from './useContacts'
 import { knownAddresses, SOL_FORMAT } from '../lib/lookalike'
 import { sentToAddresses } from '../lib/sentlog'
-import { EarlierSendLanded, type Pending } from '../lib/pending'
+import { EarlierSendLanded, NotSent, type Pending } from '../lib/pending'
 import PrepareError from './PrepareError'
 
 interface SolSendModalProps {
@@ -46,7 +46,7 @@ interface SolSendModalProps {
 type Step =
   | { kind: 'form' }
   | { kind: 'preparing' }
-  | { kind: 'prepare-error'; message: string; landed?: Pending }
+  | { kind: 'prepare-error'; message: string; landed?: Pending; title?: string }
   | { kind: 'review'; prepared: PreparedSolSend; at: number; refreshed?: boolean }
   | { kind: 'broadcasting' }
   | { kind: 'success'; signature: string; prepared: PreparedSolSend }
@@ -143,14 +143,21 @@ export default function SolSendModal({
         if (aliveRef.current) setStep({ kind: 'success', signature, prepared })
       })
       .catch((e) => {
-        if (aliveRef.current) {
-          setStep({
-            kind: 'failed',
-            message: errMessage(e),
-            prepared,
-            ...(e instanceof SolBroadcastError && { signature: e.signature, signed: e.signed }),
-          })
+        if (!aliveRef.current) return
+        if (e instanceof NotSent) {
+          // refused before anything went out (storage wouldn't keep its
+          // record, say), its record taken back: back to the form, whose
+          // Continue prepares it again. Never the failed screen, whose
+          // "Broadcast failed" says it went out (audit 2026-12-16, engines-5).
+          setStep({ kind: 'prepare-error', title: 'Not sent', message: e.message })
+          return
         }
+        setStep({
+          kind: 'failed',
+          message: errMessage(e),
+          prepared,
+          ...(e instanceof SolBroadcastError && { signature: e.signature, signed: e.signed }),
+        })
       })
   }
 
@@ -224,20 +231,27 @@ export default function SolSendModal({
           : undefined
       setDest(r.address)
       setPay({ address: r.address, ...(r.reference !== undefined && { reference: r.reference }), ...(r.memo !== undefined && { memo: r.memo }) })
-      if (r.splToken !== undefined) {
-        setAsset('usdc')
-        // a request's amount is the payment: it replaces MAX (BL3)
-        if (tokenUnits !== undefined && tokenUnits > 0n) {
-          setSendMax(false)
-          setAmountStr(formatTypedAmount(tokenUnits, chain.usdc.decimals))
-        }
-      } else {
-        // a plain request is a SOL request, whatever asset was selected
-        setAsset('sol')
-        if (r.amount !== undefined) {
-          setSendMax(false)
-          setAmountStr(formatTypedAmount(r.amount, 9))
-        }
+      // A bare address fills in the address alone: the asset and the amount
+      // stay as chosen. A Solana Pay request names its asset (spl-token, or
+      // SOL without one). When that is another asset than the one chosen and
+      // the request names no amount, the amount typed (or MAX) goes, as the
+      // asset buttons clear it: "100" typed for USDC must never stand as 100
+      // SOL (audit 2026-12-16, r2money2-1).
+      if (!/^solana:/i.test(text.trim())) {
+        setScanOpen(false)
+        return null
+      }
+      const wanted: SolAsset = r.splToken !== undefined ? 'usdc' : 'sol'
+      const units = wanted === 'usdc' ? (tokenUnits !== undefined && tokenUnits > 0n ? tokenUnits : undefined) : r.amount
+      if (wanted !== asset && units === undefined) {
+        setSendMax(false)
+        setAmountStr('')
+      }
+      setAsset(wanted)
+      // a request's amount is the payment: it replaces MAX (BL3)
+      if (units !== undefined) {
+        setSendMax(false)
+        setAmountStr(formatTypedAmount(units, wanted === 'usdc' ? chain.usdc.decimals : 9))
       }
       setScanOpen(false)
       return null
@@ -431,7 +445,7 @@ export default function SolSendModal({
 
       {step.kind === 'prepare-error' && (
         <PrepareError
-          title="Couldn’t prepare this transaction"
+          title={step.title ?? 'Couldn’t prepare this transaction'}
           message={step.message}
           landed={step.landed}
           onBack={() => setStep({ kind: 'form' })}

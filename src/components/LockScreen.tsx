@@ -67,6 +67,8 @@ export default function LockScreen({ onUnlockStart, onUnlocked, onErase }: LockS
     } catch (e) {
       setError(biometricErrorMessage(e))
       setBioBusy(false)
+      // a copy set up under another vault record is removed when refused
+      if (!hasBiometricVault()) setBioReady(false)
     }
   }
 

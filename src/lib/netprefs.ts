@@ -12,7 +12,12 @@
 // it lives in the encrypted secure store ('netprefs' → kailah.sec.netprefs):
 // ciphertext while locked, keyed to this seed (another wallet's blob never
 // decrypts, so each wallet keeps its own choice), cleared by erase with every
-// other kailah.sec.* blob.
+// other kailah.sec.* blob. Several windows of the wallet share it: a change
+// is built on a fresh read of it (setNetworkShown, decideNetworks), and a
+// window hears of a choice another window stored (onNetworkPrefsChange). A
+// window whose write storage refused still reads what other windows store,
+// its own unsaved toggles put back on top (mergeNetworkPrefs); for that,
+// the stored choice also names the networks set by hand (handSet).
 //
 // No stored choice means "undecided": every network shows, exactly as before
 // this feature. A brand-new wallet decides at once and shows every network
@@ -33,7 +38,7 @@ import type { AccountState, NetMode } from './types'
 import type { EvmChainId, EvmUiState } from './evm'
 import type { SolChainId, SolUiState } from './sol'
 import type { TronChainId, TronUiState } from './tron'
-import { secureGet, secureSet } from './securestore'
+import { onSecureChange, secureGet, secureSet, setSecureMerge, storeSession, withFreshSecure } from './securestore'
 
 export type RealNetworkId =
   | 'btc'
@@ -130,14 +135,222 @@ export function loadNetworkPrefs(): NetworkPrefs | null {
   return shown.length > 0 ? { v: 1, shown } : null
 }
 
-/** Persist a choice (normalized to dashboard order) and return it. Throws on an empty list. */
-export function saveNetworkPrefs(shown: Iterable<RealNetworkId>): NetworkPrefs {
+/** The ids of a stored choice this build reads (v 1, a list), as stored; null for anything else. */
+function storedIds(v: unknown): readonly unknown[] | null {
+  if (v === null || typeof v !== 'object') return null
+  const { v: version, shown } = v as { v?: unknown; shown?: unknown }
+  return version === 1 && Array.isArray(shown) ? shown : null
+}
+
+/** The ids in a list of a stored choice that this build doesn't know, once each, in their order. */
+function unknownOf(ids: unknown): string[] {
+  if (!Array.isArray(ids)) return []
+  return [...new Set(ids.filter((id): id is string => typeof id === 'string' && !isRealNetworkId(id)))]
+}
+
+/**
+ * Ids in a stored choice that this build doesn't know: networks a later
+ * build added. They are kept through every write here, as stored: written
+ * back without them, a network shown in a newer tab was hidden again by any
+ * change made in a tab still running this build (audit 2026-12-16,
+ * r2storage-5).
+ */
+function unknownIds(v: unknown): string[] {
+  return unknownOf(storedIds(v))
+}
+
+/** A stored choice's list of networks set by hand (`hand`), as stored; none for a choice this build can't read. */
+function handIds(v: unknown): unknown {
+  return storedIds(v) === null ? undefined : (v as { hand?: unknown }).hand
+}
+
+/**
+ * The networks a stored choice names as shown or hidden by hand, as a set
+ * of this build's ids; none when it names none. Every toggle adds its
+ * network to those named by the choice it was made on (setNetworkShown);
+ * an automatic pick names none (decideNetworks, and a brand-new wallet's),
+ * nor does a choice an older build stored, which reads as a pick. They are
+ * stored beside the shown list so that a window whose write storage refused
+ * can tell a network another window's user set by hand from one that
+ * window's automatic pick set (mergeNetworkPrefs; final verification of
+ * the repair of r2rev-windows-2, 2026-12-17). An older build ignores them,
+ * and nothing tells its toggle from its pick: while no choice was stored,
+ * a network its user set by hand yields to one this window's user set by
+ * hand before it, toggles that cancel out included, as its pick does.
+ */
+function handSet(v: unknown): ReadonlySet<RealNetworkId> {
+  const ids = handIds(v)
+  return new Set(Array.isArray(ids) ? REAL_NETWORKS.filter((id) => ids.includes(id)) : [])
+}
+
+/** A choice as storage holds it: the networks shown, then the ids this build doesn't know, and those set by hand. */
+interface StoredChoice {
+  v: 1
+  shown: string[]
+  hand?: string[]
+}
+
+/**
+ * The choice to store: this build's networks `shown`, in dashboard order,
+ * then the ids it doesn't know as `kept` (a stored choice) holds them; and
+ * the networks set by hand, `hand` in dashboard order and then the unknown
+ * ids `kept` names there, when there are any.
+ */
+function storedChoice(shown: readonly RealNetworkId[], hand: ReadonlySet<RealNetworkId>, kept: unknown): StoredChoice {
+  const value: StoredChoice = { v: 1, shown: [...shown, ...unknownIds(kept)] }
+  const marks = [...REAL_NETWORKS.filter((id) => hand.has(id)), ...unknownOf(handIds(kept))]
+  if (marks.length > 0) value.hand = marks
+  return value
+}
+
+/**
+ * Persist a choice (normalized to dashboard order) and return it. Throws on
+ * an empty list. Ids this build doesn't know stay in the stored choice
+ * (unknownIds), and out of what is returned. `byHand` names the networks
+ * this change sets by hand (a toggle names its one network), added to
+ * those the choice it replaces names (handSet); an automatic pick names
+ * none.
+ */
+export function saveNetworkPrefs(shown: Iterable<RealNetworkId>, byHand: Iterable<RealNetworkId> = []): NetworkPrefs {
   const set = new Set(shown)
   const prefs: NetworkPrefs = { v: 1, shown: REAL_NETWORKS.filter((id) => set.has(id)) }
   if (prefs.shown.length === 0) throw new Error('At least one network stays shown.')
-  secureSet(NAME, prefs)
+  const before = secureGet(NAME)
+  secureSet(NAME, storedChoice(prefs.shown, new Set([...handSet(before), ...byHand]), before))
   return prefs
 }
+
+/**
+ * Show or hide one real network, on a fresh read of storage with nothing
+ * awaited between the read and the write (withFreshSecure). Another window
+ * of the wallet may have changed the choice since this one read it: built on
+ * this window's copy, a toggle here put back a network that window had
+ * hidden, or hid one it had shown, which was then never scanned (audit
+ * 2026-12-16, r2storage-2). An undecided wallet starts from every network
+ * shown. Resolves to the choice now held, or to null with nothing written:
+ * the last network shown stays shown, and nothing is written once the
+ * wallet has locked. The choice it stores names `id` as set by hand
+ * (handSet), beside the networks the choice it was made on names.
+ */
+export function setNetworkShown(id: RealNetworkId, show: boolean): Promise<NetworkPrefs | null> {
+  const session = storeSession()
+  return withFreshSecure(NAME, () => {
+    if (storeSession() !== session) return null
+    const current = loadNetworkPrefs()?.shown ?? REAL_NETWORKS
+    const next = show ? [...current, id] : current.filter((x) => x !== id)
+    return next.length === 0 ? null : saveNetworkPrefs(next, [id])
+  })
+}
+
+/**
+ * An undecided wallet's pick (decideShown), stored only while storage holds
+ * no choice at all, read afresh: another window may have decided since this
+ * one read, by hand or by a pick of its own, and that choice stands (audit
+ * 2026-12-16, r2storage-2). Resolves to the choice that stands and whether it
+ * is this pick. The choice is null when what storage holds is one this build
+ * can't read, which is left as it is (undecided shows every network). Null
+ * with nothing written once the wallet has locked. A pick it stores names
+ * no network as set by hand (handSet).
+ */
+export function decideNetworks(
+  shown: Iterable<RealNetworkId>,
+): Promise<{ prefs: NetworkPrefs | null; picked: boolean } | null> {
+  const session = storeSession()
+  return withFreshSecure(NAME, () => {
+    if (storeSession() !== session) return null
+    if (secureGet(NAME) !== undefined) return { prefs: loadNetworkPrefs(), picked: false }
+    return { prefs: saveNetworkPrefs(shown), picked: true }
+  })
+}
+
+/** Be told when a re-read changes the choice this window holds (another window stored one). Returns the unsubscribe. */
+export function onNetworkPrefsChange(listener: () => void): () => void {
+  return onSecureChange(NAME, listener)
+}
+
+/** The real networks a stored value shows, read as loadNetworkPrefs reads it: every one when it names none (undecided). */
+function realShown(v: unknown): ReadonlySet<RealNetworkId> {
+  const ids = storedIds(v) ?? []
+  const shown = REAL_NETWORKS.filter((id) => ids.includes(id))
+  return new Set(shown.length > 0 ? shown : REAL_NETWORKS)
+}
+
+/**
+ * A fresh copy of the choice with this window's unsaved toggles put back on
+ * top: the secure store's merge for a window whose write storage refused
+ * (quota full). Without it that window kept its own copy for good: it never
+ * heard of a network another window showed or hid, and its next toggle that
+ * landed wrote its own copy back, hiding again a network shown there, which
+ * was then never scanned (review of round 2, 2026-12-16, r2rev-windows-2).
+ * `base` is what storage held when this window last saw it, `mine` this
+ * window's copy, `fresh` what storage holds now. A network this window
+ * showed or hid against `base` takes this window's choice; every other
+ * network takes the fresh copy's, and so do the ids this build doesn't
+ * know. Toggles that cancel out are no change. Where that would leave no
+ * network shown, the fresh copy stands (one always stays shown, as
+ * setNetworkShown keeps it).
+ *
+ * While storage held no choice at all (`base` undefined), there is
+ * nothing to measure this window's toggles against, and the choice that
+ * has appeared since may be another window's automatic pick or a choice
+ * its user made there by hand. Each stored choice names the networks set
+ * by hand on it (handSet), so each network goes, first that applies:
+ *   - as the fresh copy has it, where that copy names it as set by hand:
+ *     this window reads storage again before each toggle of its own, so
+ *     every write behind the fresh copy landed after them, and where only
+ *     this window's writes were refused, that hand came later (with both
+ *     windows' refused at once, nothing records which came first, and the
+ *     stored one stands, as it does once a choice is stored);
+ *   - as this window has it, where it names it as set by hand, toggles
+ *     that cancel out included: a hand choice goes over an automatic one;
+ *   - as the fresh copy has it: its pick, or every network where it was
+ *     made on undecided. decideNetworks stores a pick only while storage
+ *     holds no choice, so any choice stored since, by hand or picked,
+ *     stands over this window's own pick (and over undecided, where it
+ *     made none).
+ * Measured against this window's own pick instead (the repair after the
+ * verification of r2rev-windows-2, 2026-12-16), a network the other
+ * window's user hid by hand was shown again by a toggle made here before
+ * it, and a network hidden and shown again here by hand was hidden by the
+ * other window's pick (final verification of that repair, 2026-12-17).
+ * Where that would leave no network shown, this window's copy goes over
+ * the fresh copy's pick as well, so its user's hand choice isn't replaced
+ * whole by an automatic one; where even that leaves none (the other
+ * window's user hid by hand what this window shows), the fresh copy
+ * stands. While storage still holds no choice, this window's copy stands
+ * whole. A choice built from both copies names as set by hand every
+ * network either names; one that stands whole (the fresh copy, or this
+ * window's) stands as it is.
+ *
+ * A choice this build can't read (a later build's) stands exactly as
+ * stored. Pure, and it never throws.
+ */
+export function mergeNetworkPrefs(base: unknown, mine: unknown, fresh: unknown): unknown {
+  if (fresh !== undefined && storedIds(fresh) === null) return fresh
+  if (storedIds(mine) === null) return fresh // nothing here this window could have changed
+  if (base === undefined && fresh === undefined) return mine // storage holds no choice yet
+  const now = realShown(mine)
+  const theirs = realShown(fresh)
+  const mineByHand = handSet(mine)
+  const theirsByHand = handSet(fresh)
+  let shown: RealNetworkId[]
+  if (base !== undefined) {
+    const was = realShown(base)
+    const toggled = new Set(REAL_NETWORKS.filter((id) => was.has(id) !== now.has(id)))
+    if (toggled.size === 0) return fresh
+    shown = REAL_NETWORKS.filter((id) => (toggled.has(id) ? now : theirs).has(id))
+  } else {
+    if (mineByHand.size === 0) return fresh // this window's own pick, or undecided: the stored choice stands
+    const take = (overPick: boolean) =>
+      REAL_NETWORKS.filter((id) => (theirsByHand.has(id) ? theirs : mineByHand.has(id) || overPick ? now : theirs).has(id))
+    shown = take(false)
+    if (shown.length === 0) shown = take(true)
+  }
+  if (shown.length === 0) return fresh
+  return storedChoice(shown, new Set([...mineByHand, ...theirsByHand]), fresh)
+}
+
+setSecureMerge(NAME, mergeNetworkPrefs)
 
 /**
  * Is this chain (any engine's id, real or practice) on the dashboard? Practice
@@ -264,4 +477,26 @@ export function decideShown(
 ): RealNetworkId[] | null {
   if (REAL_NETWORKS.some((id) => activity[id] === 'pending')) return null
   return REAL_NETWORKS.filter((id) => DEFAULT_SHOWN.includes(id) || activity[id] !== 'unused')
+}
+
+/**
+ * What the wallet says once that pick has hidden networks (null when it hid
+ * none). When all nine answered with no funds and no history, it says that
+ * first, and to check the phrase: a wrong word that is itself on the list
+ * passes the phrase's checksum about one time in sixteen, and opens another,
+ * empty wallet, which only said that networks were now hidden (audit
+ * 2026-12-16, r2journeys-4). A network that couldn't tell isn't "nothing".
+ */
+export function autoPickNote(
+  activity: Readonly<Record<RealNetworkId, NetworkActivity>>,
+  shown: readonly RealNetworkId[],
+): string | null {
+  const hidden = REAL_NETWORKS.length - shown.length
+  if (hidden <= 0) return null
+  const one = hidden === 1
+  if (REAL_NETWORKS.every((id) => activity[id] === 'unused')) {
+    // the toast stays seven seconds: the hint first, the rest short
+    return `No funds or history found on any network. If you expected some, check every word of your recovery phrase. ${hidden} empty ${one ? 'network is' : 'networks are'} now hidden; show ${one ? 'it' : 'them'} in Settings › Networks shown.`
+  }
+  return `${hidden} ${one ? 'network with no funds or history is' : 'networks with no funds or history are'} now hidden and not checked. Show ${one ? 'it' : 'them'} any time in Settings › Networks shown.`
 }

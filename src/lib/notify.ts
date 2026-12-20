@@ -26,6 +26,32 @@ export function notificationPermission(): NotificationPermission {
   return typeof Notification === 'undefined' ? 'denied' : Notification.permission
 }
 
+/**
+ * False where the browser has no notifications at all: an iPhone or iPad
+ * Safari tab, where only the wallet added to the Home Screen gets them.
+ * notificationPermission() reads such a browser as 'denied'.
+ */
+export function notificationsSupported(): boolean {
+  return typeof Notification !== 'undefined'
+}
+
+/**
+ * What Settings says under System notifications while they are on but the
+ * device won't show them, by cause (audit 2026-12-16, r2journeys-7): it
+ * called every case "blocked for this site" and sent an iPhone's Safari tab
+ * to a browser setting it doesn't have. Null once they are allowed.
+ */
+export function notificationNote(permission: NotificationPermission): string | null {
+  if (!notificationsSupported()) {
+    return 'This browser can’t show notifications here. On iPhone or iPad, add the wallet to your Home Screen first.'
+  }
+  if (permission === 'granted') return null
+  if (permission === 'default') {
+    return 'Not allowed yet. Turn this off and on again to be asked, or allow notifications for this site in your browser’s settings.'
+  }
+  return 'System notifications are blocked for this site, so alerts will only appear inside the app. Allow notifications in your browser settings to get them on your lock screen.'
+}
+
 export async function requestNotificationPermission(): Promise<NotificationPermission> {
   if (typeof Notification === 'undefined') return 'denied'
   try {
@@ -44,7 +70,10 @@ export async function showSystemNotification(title: string, body: string): Promi
       await reg.showNotification(title, {
         body,
         icon: '/icon-192.png',
-        badge: '/icon-192.png',
+        // Android draws the badge from its alpha channel alone: the app
+        // icon, an opaque square, came out as a white square in the status
+        // bar (audit 2026-12-16, r2surfaces-5). The K on transparency.
+        badge: '/badge-96.png',
       })
     } else if (typeof Notification !== 'undefined') {
       new Notification(title, { body, icon: '/icon-192.png' })

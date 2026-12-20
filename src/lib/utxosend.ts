@@ -16,10 +16,41 @@
 //     marked failed: if the network shows it later, the next send says so;
 //   - a Speed up that went out supersedes the transaction it replaces, whose
 //     record would otherwise block sends for half an hour once the network
-//     forgets the evicted original.
+//     forgets the evicted original;
+//   - what it writes after the broadcast belongs to the wallet it began
+//     under: after an erase and another wallet's unlock, nothing is written
+//     (review 2026-12-09);
+//   - a form's try carries the form's gate (pending.ts LedgerGate): a try
+//     another window recorded since the form's in-flight check refuses it
+//     before anything is recorded or sent (AnotherTryRecorded; review
+//     2026-12-11). A later try of bytes still on record is never refused by
+//     one (pending.ts recordPending). The send form's Retry carries it too:
+//     once the first try's record is gone (dropped unseen after half an
+//     hour), a send recorded since may spend the same coins, and the Retry
+//     could replace it (audit 2026-12-16, utxo-1). A swap's every try
+//     carries the prepared swap's gate (xswap.ts sendOnce), which keeps it
+//     in step with the swap's own records;
+//   - a swap's deposit (`swap: true`) is recorded and held like any send, but
+//     the address it pays is never written to the send log, whatever the
+//     outcome. That address is the swap network's of the hour, not someone
+//     the user chose to pay: logged, it would read "you've paid this address
+//     before", be offered for naming as a contact, and silence the lookalike
+//     warning for an address that rotates. The mark is taken from the option
+//     or from the record of the same transaction id, so a retry that forgot
+//     the option still logs nothing.
 
 import type { ChainConfig, FailoverClient } from './types'
-import { dropPending, markPendingFailed, markPendingSent, pendingUtxo, recordPending, type PendingUtxo } from './pending'
+import {
+  dropPending,
+  LOCKED_BEFORE_SEND,
+  markPendingFailed,
+  markPendingSent,
+  pendingUtxo,
+  recordPending,
+  type LedgerGate,
+  type PendingUtxo,
+} from './pending'
+import { storeWallet, withFreshSecure } from './securestore'
 import { recordSentTo } from './sentlog'
 
 export type UtxoBroadcastOutcome = 'known' | 'rejected' | 'ambiguous'
@@ -67,15 +98,57 @@ export function replacementFloorFrom(message: string, decimals: number): bigint 
   return BigInt(m[1]!) * 10n ** BigInt(decimals) + BigInt(frac === '' ? '0' : frac)
 }
 
+/**
+ * Speed up's words for a replacement the network refused for its fee (the
+ * floor read by replacementFloorFrom). Only a definite refusal of a first
+ * try says nothing was sent: a later try of bytes handed out before may
+ * have gone out (review of round 2, 2026-12-16).
+ */
+export function replacementFloorText(floor: bigint, unit: string, definite: boolean, chainName: string): string {
+  return (
+    `Other pending transactions depend on this payment, so the network requires a total fee above ` +
+    `${floor.toString()} ${unit} to replace it. ` +
+    (definite
+      ? 'Nothing was sent.'
+      : `The earlier try of this replacement may still have gone through, so new sends on ${chainName} wait until the wallet can tell.`)
+  )
+}
+
 export async function broadcastUtxo(
   client: Pick<FailoverClient, 'broadcast'>,
   chain: ChainConfig,
   built: { txid: string; hex: string; toAddress: string },
-  opts?: { replaces?: string; account?: string },
+  opts?: {
+    replaces?: string
+    account?: string
+    swap?: true
+    gate?: LedgerGate
+    /**
+     * The form handed these bytes out before and got no clear answer: a
+     * later try even when their record has since left the ledger (another
+     * window's check dropped it, unseen past its half hour). A refusal then
+     * keeps it and never says "Nothing was sent": the first try may be out
+     * (final review 2026-12-16).
+     */
+    laterTry?: boolean
+  },
 ): Promise<string> {
   // a Retry of an attempt whose answer was lost: it stays failed until a
-  // try goes out cleanly (re-recording it used to clear the flag)
-  const retry = pendingUtxo(chain.id).some((p) => p.txid === built.txid && p.failed === true)
+  // try goes out cleanly (re-recording it used to clear the flag). ANY
+  // record of these bytes makes this a later try, flagged or not: the flag
+  // in memory can be missing while the disk has it (review 2026-12-09), and
+  // a refusal of a later try never means "Nothing was sent". Read from
+  // storage: another window may hold the record. The same bytes are a
+  // swap's deposit on every try, said again or not.
+  const wallet = storeWallet()
+  const { retry, swap } = await withFreshSecure('pending', () => {
+    if (storeWallet() !== wallet) throw new Error(LOCKED_BEFORE_SEND)
+    const same = pendingUtxo(chain.id).filter((p) => p.txid === built.txid)
+    return {
+      retry: same.length > 0 || opts?.laterTry === true,
+      swap: opts?.swap === true || same.some((p) => p.swap === true),
+    }
+  })
   const entry: PendingUtxo = {
     kind: 'utxo',
     chainId: chain.id,
@@ -83,29 +156,36 @@ export async function broadcastUtxo(
     to: built.toAddress,
     ts: Date.now(),
     ...(opts?.account !== undefined && { account: opts.account }),
+    ...(swap && { swap: true as const }),
     ...(retry && { failed: true as const }),
   }
-  recordPending(entry)
+  await recordPending(entry, opts?.gate !== undefined ? { gate: opts.gate } : {})
   // the send log trusts an address paid, or maybe paid: never one the node
-  // refused (bug audit 2026-10-27, BL19)
-  const trust = () => recordSentTo(chain.id, built.toAddress)
-  const supersede = () => {
-    if (opts?.replaces === undefined) return
-    for (const p of pendingUtxo(chain.id)) if (p.txid === opts.replaces) dropPending(p)
+  // refused (bug audit 2026-10-27, BL19), and never a swap's vault
+  const trust = () => {
+    if (!swap) recordSentTo(chain.id, built.toAddress, wallet)
+  }
+  const supersede = async () => {
+    if (opts?.replaces === undefined || storeWallet() !== wallet) return
+    for (const p of pendingUtxo(chain.id)) if (p.txid === opts.replaces) await dropPending(p)
   }
   try {
-    const txid = await client.broadcast(built.hex)
+    await client.broadcast(built.hex)
     trust()
-    supersede()
-    if (retry) markPendingSent(entry)
-    return txid
+    await supersede()
+    if (retry) await markPendingSent(entry)
+    // The signed transaction's own id, never the data service's answer: a
+    // hostile or broken host could put any text there, and the Sent and Fee
+    // raised screens show it, copy it and link it (audit 2026-12-16, utxo-2;
+    // the "already known" branch below already did this).
+    return built.txid
   } catch (e) {
     const detail = e instanceof Error ? e.message : String(e)
     const outcome = utxoBroadcastOutcome(e)
     if (outcome === 'known') {
       trust()
-      supersede()
-      if (retry) markPendingSent(entry)
+      await supersede()
+      if (retry) await markPendingSent(entry)
       return built.txid
     }
     if (outcome === 'rejected' && retry) {
@@ -115,11 +195,11 @@ export async function broadcastUtxo(
       )
     }
     if (outcome === 'rejected') {
-      dropPending(entry)
+      await dropPending(entry)
       throw new UtxoBroadcastError(`The network refused this transaction: ${detail}. Nothing was sent.`, true)
     }
     trust()
-    markPendingFailed(entry)
+    await markPendingFailed(entry)
     throw new UtxoBroadcastError(detail, false)
   }
 }

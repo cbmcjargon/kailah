@@ -30,6 +30,7 @@ import { secp256k1 } from '@noble/curves/secp256k1'
 import { formatEvmAmount } from './units'
 import type { NetMode } from './types'
 import { recordSentTo } from './sentlog'
+import { storeWallet } from './securestore'
 import {
   agoText,
   dismissLanded,
@@ -202,6 +203,10 @@ export async function tronCall<T>(chain: TronChainConfig, path: string, body?: u
       method: body !== undefined ? 'POST' : 'GET',
       headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      // The browser keeps no copy: the path or body names the wallet's
+      // address, and its own cache, on disk in the clear, outlasts a lock
+      // and an erase (audit 2026-12-16, r2storage-1).
+      cache: 'no-store',
       signal:
         typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
           ? AbortSignal.timeout(15_000)
@@ -236,25 +241,111 @@ export async function tronCall<T>(chain: TronChainConfig, path: string, body?: u
 // ---------------------------------------------------------------------------
 // Balances.
 
-interface GetAccountResult {
+/**
+ * What getaccount says of an account's stake (visible: true). The
+ * acquired_* fields are left out on purpose: they are TRX other accounts
+ * staked and delegated TO this one, theirs and not this account's.
+ */
+export interface TronAccountStakeJson {
+  /** Stake 2.0, this account's own; a missing type is BANDWIDTH */
+  frozenV2?: { type?: string; amount?: number }[]
+  unfrozenV2?: { unfreeze_amount?: number; unfreeze_expire_time?: number }[]
+  /** Stake 1.0, still on accounts that staked before 2023 (bandwidth) */
+  frozen?: { frozen_balance?: number }[]
+  /** Stake 1.0 for voting power alone (the network's newer resource model) */
+  tron_power?: { frozen_balance?: number }
+  /** this account's TRX, staked and delegated to another account: Stake 1.0, Stake 2.0 */
+  delegated_frozen_balance_for_bandwidth?: number
+  delegated_frozenV2_balance_for_bandwidth?: number
+  /** java-tron's snapshot of the account's voting power (getAllTronPower); 0 or missing: none */
+  old_tron_power?: number
+  account_resource?: {
+    frozen_balance_for_energy?: { frozen_balance?: number }
+    delegated_frozen_balance_for_energy?: number
+    delegated_frozenV2_balance_for_energy?: number
+  }
+}
+
+interface GetAccountResult extends TronAccountStakeJson {
   balance?: number
   address?: string
   /** "Contract" for a smart contract's account */
   type?: string
-  frozenV2?: { amount?: number }[]
-  unfrozenV2?: { unfreeze_amount?: number }[]
-  /** Stake 1.0, still on accounts that staked before 2023 */
-  frozen?: { frozen_balance?: number }[]
-  account_resource?: { frozen_balance_for_energy?: { frozen_balance?: number } }
+}
+
+/**
+ * All of an account's own staked TRX, in sun, from one getaccount answer,
+ * the way java-tron counts it (AccountCapsule getTronPower and
+ * getAllTronPower). The card and the stake screen read it alike: the card
+ * once counted only Stake 2.0 the account kept for itself and Stake 1.0,
+ * so TRX it had delegated to another account was missing from the card and
+ * the portfolio, and the stake screen took voting power from its own Stake
+ * 2.0 alone (audit 2026-12-16, r2money2-2).
+ */
+export interface TronOwnStake {
+  /** Stake 2.0 the account keeps for itself: what UnfreezeBalanceV2 can unstake */
+  bandwidth: bigint
+  energy: bigint
+  /** Stake 2.0 for voting power alone (and any kind this version doesn't know) */
+  power: bigint
+  /** Stake 2.0 delegated to other accounts, still this account's TRX */
+  delegated: bigint
+  /** every kind of Stake 1.0: kept, delegated, and for voting power alone */
+  legacy: bigint
+  /** Stake 2.0 unstaking, waiting out the 14 days */
+  unstaking: bigint
+  /** the voting power the chain grants, in sun (getAllTronPower) */
+  votingPower: bigint
+}
+
+const sunOf = (v: unknown): bigint =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? BigInt(Math.trunc(v)) : 0n
+
+export function tronOwnStake(r: TronAccountStakeJson): TronOwnStake {
+  const res = r.account_resource
+  let bandwidth = 0n
+  let energy = 0n
+  let powerOnly = 0n
+  let otherKind = 0n
+  for (const f of r.frozenV2 ?? []) {
+    if (f.type === undefined || f.type === 'BANDWIDTH') bandwidth += sunOf(f.amount)
+    else if (f.type === 'ENERGY') energy += sunOf(f.amount)
+    else if (f.type === 'TRON_POWER') powerOnly += sunOf(f.amount)
+    else otherKind += sunOf(f.amount) // still the account's TRX; java-tron counts it as power
+  }
+  const delegated = sunOf(r.delegated_frozenV2_balance_for_bandwidth) + sunOf(res?.delegated_frozenV2_balance_for_energy)
+  let legacyKept = sunOf(res?.frozen_balance_for_energy?.frozen_balance)
+  for (const f of r.frozen ?? []) legacyKept += sunOf(f.frozen_balance)
+  const legacyDelegated = sunOf(r.delegated_frozen_balance_for_bandwidth) + sunOf(res?.delegated_frozen_balance_for_energy)
+  const legacyPower = sunOf(r.tron_power?.frozen_balance)
+  let unstaking = 0n
+  for (const u of r.unfrozenV2 ?? []) unstaking += sunOf(u.unfreeze_amount)
+  // getTronPower: Stake 1.0 kept and delegated, Stake 2.0 kept (but for
+  // voting power alone) and delegated; getAllTronPower adds what was
+  // staked for voting power alone, to the snapshot when there is one
+  // (-1: a snapshot of nothing)
+  const tronPower = legacyKept + legacyDelegated + bandwidth + energy + otherKind + delegated
+  const old = typeof r.old_tron_power === 'number' && Number.isSafeInteger(r.old_tron_power) ? r.old_tron_power : 0
+  const base = old === -1 ? 0n : old > 0 ? BigInt(old) : tronPower
+  return {
+    bandwidth,
+    energy,
+    power: powerOnly + otherKind,
+    delegated,
+    legacy: legacyKept + legacyDelegated + legacyPower,
+    unstaking,
+    votingPower: base + legacyPower + powerOnly,
+  }
 }
 
 /** One getaccount read for the card: liquid TRX, TRX staked or unstaking, and whether the account exists. */
 export interface TronAccountView {
   balance: bigint
   /**
-   * Staked (Stake 2.0, and legacy Stake 1.0) plus unstaking TRX: still the
-   * holder's, not spendable. The balance alone left it out of the card, the
-   * portfolio and the networks-shown check (bug audit 2026-10-27, BM8/BM9).
+   * Staked (Stake 2.0 and legacy Stake 1.0, kept or delegated to another
+   * account) plus unstaking TRX: still the holder's, not spendable. The
+   * balance alone left it out of the card, the portfolio and the
+   * networks-shown check (bug audit 2026-10-27, BM8/BM9).
    */
   staked: bigint
   /** the account exists on chain: only an incoming transaction activates one, so it has history */
@@ -263,11 +354,8 @@ export interface TronAccountView {
 
 export async function getTronAccount(chain: TronChainConfig, address: string): Promise<TronAccountView> {
   const r = await tronCall<GetAccountResult>(chain, '/wallet/getaccount', { address, visible: true })
-  const sun = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? BigInt(Math.trunc(v)) : 0n)
-  let staked = sun(r.account_resource?.frozen_balance_for_energy?.frozen_balance)
-  for (const f of r.frozenV2 ?? []) staked += sun(f.amount)
-  for (const u of r.unfrozenV2 ?? []) staked += sun(u.unfreeze_amount)
-  for (const f of r.frozen ?? []) staked += sun(f.frozen_balance)
+  const s = tronOwnStake(r)
+  const staked = s.bandwidth + s.energy + s.power + s.delegated + s.legacy + s.unstaking
   // A never-used account comes back as {} — that is a genuine zero.
   return { balance: BigInt(r.balance ?? 0), staked, activated: typeof r.address === 'string' && r.address !== '' }
 }
@@ -749,7 +837,7 @@ export async function assertNoTronInFlight(chain: TronChainConfig): Promise<void
   if (block.reason === 'landed') {
     // in a block, but failed there: nothing was paid, so say that instead
     if ((await tronTxStatus(chain, block.entry.txid).catch(() => null)) === 'failed') {
-      dismissLanded(block.entry)
+      await dismissLanded(block.entry)
       throw new Error(`Your transaction from ${agoText(block.entry.ts)} on ${chain.networkName} ${TRON_LANDED_FAILED}`)
     }
     throw new EarlierSendLanded(
@@ -1078,14 +1166,14 @@ async function postTronBroadcast(
   try {
     r = await tronCall<{ result?: boolean; code?: string; message?: string }>(chain, '/wallet/broadcasttransaction', body)
   } catch {
-    if (entry !== undefined) markPendingFailed(entry)
+    if (entry !== undefined) await markPendingFailed(entry)
     throw new TronBroadcastError(
       "The network didn't confirm it received this transaction. It may still go through.",
       body,
     )
   }
-  const sent = (): string => {
-    if (resend) markPendingSent(entry)
+  const sent = async (): Promise<string> => {
+    if (resend) await markPendingSent(entry)
     return body.txID
   }
   // java-tron's code is DUP_TRANSACTION_ERROR (api.proto Return.response_code);
@@ -1097,14 +1185,14 @@ async function postTronBroadcast(
     const status = await tronTxStatus(chain, body.txID).catch(() => null)
     if (status === 'ok') return sent()
     if (status === 'failed') {
-      if (entry !== undefined) dropPending(entry)
+      if (entry !== undefined) await dropPending(entry)
       throw new Error(`The transaction ${TRON_LANDED_FAILED}`)
     }
     if (status === 'unseen') {
-      if (entry !== undefined) dropPending(entry)
+      if (entry !== undefined) await dropPending(entry)
       throw new TronExpiredError()
     }
-    if (entry !== undefined) markPendingFailed(entry)
+    if (entry !== undefined) await markPendingFailed(entry)
     throw new TronBroadcastError(
       "The transaction's network window closed, and the wallet couldn't ask whether it landed first.",
       body,
@@ -1118,7 +1206,7 @@ async function postTronBroadcast(
   }
   // The node answered a first broadcast with a rejection, so nothing was
   // taken: the record would only block the user for nothing.
-  if (entry !== undefined) dropPending(entry)
+  if (entry !== undefined) await dropPending(entry)
   throw new Error(`The network refused this transaction: ${detail}. Nothing was sent.`)
 }
 
@@ -1154,11 +1242,13 @@ export async function broadcastTronSend(
     ts: now,
   }
   // recorded BEFORE the send so even a timed-out attempt leaves a trace
-  recordPending(entry)
+  const wallet = storeWallet()
+  await recordPending(entry)
   const sig = secp256k1.sign(digest, key.privateKey)
   const signature = bytesToHex(sig.toCompactRawBytes()) + (sig.recovery === 1 ? '01' : '00')
   // the send log trusts an address paid, or maybe paid: not one the node
-  // refused, nor an attempt that expired unseen (bug audit 2026-10-27, BL19)
+  // refused, nor an attempt that expired unseen (bug audit 2026-10-27, BL19),
+  // and only in the wallet that sent it (review 2026-12-09)
   try {
     const txid = await postTronBroadcast(
       prepared.chain,
@@ -1171,10 +1261,10 @@ export async function broadcastTronSend(
       },
       entry,
     )
-    recordSentTo(prepared.chain.id, prepared.to)
+    recordSentTo(prepared.chain.id, prepared.to, wallet)
     return txid
   } catch (e) {
-    if (e instanceof TronBroadcastError) recordSentTo(prepared.chain.id, prepared.to)
+    if (e instanceof TronBroadcastError) recordSentTo(prepared.chain.id, prepared.to, wallet)
     throw e
   }
 }
@@ -1237,10 +1327,17 @@ export function hexAddrToBase58(hex: string | undefined): string | null {
 }
 
 /**
+ * `partial`: one of the two lists couldn't be read, and its rows are the
+ * previous ones, so a new payment there can be missing (audit 2026-12-16,
+ * engines-3).
+ */
+export type TronHistory = TronTx[] & { partial?: true }
+
+/**
  * Recent TRX and USDT transfers. A half that fails (a rate limit, say)
  * keeps that half's rows from `prev`, so a refresh doesn't empty them (bug
- * audit 2026-10-27, BM22); both failing is an error. Zero-value transfers
- * are poisoning bait, not history (BM24).
+ * audit 2026-10-27, BM22), and marks the list `partial`; both failing is an
+ * error. Zero-value transfers are poisoning bait, not history (BM24).
  */
 /** A row for this address's own USDT transfer that the chain ran and refused, or null. */
 function failedUsdtSend(chain: TronChainConfig, address: string, t: V1Tx): TronTx | null {
@@ -1268,7 +1365,7 @@ export async function fetchTronHistory(
   chain: TronChainConfig,
   address: string,
   prev: readonly TronTx[] = [],
-): Promise<TronTx[]> {
+): Promise<TronHistory> {
   const [nativeRes, trc20Res] = await Promise.allSettled([
     tronCall<{ data?: V1Tx[] }>(
       chain,
@@ -1333,7 +1430,11 @@ export async function fetchTronHistory(
     }
   }
   out.sort((a, b) => (b.time ?? Number.MAX_SAFE_INTEGER) - (a.time ?? Number.MAX_SAFE_INTEGER))
-  return out.slice(0, 15)
+  const rows: TronHistory = out.slice(0, 15)
+  // A half kept from before is a lookup that failed: the card says so and
+  // the next poll reads it again, rather than waiting for the balance to move.
+  if (nativeRes.status === 'rejected' || trc20Res.status === 'rejected') rows.partial = true
+  return rows
 }
 
 // ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ EVERY TRANSACTION IS CHECKED BEFORE SIGNING
 • A double-pay guard blocks a new send while an earlier one can't be confirmed.
 • A lookalike-address warning stops a send to an address that starts and ends like one you've paid but isn't it, the "address poisoning" scam.
 • Swaps can only move the two coins on screen, never your other tokens.
+• A swap from Bitcoin, Dogecoin or Litecoin goes through THORChain, a separate network: its instruction is written on your device, the address it pays must be the one two separately run servers agree on, and only your own address is named to receive the other coin. New; tested so far with small real amounts, so start small.
 • Ledger (Bitcoin and Litecoin): only signatures come back from the device, each checked against the app's own copy of the transaction. New; tested against an emulator so far, so start with small amounts.
 
 PRACTICE MODE
@@ -25,7 +26,7 @@ PRIVATE BY DESIGN
 • Your recovery phrase is encrypted with AES-256-GCM under a key derived with Argon2id. Cached data is encrypted too, and everything locks after 15 minutes idle.
 
 ALSO
-• Staking on Solana and TRON; swaps between SOL and USDC (a 0.5% Kailah fee, shown before you confirm)
+• Staking on Solana and TRON; swaps between SOL and USDC, and from Bitcoin, Dogecoin or Litecoin into most of the others listed above (a 0.5% Kailah fee on each, shown before you confirm)
 • Contacts: save a name for an address you pay and pick it next time, so you never copy an address out of your history
 • QR code scanning, payment alerts (with no amounts) and CSV export
 • Face ID or fingerprint unlock with a passkey, where your device supports it (your password always works)

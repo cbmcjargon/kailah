@@ -31,6 +31,8 @@ type VaultUiState = 'none' | 'locked' | 'unlocked'
 type OnboardScreen = 'welcome' | 'create' | 'restore'
 
 const AUTO_LOCK_MS = 15 * 60 * 1000
+/** Where a lock the user asks for is sent to the wallet's other windows. */
+const SESSION_CHANNEL = 'kailah-session'
 
 const loadApp = () => import('./App')
 const App = lazy(loadApp)
@@ -161,6 +163,33 @@ export default function Shell() {
     return () => window.removeEventListener('storage', onStorage)
   }, [lock])
 
+  // ---- a lock the user asks for locks every window -------------------------
+  // Tabs and the installed app can be unlocked at once. Whoever presses Lock
+  // in one walks away believing the wallet is locked, and the others kept
+  // their keys, could send, and waited out their own idle timers (audit
+  // 2026-12-16, shell-2). Only the user's Lock is sent: an idle window's
+  // auto-lock must not lock a window in use, and a vault that changed
+  // reaches every window by itself (the storage event above). A channel
+  // leaves nothing in storage for an erase to clear.
+  const channelRef = useRef<BroadcastChannel | null>(null)
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return
+    const channel = new BroadcastChannel(SESSION_CHANNEL)
+    channel.onmessage = (e: MessageEvent) => {
+      // a window on its lock or welcome screen holds nothing to lock
+      if (e.data === 'lock' && mnemonicRef.current !== null) lock()
+    }
+    channelRef.current = channel
+    return () => {
+      channelRef.current = null
+      channel.close()
+    }
+  }, [lock])
+  const userLock = useCallback(() => {
+    channelRef.current?.postMessage('lock')
+    lock()
+  }, [lock])
+
   // ---- auto-lock after 15 min without pointer / key / touch activity -------
   // Runs for the whole unlocked state, including while the wallet chunk loads.
   useEffect(() => {
@@ -281,14 +310,14 @@ export default function Shell() {
   }
 
   const lockButton = (
-    <button type="button" className="btn btn-ghost" onClick={lock}>
+    <button type="button" className="btn btn-ghost" onClick={userLock}>
       Lock
     </button>
   )
   return (
     <ChunkBoundary fallback={<ChunkScreen failed action={lockButton} />} onError={zeroDerived}>
       <Suspense fallback={<ChunkScreen failed={false} action={lockButton} />}>
-        <App mnemonic={mnemonic} sessionRef={sessionRef} derivedKeys={derivedKeysRef.current} onLock={lock} onErase={erase} />
+        <App mnemonic={mnemonic} sessionRef={sessionRef} derivedKeys={derivedKeysRef.current} onLock={userLock} onErase={erase} />
       </Suspense>
     </ChunkBoundary>
   )

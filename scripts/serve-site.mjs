@@ -7,7 +7,9 @@ import { readFileSync, existsSync, statSync } from 'node:fs'
 import { join, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const ROOT = fileURLToPath(new URL('../site', import.meta.url))
+// SERVE_ROOT exists for check-headers L; the launch config passes none. It listens on 127.0.0.1
+// only, never on every interface (audit 2026-12-16).
+const ROOT = resolve(process.env.SERVE_ROOT ?? fileURLToPath(new URL('../site', import.meta.url)))
 const PORT = Number(process.env.PORT) || 4174
 
 const headers = {}
@@ -47,4 +49,4 @@ createServer((req, res) => {
   }
   res.writeHead(200, { ...headers, 'Content-Type': types[extname(p)] ?? 'application/octet-stream', 'Cache-Control': 'no-store' })
   res.end(readFileSync(p))
-}).listen(PORT, () => console.log(`site preview on http://localhost:${PORT}`))
+}).listen(PORT, '127.0.0.1', () => console.log(`site preview on http://localhost:${PORT}`))

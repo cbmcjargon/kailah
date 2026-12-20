@@ -2,8 +2,8 @@
 // fail to load (offline, or a deploy replaced it while this page was open);
 // that must end in a message with a way out, never a blank screen. The way
 // out is a fresh page load, which comes back up on the lock screen.
-import { Component, type ReactNode } from 'react'
-import Modal from './Modal'
+import { Component, useEffect, useRef, type ReactNode } from 'react'
+import Modal, { joinModalStack } from './Modal'
 import { Spinner } from './Icons'
 
 interface ChunkBoundaryProps {
@@ -38,11 +38,43 @@ export function reloadPage(): void {
 /**
  * Suspense fallback while a modal's chunk loads: a backdrop and spinner that
  * stay invisible for the first 300ms (CSS), so a fast load shows only the
- * modal itself. A tap on the backdrop gives up, as it would on a modal.
+ * modal itself. It takes the focus and the keys as a modal would: Esc or a
+ * tap on the backdrop gives up, and Tab stays on it. The focus used to stay
+ * on the page behind, where Tab walked the controls hidden under the
+ * backdrop and Esc did nothing (audit 2026-12-16, shell-9). As it goes it
+ * gives the focus back, before the modal that replaces it looks for it
+ * (React runs an unmount's cleanup before the next mount's effect), so
+ * closing that modal still returns to the button that opened it.
  */
 export function ModalPending({ onClose }: { onClose: () => void }) {
+  const overlayRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => {
+    const layer = joinModalStack()
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    overlayRef.current?.focus()
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!layer.top()) return
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        onCloseRef.current()
+      } else if (e.key === 'Tab') {
+        e.preventDefault() // nothing to move to while it loads
+      }
+    }
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      layer.leave()
+      document.removeEventListener('keydown', onKeyDown, true)
+      previouslyFocused?.focus()
+    }
+  }, [])
   return (
     <div
+      ref={overlayRef}
+      tabIndex={-1}
       className="modal-overlay chunk-pending"
       role="status"
       aria-label="Loading"

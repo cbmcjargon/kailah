@@ -15,7 +15,7 @@ import { formatCoin, formatUsd, readTypedAmount, shortAddress } from '../lib/for
 import Modal from './Modal'
 import { IconBack, IconCheck, IconExternal, IconWarning, Spinner } from './Icons'
 import { errMessage } from './ui'
-import { EarlierSendLanded, type Pending } from '../lib/pending'
+import { EarlierSendLanded, NotSent, type Pending } from '../lib/pending'
 import PrepareError from './PrepareError'
 
 interface SolStakeModalProps {
@@ -33,7 +33,7 @@ type Step =
   | { kind: 'list' }
   | { kind: 'form' }
   | { kind: 'preparing' }
-  | { kind: 'prepare-error'; message: string; landed?: Pending }
+  | { kind: 'prepare-error'; message: string; landed?: Pending; title?: string }
   | {
       kind: 'review'
       prepared: PreparedStakeAction
@@ -51,6 +51,61 @@ const STATE_LABEL: Record<StakeAccountView['state'], string> = {
   active: 'Earning rewards',
   deactivating: 'Winding down — withdraw after this epoch',
   withdrawable: 'Finished — ready to withdraw',
+}
+
+/**
+ * What a stake action's review lists. An Unstake names the stake account
+ * and its balance as the list shows it: two stakes with the same validator
+ * (the form picks the same one first every time) read alike when the
+ * review showed only the validator (audit 2026-12-16, r2money2-5).
+ * check-amounts F7 renders this alone.
+ */
+export function SolStakeReviewRows({ prepared }: { prepared: PreparedStakeAction }) {
+  const unstake = prepared.kind === 'deactivate'
+  return (
+    <dl className="review-list">
+      <div className="review-row">
+        <dt>Action</dt>
+        <dd>{prepared.kind === 'create' ? 'Stake' : unstake ? 'Unstake' : 'Withdraw'}</dd>
+      </div>
+      {unstake && (
+        <div className="review-row">
+          <dt>Stake account</dt>
+          <dd className="mono review-addr">{shortAddress(prepared.stakeAccount)}</dd>
+        </div>
+      )}
+      {unstake && prepared.state !== undefined && (
+        <div className="review-row">
+          <dt>Status</dt>
+          <dd>{STATE_LABEL[prepared.state]}</dd>
+        </div>
+      )}
+      {prepared.amount > 0n && (
+        <div className="review-row">
+          {/* an Unstake's figure is the list's, to the same places: the
+              account's whole balance, its deposit included, so not "staked" */}
+          <dt>{unstake ? 'Balance' : 'Amount'}</dt>
+          <dd className="tnum">{unstake ? formatSol(prepared.amount) : formatCoin(prepared.amount, 9)} SOL</dd>
+        </div>
+      )}
+      {prepared.validator !== null && (
+        <div className="review-row">
+          <dt>Validator</dt>
+          <dd className="mono review-addr">{prepared.validator}</dd>
+        </div>
+      )}
+      {prepared.rentLamports > 0n && (
+        <div className="review-row">
+          <dt>Account deposit (refunded on withdraw)</dt>
+          <dd className="tnum">{formatSol(prepared.rentLamports)} SOL</dd>
+        </div>
+      )}
+      <div className="review-row">
+        <dt>Network fee</dt>
+        <dd className="tnum">{formatSol(prepared.feeLamports)} SOL</dd>
+      </div>
+    </dl>
+  )
 }
 
 export default function SolStakeModal({
@@ -136,14 +191,21 @@ export default function SolStakeModal({
         if (aliveRef.current) setStep({ kind: 'success', signature, prepared })
       })
       .catch((e: unknown) => {
-        if (aliveRef.current) {
-          setStep({
-            kind: 'failed',
-            message: errMessage(e),
-            prepared,
-            ...(e instanceof SolBroadcastError && { signature: e.signature, signed: e.signed }),
-          })
+        if (!aliveRef.current) return
+        if (e instanceof NotSent) {
+          // refused before anything went out (storage wouldn't keep its
+          // record, say), its record taken back: back to the list, to start
+          // it again. Never the failed screen, which is for a transaction
+          // that may have gone out (audit 2026-12-16, engines-5).
+          setStep({ kind: 'prepare-error', title: 'Not sent', message: e.message })
+          return
         }
+        setStep({
+          kind: 'failed',
+          message: errMessage(e),
+          prepared,
+          ...(e instanceof SolBroadcastError && { signature: e.signature, signed: e.signed }),
+        })
       })
   }
 
@@ -213,8 +275,21 @@ export default function SolStakeModal({
               ))}
             </div>
           ) : (
-            <p className="text-tertiary">Nothing staked yet.</p>
+            <p className="text-tertiary">Nothing staked in Kailah yet.</p>
           )}
+          {/* the list reads only the stake addresses this wallet opens (seeds
+              kailah:stake:0..7): another wallet's stakes for the same phrase
+              stood out of the list and the total with nothing said (audit
+              2026-12-16, r2money2-4) */}
+          <p className="text-tertiary">
+            Only stakes made in Kailah are listed. Stakes made with this recovery phrase in another
+            wallet aren&rsquo;t listed here or counted in your total balance. They&rsquo;re safe, and the
+            wallet that made them still shows them.{' '}
+            <a href={chain.explorerAddr(solKey.address)} target="_blank" rel="noopener noreferrer">
+              Your account on the explorer
+              <IconExternal size={12} />
+            </a>
+          </p>
           <button type="button" className="btn btn-primary" onClick={() => setStep({ kind: 'form' })}>
             Stake SOL
           </button>
@@ -325,7 +400,7 @@ export default function SolStakeModal({
 
       {step.kind === 'prepare-error' && (
         <PrepareError
-          title="Couldn’t prepare this"
+          title={step.title ?? 'Couldn’t prepare this'}
           message={step.message}
           landed={step.landed}
           onBack={() => setStep({ kind: 'list' })}
@@ -341,40 +416,7 @@ export default function SolStakeModal({
                 ? 'Unstaking stops rewards at the end of this epoch; withdraw after that.'
                 : 'This returns the full amount, including the account deposit, to your balance.'}
           </p>
-          <dl className="review-list">
-            <div className="review-row">
-              <dt>Action</dt>
-              <dd>
-                {step.prepared.kind === 'create'
-                  ? 'Stake'
-                  : step.prepared.kind === 'deactivate'
-                    ? 'Unstake'
-                    : 'Withdraw'}
-              </dd>
-            </div>
-            {step.prepared.amount > 0n && (
-              <div className="review-row">
-                <dt>Amount</dt>
-                <dd className="tnum">{formatCoin(step.prepared.amount, 9)} SOL</dd>
-              </div>
-            )}
-            {step.prepared.validator !== null && (
-              <div className="review-row">
-                <dt>Validator</dt>
-                <dd className="mono review-addr">{step.prepared.validator}</dd>
-              </div>
-            )}
-            {step.prepared.rentLamports > 0n && (
-              <div className="review-row">
-                <dt>Account deposit (refunded on withdraw)</dt>
-                <dd className="tnum">{formatSol(step.prepared.rentLamports)} SOL</dd>
-              </div>
-            )}
-            <div className="review-row">
-              <dt>Network fee</dt>
-              <dd className="tnum">{formatSol(step.prepared.feeLamports)} SOL</dd>
-            </div>
-          </dl>
+          <SolStakeReviewRows prepared={step.prepared} />
           {step.refreshed === true && (
             <p className="text-tertiary">
               The earlier version&rsquo;s network window closed before you confirmed it, so the wallet

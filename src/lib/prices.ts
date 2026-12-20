@@ -9,12 +9,46 @@ import type { PricePoint } from './types'
 
 interface CacheEntry {
   price: number
+  /** When it was read, by the device's clock (Date.now). */
   fetchedAt: number
+  /** When it was read, by the page's monotonic clock; null where there is none. */
+  fetchedPerf: number | null
 }
 
 const CACHE_TTL_MS = 60_000
 
 const cache = new Map<string, CacheEntry>()
+
+/** The page's monotonic clock in ms (performance.now), or null where it has none. */
+function monotonicNow(): number | null {
+  try {
+    if (typeof performance === 'undefined' || typeof performance.now !== 'function') return null
+    const t = performance.now()
+    return Number.isFinite(t) ? t : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether a cached read is still under `ttl` old. Both ages must be at least
+ * zero and under `ttl`: the one by the device's clock and the one by the
+ * monotonic clock. The monotonic age catches a device clock changed since
+ * the read (set back, or set right after running ahead: a price read "in the
+ * future" is not kept until the clock catches up with it). The device-clock
+ * age catches sleep, during which the monotonic clock may pause. Where there
+ * is no monotonic clock, the device's clock alone decides. Any age that
+ * can't be told is stale.
+ */
+function stillFresh(fetchedAt: number, fetchedPerf: number | null, ttl: number): boolean {
+  const wall = Date.now() - fetchedAt
+  if (!(wall >= 0 && wall < ttl)) return false
+  if (fetchedPerf === null) return true
+  const now = monotonicNow()
+  if (now === null) return true
+  const mono = now - fetchedPerf
+  return mono >= 0 && mono < ttl
+}
 
 interface CoinbaseSpotResponse {
   data?: { amount?: string }
@@ -30,7 +64,9 @@ export async function fetchPrices(symbols: string[]): Promise<Record<string, num
   await Promise.all(
     symbols.map(async (symbol) => {
       const cached = cache.get(symbol)
-      if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
+      // Under a minute old by both clocks (stillFresh): an age below zero
+      // means a clock was set back, stale and never fresh.
+      if (cached && stillFresh(cached.fetchedAt, cached.fetchedPerf, CACHE_TTL_MS)) {
         result[symbol] = cached.price
         return
       }
@@ -42,7 +78,7 @@ export async function fetchPrices(symbols: string[]): Promise<Record<string, num
         const json = (await res.json()) as CoinbaseSpotResponse
         const price = Number(json.data?.amount)
         if (!Number.isFinite(price) || price <= 0) return
-        cache.set(symbol, { price, fetchedAt: Date.now() })
+        cache.set(symbol, { price, fetchedAt: Date.now(), fetchedPerf: monotonicNow() })
         result[symbol] = price
       } catch {
         // network/parse failure -> omit this symbol
@@ -60,27 +96,36 @@ const HISTORY_CACHE_TTL_MS = 10 * 60_000 // 10 minutes
 const SPARKLINE_MAX_POINTS = 48
 const SEVEN_DAYS_SEC = 7 * 24 * 60 * 60
 
-/** Wallet symbol -> CoinGecko coin id. */
+/**
+ * Wallet symbol -> CoinGecko coin id. Every symbol a card draws a sparkline
+ * for needs one here or below (SolCard: SOL; the BNB card: BNB; check-amounts
+ * G); a symbol in neither gets no history and its card no sparkline.
+ */
 const COINGECKO_ID: Record<string, string> = {
   BTC: 'bitcoin',
   DOGE: 'dogecoin',
   LTC: 'litecoin',
   USDC: 'usd-coin',
   ETH: 'ethereum',
+  SOL: 'solana',
+  BNB: 'binancecoin',
 }
 
-/** Wallet symbol -> Coinbase Exchange product id (fallback source). */
+/** Wallet symbol -> Coinbase Exchange product id (fallback source; BNB has CoinGecko only). */
 const COINBASE_PRODUCT: Record<string, string> = {
   BTC: 'BTC-USD',
   DOGE: 'DOGE-USD',
   LTC: 'LTC-USD',
   USDC: 'USDC-USD',
   ETH: 'ETH-USD',
+  SOL: 'SOL-USD',
 }
 
 interface HistoryCacheEntry {
   points: PricePoint[]
+  /** As CacheEntry's: by the device's clock, and by the monotonic one. */
   fetchedAt: number
+  fetchedPerf: number | null
 }
 
 const historyCache = new Map<string, HistoryCacheEntry>()
@@ -98,7 +143,8 @@ interface CoinGeckoMarketChart {
  */
 export async function fetchPriceHistory(symbol: string): Promise<PricePoint[]> {
   const cached = historyCache.get(symbol)
-  if (cached && Date.now() - cached.fetchedAt < HISTORY_CACHE_TTL_MS) {
+  // Under ten minutes old by both clocks, as for spot prices (stillFresh)
+  if (cached && stillFresh(cached.fetchedAt, cached.fetchedPerf, HISTORY_CACHE_TTL_MS)) {
     return cached.points
   }
 
@@ -107,7 +153,7 @@ export async function fetchPriceHistory(symbol: string): Promise<PricePoint[]> {
   if (points.length === 0) return []
 
   const compact = downsample(points, SPARKLINE_MAX_POINTS)
-  historyCache.set(symbol, { points: compact, fetchedAt: Date.now() })
+  historyCache.set(symbol, { points: compact, fetchedAt: Date.now(), fetchedPerf: monotonicNow() })
   return compact
 }
 

@@ -40,7 +40,7 @@ import {
   type PendingSol,
 } from './pending'
 import { recordSentTo } from './sentlog'
-import { storeSession } from './securestore'
+import { storeSession, storeWallet } from './securestore'
 import { mergeSolHistory, rememberSolTxs, rememberedSolTxs } from './solhistory'
 import type { NetMode } from './types'
 
@@ -216,6 +216,10 @@ async function rpcAt<T>(chain: SolChainConfig, url: string, method: string, para
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    // The browser keeps no copy: the request names the wallet's address, and
+    // its own cache, on disk in the clear, outlasts a lock and an erase
+    // (audit 2026-12-16, r2storage-1).
+    cache: 'no-store',
     // Hard deadline: a black-holed RPC must fail over in seconds, not
     // hang for the browser's minute-plus connect timeout. (Older Safari
     // lacks AbortSignal.timeout — degrade to no deadline there.)
@@ -343,7 +347,7 @@ export async function getSolUsdcBalance(chain: SolChainConfig, owner: string): P
 }
 
 interface AccountInfoResult {
-  value: { owner: string } | null
+  value: { owner: string; lamports?: unknown; data?: unknown } | null
 }
 
 /** a base58 ed25519 signature (64 bytes), as the explorer links expect it */
@@ -369,6 +373,9 @@ export interface SolTx {
   /** our SOL and USDC moved opposite ways: a swap (isSwapDelta) */
   swap: boolean
 }
+
+/** `partial`: the USDC account's list couldn't be read, so rows may be missing (fetchSolHistory). */
+export type SolHistory = SolTx[] & { partial?: true }
 
 /** Jupiter's v6 swap program: what solswap.ts routes through, and what marks a swap in history. */
 export const JUPITER_V6_PROGRAM = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'
@@ -473,9 +480,11 @@ function usdcDeltaFor(meta: ParsedTxMeta | null | undefined, mint: string, owner
  * servers prune after hours to days (2026-11-18), so their list alone loses a
  * payment a few days after it arrives; a row seen once is kept on the device.
  * Rows the chain has finalized are remembered, and a remembered row is not
- * fetched again.
+ * fetched again. `partial` when the USDC account's list couldn't be read:
+ * an incoming USDC payment touches only that account, so it can be missing
+ * (audit 2026-12-16, engines-3).
  */
-export async function fetchSolHistory(chain: SolChainConfig, address: string): Promise<SolTx[]> {
+export async function fetchSolHistory(chain: SolChainConfig, address: string): Promise<SolHistory> {
   // the unlock this read belongs to: nothing is remembered once it has ended
   const session = storeSession()
   const remembered = rememberedSolTxs(chain.id, address)
@@ -488,14 +497,15 @@ export async function fetchSolHistory(chain: SolChainConfig, address: string): P
       address,
       { limit: 15, commitment: 'confirmed' },
     ]),
+    // null: that list couldn't be read (the owner's list still shows)
     rpc<SigInfo[]>(chain, 'getSignaturesForAddress', [
       ata,
       { limit: 10, commitment: 'confirmed' },
-    ]).catch(() => [] as SigInfo[]),
+    ]).catch(() => null),
   ])
   const seen = new Set<string>()
   const sigs: SigInfo[] = []
-  for (const s of [...ownerSigs, ...ataSigs]) {
+  for (const s of [...ownerSigs, ...(ataSigs ?? [])]) {
     // the signature becomes an explorer link: only a real one gets through
     if (typeof s.signature !== 'string' || !SOL_SIGNATURE.test(s.signature)) continue
     if (seen.has(s.signature)) continue
@@ -584,7 +594,11 @@ export async function fetchSolHistory(chain: SolChainConfig, address: string): P
     }
   }
   rememberSolTxs(chain.id, address, finalized, session)
-  return mergeSolHistory(out, remembered)
+  const rows: SolHistory = mergeSolHistory(out, remembered)
+  // a list with rows missing is a failed lookup too: the card says so and
+  // the next poll reads it again, rather than waiting for the balance to move
+  if (ataSigs === null) rows.partial = true
+  return rows
 }
 
 /** What this wallet remembers of the account's activity, for when the servers can't be read. */
@@ -772,6 +786,55 @@ function memoInstructions(signer: string, memo: string | null): SolIx[] {
   return [{ program: MEMO_PROGRAM, keys: [{ address: signer, sign: true, write: false }], data: utf8ToBytes(memo) }]
 }
 
+/**
+ * What the recipient's USDC-account address holds, for a USDC send (audit
+ * 2026-12-16, r2money2-3). Anyone can work that address out from the
+ * wallet's, and SOL sent there before the account is opened leaves a plain
+ * system account. Read as "already opened", it got no opening instruction
+ * and every send to that wallet was refused. The opening instruction
+ * (createAssociatedTokenIdempotent) opens such an address too, topping it up
+ * to the deposit, so the send pays only what the SOL already there lacks:
+ *  - nothing there, or SOL only: the send opens it (`opens`; `held`, the
+ *    lamports already there, from the same server answer as every balance
+ *    here: a wrong one can hide at most the deposit itself, which goes into
+ *    the recipient's new account either way);
+ *  - the token program's account for this USDC, owned by the recipient: open;
+ *  - anything else: refused in plain words, since USDC sent there wouldn't
+ *    reach the recipient (or, frozen, couldn't arrive at all).
+ */
+function recipientUsdcAccount(
+  chain: SolChainConfig,
+  to: string,
+  info: AccountInfoResult,
+): { opens: boolean; held: bigint } {
+  const symbol = chain.usdc.symbol
+  const v = info.value
+  if (v == null) return { opens: true, held: 0n }
+  if (v.owner === solLib.SYS_PROGRAM) {
+    const held = typeof v.lamports === 'number' && Number.isSafeInteger(v.lamports) && v.lamports > 0 ? BigInt(v.lamports) : 0n
+    return { opens: true, held }
+  }
+  if (v.owner === solLib.TOKEN_PROGRAM) {
+    let account: ReturnType<typeof solLib.TokenAccount> | null = null
+    try {
+      const b64 = Array.isArray(v.data) ? (v.data[0] as unknown) : undefined
+      if (typeof b64 === 'string') account = solLib.TokenAccount(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)))
+    } catch {
+      account = null
+    }
+    if (account?.TAG === 'token' && account.data.mint === chain.usdc.mint && account.data.owner === to) {
+      if (account.data.state.TAG === 'frozen') {
+        throw new Error(`The recipient's ${symbol} account is frozen by ${symbol}'s issuer, so it can't receive ${symbol} now.`)
+      }
+      if (account.data.state.TAG === 'initialized') return { opens: false, held: 0n }
+    }
+  }
+  throw new Error(
+    `Something other than the recipient's own ${symbol} account sits where theirs belongs, so ${symbol} sent there ` +
+      `wouldn't reach them. Ask the recipient for another address.`,
+  )
+}
+
 /** A block height from the RPC, or the largest safe integer if it didn't say (hold the record by the clock). */
 export function blockHeightOf(v: unknown): number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : Number.MAX_SAFE_INTEGER
@@ -822,16 +885,15 @@ async function prepareUsdcSend(
     )
   }
 
-  const createsAccount = ataInfo.value == null
-  const rent = createsAccount
-    ? rentAtaRes != null
-      ? BigInt(rentAtaRes)
-      : 2_039_280n
-    : 0n
+  const recipient = recipientUsdcAccount(chain, args.to, ataInfo)
+  const createsAccount = recipient.opens
+  const deposit = rentAtaRes != null ? BigInt(rentAtaRes) : 2_039_280n
+  // opening an address that already holds SOL takes only what it lacks of the deposit
+  const rent = createsAccount && deposit > recipient.held ? deposit - recipient.held : 0n
   const fee = SOL_BASE_FEE
   if (solBalance < fee + rent) {
     throw new Error(
-      createsAccount
+      rent > 0n
         ? `Sending ${symbol} to a first-time holder needs ${formatSol(fee + rent)} SOL ` +
           `(network fee plus a one-time account deposit), but you only have ${formatSol(solBalance)} SOL.`
         : `You need ${formatSol(fee)} SOL for the network fee, but you only have ${formatSol(solBalance)} SOL.`,
@@ -962,8 +1024,8 @@ export async function submitSolTx(
   entry?: PendingSol,
 ): Promise<string> {
   const resend = entry?.failed === true
-  const sent = (): string => {
-    if (resend) markPendingSent(entry)
+  const sent = async (): Promise<string> => {
+    if (resend) await markPendingSent(entry)
     return signature
   }
   try {
@@ -976,7 +1038,7 @@ export async function submitSolTx(
     const landedAs = async () => {
       const st = await solTxStatus(chain, signature).catch(() => null)
       if (st === 'failed') {
-        if (entry !== undefined) dropPending(entry)
+        if (entry !== undefined) await dropPending(entry)
         throw new Error(SOL_LANDED_FAILED)
       }
       return sent()
@@ -998,10 +1060,10 @@ export async function submitSolTx(
             ? Date.now() - entry.ts >= SOL_TTL_HARD_MS
             : await solBlockHeight(chain).then((h) => h > lvbh, () => false)
       if (seen === false && passed) {
-        if (entry !== undefined) dropPending(entry)
+        if (entry !== undefined) await dropPending(entry)
         throw new SolExpiredError()
       }
-      if (entry !== undefined) markPendingFailed(entry)
+      if (entry !== undefined) await markPendingFailed(entry)
       throw new SolBroadcastError(
         seen === false
           ? "The network node didn't recognise this transaction's window, though the chain says it is still open, so it may yet go through. The wallet holds new sends until it knows."
@@ -1021,10 +1083,10 @@ export async function submitSolTx(
           signed,
         )
       }
-      if (entry !== undefined) dropPending(entry)
+      if (entry !== undefined) await dropPending(entry)
       throw new Error(`The network refused this transaction: ${solRefusalText(msg)} Nothing was sent.`)
     }
-    if (entry !== undefined) markPendingFailed(entry)
+    if (entry !== undefined) await markPendingFailed(entry)
     throw new SolBroadcastError(
       `The network didn't confirm it received this transaction (${msg.slice(0, 80)}). It may still go through.`,
       signature,
@@ -1097,7 +1159,7 @@ export async function solTxStatus(chain: SolChainConfig, signature: string): Pro
 export async function settleSolAttempt(chain: SolChainConfig, signature: string): Promise<'ok' | 'failed' | 'unseen'> {
   const status = await solTxStatus(chain, signature)
   if (status !== 'unseen') {
-    for (const p of pendingSol(chain.id)) if (p.signature === signature) dropPending(p)
+    for (const p of pendingSol(chain.id)) if (p.signature === signature) await dropPending(p)
   }
   return status
 }
@@ -1151,7 +1213,7 @@ export async function assertNoSolInFlight(chain: SolChainConfig): Promise<void> 
   if (block.reason === 'landed') {
     // landed, but failed there: nothing was paid, so say that instead (BL25)
     if ((await solTxStatus(chain, p.signature).catch(() => null)) === 'failed') {
-      dismissLanded(p)
+      await dismissLanded(p)
       throw new Error(`Your transaction from ${agoText(p.ts)} on ${chain.networkName} reached the network but failed there, so nothing was paid (its network fee was spent). You can go ahead now.`)
     }
     throw new EarlierSendLanded(
@@ -1177,15 +1239,17 @@ export async function broadcastSolSend(key: SolKey, prepared: PreparedSolSend): 
     ts: Date.now(),
     lastValidBlockHeight: prepared.lastValidBlockHeight,
   }
-  recordPending(entry)
+  const wallet = storeWallet()
+  await recordPending(entry)
   // the send log trusts an address paid, or maybe paid: not one the network
-  // refused, nor an attempt that expired unseen (bug audit 2026-10-27, BL19)
+  // refused, nor an attempt that expired unseen (bug audit 2026-10-27, BL19),
+  // and only in the wallet that sent it (review 2026-12-09)
   try {
     const sig = await submitSolTx(prepared.chain, txid, signed, entry)
-    recordSentTo(prepared.chain.id, prepared.to)
+    recordSentTo(prepared.chain.id, prepared.to, wallet)
     return sig
   } catch (e) {
-    if (e instanceof SolBroadcastError) recordSentTo(prepared.chain.id, prepared.to)
+    if (e instanceof SolBroadcastError) recordSentTo(prepared.chain.id, prepared.to, wallet)
     throw e
   }
 }

@@ -4,13 +4,16 @@
 // shows — and so which ones are scanned and polled at all. This suite proves:
 //   A. storage: encrypted in the secure store, bound to the seed that saved
 //      it, gone after lock (memory) and erase (disk); bad records never hide
-//      anything; an empty choice is refused;
+//      anything; an empty choice is refused; an id this build doesn't know
+//      stays stored through its writes (audit 2026-12-16, r2storage-5);
 //   B. visibility: undecided shows everything, practice mirrors real, and
 //      practice never comes up empty;
 //   C. the per-engine activity classifiers: a balance of any asset is
 //      "funded", a failed or partial scan is "unknown", never "unused";
 //   D. decideShown: waits for every network, keeps defaults + anything that
 //      isn't provably unused (an engine that failed to load counts as unknown);
+//      and what the pick says (autoPickNote): with nothing found on any of
+//      the nine, to check the recovery phrase (audit 2026-12-16);
 //   E. wiring: every scan/poll loop in App.tsx goes through the filter, each
 //      engine chunk is requested only when engineShown says so, and the
 //      chooser's code never value-imports an engine (that would undo the
@@ -21,7 +24,26 @@
 //      never "unused": EVM history that couldn't be read is an error, not an
 //      empty list; a used UTXO address is history; staked or unstaking TRX
 //      is funds and an activated TRON account is history; the portfolio
-//      counts staked SOL/TRX and a gas coin without its token's price.
+//      counts staked SOL/TRX and a gas coin without its token's price, and
+//      (audit 2026-12-16) Solana's USDC and TRON's USDT without SOL or TRX,
+//      and its header says how many shown networks the total leaves out
+//      (the dashboard itself is rendered, offline).
+//   K. (audit 2026-12-16) a Solana devnet or TRON Nile address, which is
+//      also valid on the real network, says "test coins only" wherever it is
+//      handed out: Receive, Get coins, the card's copy row (rendered, offline).
+//   L. (audit 2026-12-16) a Ledger card's address row sends to Receive's
+//      device check ("Verify") instead of copying the address in one tap.
+//   M. (audit 2026-12-16, r2storage-2) two windows: a toggle or an
+//      automatic pick is built on a fresh read of storage, so it keeps what
+//      another window chose meanwhile, and a window hears of that choice;
+//      also a window whose write storage refused, which puts its own unsaved
+//      toggles back on top of what it reads, where an automatic pick yields
+//      to any choice stored since and the toggles made on it don't (M6 to
+//      M11d, r2rev-windows-2 and its verification); while storage held no
+//      choice, by the networks each stored choice names as set by hand,
+//      another window's hand choice stands over an earlier one here, and a
+//      hand choice here, toggles that cancel out included, over another
+//      window's pick (A16, M12 to M14b, final verification of its repair).
 const store = new Map()
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -97,6 +119,54 @@ console.log('--- A. storage ---')
   check('A13 erase (clearSecureStore) removes kailah.sec.netprefs', !store.has(KEY))
   await unlockSecureStore(MN)
   check('A14 …and the wallet is undecided again', np.loadNetworkPrefs() === null)
+
+  // What another build wrote (audit 2026-12-16, r2storage-5): an id this
+  // build doesn't know, a network a later build added, used to be dropped
+  // by the next change made here, so a network shown in a newer tab was
+  // hidden again there. It stays in the stored choice, and out of what this
+  // build reads.
+  const sec = await import('../src/lib/securestore.ts')
+  const stored = async () => {
+    await sec.securePersisted('netprefs')
+    await sec.refreshSecure('netprefs')
+    return sec.secureGet('netprefs')?.shown?.join(' ')
+  }
+  secureSet('netprefs', { v: 1, shown: ['btc', 'newnet', 'sol'] })
+  const toggled = await np.setNetworkShown('doge', true)
+  const a15 = await stored()
+  check("A15 an id this build doesn't know stays in the stored choice through a toggle here, and out of the choice this build reads",
+    a15 === 'btc doge sol newnet' && same(toggled?.shown, ['btc', 'doge', 'sol']) && same(np.loadNetworkPrefs()?.shown, ['btc', 'doge', 'sol']), a15)
+  np.saveNetworkPrefs(['base'])
+  const a15b = await stored()
+  check('A15b ...and through any other write of the choice', a15b === 'base newnet' && same(np.loadNetworkPrefs()?.shown, ['base']), a15b)
+
+  // The networks set by hand, beside the shown list (final verification of
+  // the repair of r2rev-windows-2, 2026-12-17): the merge for a window whose
+  // write storage refused tells by them another window's hand choice from
+  // its automatic pick (M12 to M14b). An older build ignores them, and what
+  // it writes names none: it reads as a pick.
+  const rawChoice = async () => {
+    await sec.securePersisted('netprefs')
+    await sec.refreshSecure('netprefs')
+    return sec.secureGet('netprefs')
+  }
+  clearSecureStore()
+  await unlockSecureStore(MN)
+  await np.decideNetworks(['btc', 'base', 'sol'])
+  const a16pick = await rawChoice()
+  await np.setNetworkShown('sol', false)
+  await np.setNetworkShown('doge', true)
+  const a16 = await rawChoice()
+  check('A16 a toggle names its network as set by hand beside the shown list, with every network the choice it was made on names, in dashboard order; an automatic pick names none; what the wallet reads of the choice is the shown list alone',
+    same(a16pick, { v: 1, shown: ['btc', 'base', 'sol'] }) && same(a16, { v: 1, shown: ['btc', 'doge', 'base'], hand: ['doge', 'sol'] }) &&
+      same(np.loadNetworkPrefs(), { v: 1, shown: ['btc', 'doge', 'base'] }), JSON.stringify(a16))
+  secureSet('netprefs', { v: 1, shown: ['btc', 'newnet'], hand: ['tron', 'newnet', 7, 'newnet'] }) // a later build's choice
+  await np.setNetworkShown('ltc', true)
+  const a16b = await rawChoice()
+  check("A16b ...and the ids a later build names there stay, once each, as in the shown list (anything that is no id goes)",
+    same(a16b, { v: 1, shown: ['btc', 'ltc', 'newnet'], hand: ['ltc', 'tron', 'newnet'] }), JSON.stringify(a16b))
+  clearSecureStore()
+  await unlockSecureStore(MN)
 }
 
 // ===========================================================================
@@ -191,6 +261,23 @@ console.log('--- D. decideShown ---')
     "D6 an engine chunk that failed to load reads as unknown (kept), not pending forever",
     ['base', 'ethereum', 'arbitrum', 'bnb', 'sol', 'tron'].every((id) => failedAct[id] === 'unknown') && failedAct.btc === 'pending',
   )
+  // r2journeys-4 (audit 2026-12-16): a wrong word that is itself on the list passes the phrase's
+  // checksum about one time in sixteen, and a restore opens another, empty wallet. Its first real-mode
+  // scan said only that networks were now hidden; now, when all nine found nothing, it says to check.
+  const note = typeof np.autoPickNote === 'function' ? np.autoPickNote : () => 'no autoPickNote'
+  check('D7 a pick that found nothing on any of the nine says so first, and to check every word of the recovery phrase',
+    note(every('unused'), np.decideShown(every('unused'))) ===
+      'No funds or history found on any network. If you expected some, check every word of your recovery phrase. 7 empty networks are now hidden; show them in Settings › Networks shown.',
+    note(every('unused'), ['btc', 'base']))
+  check('D7b ...while a wallet with anything anywhere hears only that networks were hidden, as before, and one that couldn\'t tell somewhere isn\'t "nothing"',
+    note({ ...every('unused'), doge: 'used' }, ['btc', 'doge', 'base']) === '6 networks with no funds or history are now hidden and not checked. Show them any time in Settings › Networks shown.' &&
+      note({ ...every('unused'), tron: 'unknown' }, ['btc', 'base', 'tron']) === '6 networks with no funds or history are now hidden and not checked. Show them any time in Settings › Networks shown.' &&
+      note({ ...every('used'), bnb: 'unused' }, np.REAL_NETWORKS.filter((id) => id !== 'bnb')) === '1 network with no funds or history is now hidden and not checked. Show it any time in Settings › Networks shown.' &&
+      note(every('used'), np.REAL_NETWORKS) === null)
+  const app = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8')
+  check('D7c the wallet\'s automatic pick says what autoPickNote says, from the same activity it decided on, and only when this window made the pick (decideNetworks: another window\'s choice is taken up silently)',
+    /const shown = decideShown\(activity\)/.test(app) && /const note = outcome\.picked \? autoPickNote\(activity, outcome\.prefs\.shown\) : null\n\s*if \(note !== null\) pushToast\('Networks', note\)/.test(app) &&
+      !/now hidden and not checked/.test(app))
 }
 
 // ===========================================================================
@@ -325,6 +412,41 @@ console.log('--- H. lookups that failed, staked TRX, the portfolio (bug audit 20
   check('H6 TRON: staked (Stake 2.0 for bandwidth and energy, legacy Stake 1.0) plus unstaking TRX is read, beside the liquid balance', acc.balance === 1_000_000n && acc.staked === 82_000_000n && acc.activated === true, `${acc.staked}`)
   const fresh = await tron.getTronAccount(tron.TRON_CHAINS.tron, 'TNew')
   check('H6b a never-activated address: nothing staked, not activated', fresh.balance === 0n && fresh.staked === 0n && fresh.activated === false)
+  // Audit 2026-12-16 (r2money2-2): a phrase restored from another wallet can hold
+  // Stake 1.0 and TRX it delegated to another account. java-tron moves delegated
+  // stake out of frozenV2 into the delegated_* fields, which the card never read,
+  // so 4,000 delegated TRX were missing from the card and the portfolio. TRX others
+  // delegated TO the account (acquired_*) is theirs and stays out.
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init?.body ?? '{}')
+    if (!String(url).endsWith('/wallet/getaccount')) return new Response('{}', { status: 404 })
+    const restored = {
+      address: body.address, balance: 1_000_000_000,
+      frozen: [{ frozen_balance: 2_000_000_000, expire_time: 1_660_000_000_000 }],
+      account_resource: {
+        frozen_balance_for_energy: { frozen_balance: 3_000_000_000, expire_time: 1_660_000_000_000 },
+        delegated_frozenV2_balance_for_energy: 4_000_000_000,
+        acquired_delegated_frozenV2_balance_for_energy: 8_000_000_000,
+      },
+      acquired_delegated_frozenV2_balance_for_bandwidth: 7_000_000_000,
+      frozenV2: [{}, { type: 'ENERGY', amount: 500_000_000 }, { type: 'TRON_POWER' }],
+      votes: [{ vote_address: 'TMadeUpRepresentative1111111111111', vote_count: 9_500 }],
+    }
+    const delegatedV1 = {
+      address: body.address, balance: 5,
+      delegated_frozen_balance_for_bandwidth: 1_000_000_000,
+      account_resource: { delegated_frozen_balance_for_energy: 500_000_000, acquired_delegated_frozen_balance_for_energy: 9_000_000_000 },
+      delegated_frozenV2_balance_for_bandwidth: 250_000_000,
+      acquired_delegated_frozen_balance_for_bandwidth: 6_000_000_000,
+      frozenV2: [{ amount: 100_000_000 }],
+    }
+    return new Response(JSON.stringify(body.address === 'TRestored' ? restored : delegatedV1), { status: 200 })
+  }
+  const restored = await tron.getTronAccount(tron.TRON_CHAINS.tron, 'TRestored')
+  const delegatedV1 = await tron.getTronAccount(tron.TRON_CHAINS.tron, 'TDelegator')
+  check('H6c TRON: TRX the account staked and delegated to another account is its own and counted, Stake 1.0 or 2.0 (5,000 Stake 1.0 + 500 + 4,000 delegated = 9,500 TRX staked); TRX others delegated to it is not (r2money2-2)',
+    restored.staked === 9_500_000_000n && restored.balance === 1_000_000_000n && delegatedV1.staked === 1_850_000_000n,
+    `${restored.staked} / ${delegatedV1.staked}`)
   globalThis.fetch = realFetch
 
   // BM9: the portfolio counts staked SOL and TRX, and a network's gas coin without its USDC price
@@ -333,6 +455,77 @@ console.log('--- H. lookups that failed, staked TRX, the portfolio (bug audit 20
   check('H7b ...and a network\'s ETH/BNB even when the USDC price is missing', /if \(tokenUsd === null && gasUsd === null\) continue/.test(dash))
   const tronCard = await readFile(new URL('../src/components/TronCard.tsx', import.meta.url), 'utf8')
   check('H7c the TRON card shows staked TRX and never says "Nothing here yet" over it', /TRX staked/.test(tronCard) && /staked === 0n && \(/.test(tronCard))
+  // Audit 2026-12-16 (shell-3): a shown network whose balance or price didn't
+  // load was left out of "Total balance" with nothing said, so the figure read
+  // as money gone. The dashboard itself is rendered here (react-dom/server,
+  // the engines' own chunks, every request refused), and its header read.
+  {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async () => { throw new Error('offline check') }
+    const { createElement } = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const { default: Dashboard } = await import('../src/components/Dashboard.tsx')
+    const { CHAINS } = await import('../src/lib/networks.ts')
+    const { SOL_CHAINS } = await import('../src/lib/sol.ts')
+    const lib = { evm: await import('../src/engines/evm.ts'), sol: await import('../src/engines/sol.ts'), tron: await import('../src/engines/tron.ts') }
+    const noop = () => {}
+    const utxo = (confirmed) => ({ account: { balance: { confirmed, unconfirmed: 0n }, addresses: [], txs: [], utxos: [], nextReceive: { address: 'bc1qmadeupaddress', branch: 0, index: 0, used: false } }, loading: false, error: null })
+    // made-up addresses: the cards only print them
+    const base = {
+      mode: 'real', chains: [CHAINS.btc], accounts: { btc: { address: () => ({ address: 'bc1qmadeupaddress' }) } }, hwAccounts: [], chainStates: { btc: utxo(100_000_000n) },
+      evm: { lib: lib.evm, failed: false, wanted: true }, evmChains: [evm.EVM_CHAINS.base], evmKey: { address: `0x${'ab'.repeat(20)}` },
+      evmStates: { base: { token: 7_000_000n, gas: 1_000_000_000_000_000n, others: [], txs: [], loading: false, error: null } },
+      sol: { lib: lib.sol, failed: false, wanted: true }, solChains: [SOL_CHAINS.sol], solKey: { address: 'MadeUpSo1anaAddress1111111111111111111111111' },
+      solStates: { sol: { balance: 2_000_000_000n, usdcBalance: 5_000_000n, stakeAccounts: [], txs: [], loading: false, error: null } },
+      tron: { lib: lib.tron, failed: false, wanted: true }, tronChains: [tron.TRON_CHAINS.tron], tronKey: { address: 'TMadeUpTronAddress11111111111111111' },
+      tronStates: { tron: { balance: 10_000_000n, usdtBalance: 3_000_000n, staked: 0n, txs: [], loading: false, error: null } },
+      prices: { BTC: 100, ETH: 1000, USDC: 1, SOL: 10, TRX: 0.1, USDT: 1 }, priceHistory: {},
+      hiddenCount: 0, shownNetworks: ['btc', 'base', 'sol', 'tron'], storageNudge: false,
+      onRequestModeChange: noop, onRefreshChain: noop, onRefreshHw: noop, onAddHardware: noop, onRefreshEvm: noop, onRefreshSol: noop, onRefreshTron: noop,
+      onOwnCredit: noop, onRefreshAll: noop, onShowHidden: noop, onLock: noop, onDismissStorageNudge: noop, onOpenSettings: noop,
+    }
+    // the header as "label | total": $100 of BTC, $8 on Base (7 USDC, 0.001 ETH), $25 on Solana (2 SOL, 5 USDC), $4 on TRON (10 TRX, 3 USDT)
+    const header = (o) => {
+      const html = renderToStaticMarkup(createElement(Dashboard, { ...base, ...o }))
+      const m = /<span class="portfolio-label">([^<]*)<\/span><span class="portfolio-total tnum">([^<]*)<\/span>/.exec(html)
+      return m === null ? 'no header' : `${m[1]} | ${m[2]}`
+    }
+    // the legend as "label total, …"
+    const legend = (o) => {
+      const html = renderToStaticMarkup(createElement(Dashboard, { ...base, ...o }))
+      return [...html.matchAll(/<span class="portfolio-legend-item"><span class="portfolio-dot"[^>]*><\/span>([^<]*)<span class="tnum text-secondary">([^<]*)<\/span><\/span>/g)]
+        .map((x) => `${x[1]} ${x[2]}`).join(', ')
+    }
+    const without = (sym) => Object.fromEntries(Object.entries(base.prices).filter(([k]) => k !== sym))
+    const seen = {
+      all: header({}),
+      noSolPrice: header({ prices: without('SOL') }),
+      noTrxPrice: header({ prices: without('TRX') }),
+      solFailed: header({ solStates: { sol: { ...base.solStates.sol, balance: null, usdcBalance: null, error: 'x' } } }),
+      noUsdcPrice: header({ prices: without('USDC') }),
+      btcUnread: header({ chainStates: {} }),
+      emptyNoPrice: header({ chainStates: { btc: utxo(0n) }, prices: without('BTC') }),
+      engines: header({ evm: { lib: null, failed: false, wanted: true }, evmChains: [], tron: { lib: null, failed: true, wanted: true }, tronChains: [], shownNetworks: ['btc', 'base', 'ethereum', 'sol', 'tron'] }),
+      hidden: header({ tron: { lib: null, failed: false, wanted: false }, tronChains: [], shownNetworks: ['btc', 'base', 'sol'], hiddenCount: 6 }),
+      hiddenUnread: header({ tron: { lib: null, failed: false, wanted: false }, tronChains: [], shownNetworks: ['btc', 'base', 'sol'], hiddenCount: 6, chainStates: {} }),
+    }
+    const ownHalves = seen.noSolPrice === 'Total so far · 1 network not counted | $117.00' && seen.noTrxPrice === 'Total so far · 1 network not counted | $136.00' &&
+      seen.noUsdcPrice === 'Total so far · 2 networks not counted | $125.00'
+    check('H7d ...and Solana\'s USDC and TRON\'s USDT count on their own when the SOL or TRX price or balance is missing, as an EVM network\'s halves do (audit 2026-12-16)',
+      ownHalves, ownHalves ? '' : JSON.stringify([seen.noSolPrice, seen.noTrxPrice, seen.noUsdcPrice]))
+    const said = seen.all === 'Total balance | $137.00' && seen.solFailed === 'Total so far · 1 network not counted | $112.00' && seen.btcUnread === 'Total so far · 1 network not counted | $37.00' &&
+      seen.emptyNoPrice === 'Total balance | $37.00' && seen.engines === 'Total so far · 3 networks not counted | $125.00' && seen.hidden === 'Total · shown networks | $133.00'
+    check('H7e the total says how many shown networks it leaves out: a balance or price that didn\'t load, an engine still loading or that couldn\'t; a network holding nothing, or hidden, isn\'t one (audit 2026-12-16)',
+      said, said ? '' : JSON.stringify(seen))
+    check('H7f ...and with networks hidden, the label keeps saying it counts only the shown ones while one of them isn\'t counted (final review 2026-12-16)',
+      seen.hiddenUnread === 'Total so far · shown networks · 1 network not counted | $33.00', seen.hiddenUnread)
+    const legends = { noSol: legend({ prices: without('SOL') }), noTrx: legend({ prices: without('TRX') }), all: legend({}) }
+    check('H7g the legend names Solana\'s and TRON\'s parts by network, since one can hold its USDC or USDT alone: never "SOL $5.00" for 5 USDC (final review 2026-12-16)',
+      legends.noSol.includes('Solana $5.00') && !/\bSOL \$/.test(legends.noSol) && legends.noTrx.includes('TRON $3.00') && !/\bTRX \$/.test(legends.noTrx) &&
+        legends.all === 'BTC $100.00, Base $8.00, Solana $25.00, TRON $4.00',
+      JSON.stringify(legends))
+    globalThis.fetch = realFetch
+  }
   check('H8 a modal whose network was hidden (the automatic pick) closes for good instead of coming back when it shows again (BL42)',
     /if \(activeGone\) setActive\(null\)/.test(dash) && /'evmId' in active && activeEvmChain === undefined/.test(dash))
   const buy = await readFile(new URL('../src/components/BuyModal.tsx', import.meta.url), 'utf8')
@@ -404,6 +597,24 @@ console.log('--- I. what a store reviewer meets (review 2026-10-28) ---')
   const title = /\bname:\s*'([^']*)'/.exec(manifestSrc)?.[1] ?? ''
   check('I9 the store title is the plain name, naming no coin (the owner\'s choice after two keyword-spam rejections), and the build refuses a coin there',
     title === 'Kailah Wallet' && !coinWord.test(title) && /name names a coin or network/.test(manifestSrc) && /at most 75 characters/.test(manifestSrc), title)
+  // The title's two rules fail apart (audit 2026-12-16, docs-2). One message gave both and cited the
+  // store, so a fork that renamed the build as TRADEMARK.md asks was told the store wants "Kailah
+  // Wallet" and nudged to keep the name. The 75 characters are the store's; the name is this project's.
+  const { assertPrivilegeSurface } = await import('../extension/manifest.ts')
+  const refusal = (name) => {
+    try {
+      assertPrivilegeSurface({ manifest_version: 3, name, description: 'A wallet.', version: '1.0' })
+      return ''
+    } catch (e) {
+      return e.message
+    }
+  }
+  const tooLong = refusal(`Kailah Wallet ${'x'.repeat(62)}`) // 76 characters
+  const renamed = refusal('Another Wallet')
+  check('I9b the build gives the title\'s two rules apart: over 75 characters is the Chrome Web Store\'s limit and says so; a name that doesn\'t start with "Kailah Wallet" is refused by this project\'s own rule, in words that cite no store and send a fork to TRADEMARK.md',
+    refusal('Kailah Wallet') === '' && /at most 75 characters \(Chrome Web Store limit\)/.test(tooLong) && !/Kailah Wallet/.test(tooLong) &&
+      /must start with "Kailah Wallet"/.test(renamed) && /this project's own rule/.test(renamed) && /TRADEMARK\.md/.test(renamed) && !/store|75/i.test(renamed),
+    `${tooLong} | ${renamed}`)
   const welcome = await src('src/components/Welcome.tsx')
   check('I5 the welcome screen names more than Bitcoin, Dogecoin and Litecoin', /Ethereum, Solana, TRON/.test(welcome) && !/Dogecoin &amp; Litecoin/.test(welcome))
 }
@@ -444,6 +655,509 @@ console.log('--- J. a balance shown before its history is read (review 2026-10-3
     check(`J5 ${card} says when activity couldn't load, and that the balance is current`,
       /lookupFailed === true && !loading/.test(src) && /Some activity couldn&rsquo;t load just now/.test(src) && /balance above\s+is current/.test(src))
   }
+}
+
+console.log('--- K. a practice address where it is handed out (audit 2026-12-16, r2journeys-1) ---')
+{
+  // Solana devnet and TRON Nile sign with the practice keys (coin type 1), so
+  // their addresses are valid on the real networks too, where real mode never
+  // reads them: SOL, USDC, TRX or USDT sent there by mistake shows nowhere in
+  // this wallet. The screens that hand one out are rendered here, practice and
+  // real, with made-up addresses (react-dom/server, every request refused).
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error('offline check') }
+  const { createElement } = await import('react')
+  const { renderToStaticMarkup } = await import('react-dom/server')
+  const { SOL_CHAINS } = await import('../src/lib/sol.ts')
+  const { TRON_CHAINS } = await import('../src/lib/tron.ts')
+  const load = async (name) => (await import(`../src/components/${name}.tsx`)).default
+  const noop = () => {}
+  const SOL_ADDR = 'MadeUpSo1anaAddress1111111111111111111111111'
+  const TRON_ADDR = 'TMadeUpTronAddress11111111111111111'
+  // the page's words, tags dropped (React writes &rsquo; as the character itself)
+  const words = (html) => html.replace(/<[^>]*>/g, ' ').replace(/&#x27;/g, "'").replace(/\s+/g, ' ')
+  const title = (html) => /<h2 class="modal-title"[^>]*>([^<]*)<\/h2>/.exec(html)?.[1] ?? 'no title'
+  const warning = (network, coins) =>
+    `Test coins only This isn’t your real ${network} address: ${coins} sent here on the real network won’t show in this wallet. Switch to Real for your real address.`
+  const engines = [
+    { network: 'Solana', coins: 'SOL or USDC', practice: SOL_CHAINS['sol-devnet'], real: SOL_CHAINS.sol, address: SOL_ADDR, receive: 'SolReceiveModal', buy: 'SolBuyModal', card: 'SolCard',
+      titles: ['Receive test SOL', 'Receive SOL'],
+      state: { balance: 0n, usdcBalance: 0n, stakeAccounts: [], txs: [], loading: false, error: null } },
+    { network: 'TRON', coins: 'TRX or USDT', practice: TRON_CHAINS['tron-nile'], real: TRON_CHAINS.tron, address: TRON_ADDR, receive: 'TronReceiveModal', buy: 'TronBuyModal', card: 'TronCard',
+      titles: ['Receive test TRX', 'Receive on TRON'],
+      state: { balance: 0n, usdtBalance: 0n, staked: 0n, txs: [], loading: false, error: null } },
+  ]
+  for (const e of engines) {
+    const said = warning(e.network, e.coins)
+    // the warning, and before the address (and its QR code), never after it
+    const warnsFirst = (html) => {
+      const text = words(html)
+      return text.includes(said) && text.indexOf(said) < text.indexOf(e.address)
+    }
+    const Receive = await load(e.receive)
+    const receive = (chain) => renderToStaticMarkup(createElement(Receive, { chain, address: e.address, onClose: noop }))
+    const practiceReceive = receive(e.practice)
+    const realReceive = receive(e.real)
+    check(`K1 ${e.network}: practice Receive is titled "${e.titles[0]}" and says, above the address and its QR code, that real coins sent there won't show in this wallet`,
+      title(practiceReceive) === e.titles[0] && warnsFirst(practiceReceive) && practiceReceive.indexOf('Test coins only') < practiceReceive.indexOf('qr-frame'),
+      `${title(practiceReceive)} | ${words(practiceReceive).slice(0, 160)}`)
+    check(`K1b ${e.network}: ...while real Receive keeps "${e.titles[1]}" and no such warning`,
+      title(realReceive) === e.titles[1] && !/Test coins only|test coins/i.test(words(realReceive)), title(realReceive))
+    const Buy = await load(e.buy)
+    const buy = (chain) => words(renderToStaticMarkup(createElement(Buy, { chain, address: e.address, onClose: noop })))
+    check(`K2 ${e.network}: the practice Buy screen (Get coins) says the same above the address it hands out; the real one doesn't`,
+      warnsFirst(buy(e.practice)) && !buy(e.real).includes('Test coins only'), buy(e.practice).slice(0, 160))
+    const Card = await load(e.card)
+    const card = (chain) => renderToStaticMarkup(createElement(Card, {
+      chain, address: e.address, state: e.state, price: undefined, usdcPrice: undefined, usdtPrice: undefined, history: undefined,
+      onRefresh: noop, onReceive: noop, onSend: noop, onBuy: noop, onSwap: noop, onStake: noop, onTxClick: noop,
+    }))
+    const row = (html) => /<div class="chain-address">([\s\S]*?)<\/div>/.exec(html)?.[1] ?? ''
+    const practiceRow = row(card(e.practice))
+    const realRow = row(card(e.real))
+    check(`K3 ${e.network}: the practice card's copy row is labelled a practice address, and its copy button says test coins only`,
+      /<span class="chain-address-label text-tertiary">Practice address<\/span>/.test(practiceRow) && /aria-label="Copy practice address \(test coins only\)"/.test(practiceRow),
+      practiceRow.slice(0, 200))
+    check(`K3b ${e.network}: ...while the real card's row is as before`,
+      !/Practice address|practice/i.test(realRow) && realRow.includes(`aria-label="Copy ${e.real.name} address"`), realRow.slice(0, 200))
+  }
+  globalThis.fetch = realFetch
+}
+
+console.log('--- L. a Ledger card\'s address row (audit 2026-12-16, r2journeys-8) ---')
+{
+  // The Ledger card's own empty state says to check the address on the device,
+  // and Buy sends there first (BL43), yet its address row copied the address
+  // in one tap, unchecked. The card is rendered here, a seed account's and a
+  // Ledger account's (a made-up address; nothing is asked of any network).
+  const { createElement } = await import('react')
+  const { renderToStaticMarkup } = await import('react-dom/server')
+  const { default: ChainCard } = await import('../src/components/ChainCard.tsx')
+  const { CHAINS } = await import('../src/lib/networks.ts')
+  const noop = () => {}
+  const ADDR = 'bc1qmadeupledgeraddress'
+  const card = (o) => renderToStaticMarkup(createElement(ChainCard, {
+    chain: CHAINS.btc, account: { address: () => ({ address: ADDR }) }, state: { account: null, loading: false, error: null },
+    price: undefined, priceHistory: [], onRefresh: noop, onReceive: noop, onSend: noop, onBuy: noop, onSelectTx: noop, ...o,
+  }))
+  const row = (html) => /<div class="chain-address">([\s\S]*?)<\/div>/.exec(html)?.[1] ?? ''
+  const ledger = row(card({ deviceLabel: 'Ledger' }))
+  const seed = row(card({}))
+  check('L1 a Ledger card\'s address row has no copy button: it offers "Verify", which opens Receive, where the device shows the address',
+    ledger.includes(ADDR) && !/aria-label="Copy/.test(ledger) && /<button type="button" class="btn btn-ghost btn-small" aria-label="Verify this address on your Ledger">[\s\S]*Verify<\/button>/.test(ledger),
+    ledger.slice(0, 240))
+  check('L1b ...while a seed account\'s row still copies its address in one tap', /aria-label="Copy Bitcoin address"/.test(seed) && !/Verify/.test(seed), seed.slice(0, 240))
+  const src = await readFile(new URL('../src/components/ChainCard.tsx', import.meta.url), 'utf8')
+  check('L1c ...and "Verify" is wired to the card\'s Receive (ReceiveModal\'s "Verify on Ledger"), for a device account only',
+    /\{deviceLabel === undefined \? \(\s*<CopyButton text=\{receiveAddr\}[^>]*\/>\s*\) : \([\s\S]*?<button[^>]*?onClick=\{onReceive\}[\s\S]*?Verify\s*<\/button>\s*\)\}/.test(src))
+}
+
+// ===========================================================================
+// Two windows of the wallet open at once share the choice in storage. Each
+// read it at unlock and wrote its own copy back on every toggle: a network
+// shown in one window was hidden again by any toggle in the other, and from
+// then on never scanned; an undecided window wrote its automatic pick over a
+// choice the other window had made (audit 2026-12-16, r2storage-2). Window B
+// is a second copy of the store and the module over the same storage
+// (second-window.mjs); a window that hasn't re-read holds its old copy, as
+// one whose storage event hasn't come yet does, or as App's state did.
+console.log('--- M. two windows (audit 2026-12-16, r2storage-2) ---')
+{
+  const sec = await import('../src/lib/securestore.ts')
+  const { secondWindow } = await import('./second-window.mjs')
+  const B = await secondWindow(['src/lib/securestore.ts', 'src/lib/netprefs.ts'])
+  const C = await secondWindow(['src/lib/securestore.ts', 'src/lib/netprefs.ts'])
+  const [secB, npB] = [B['src/lib/securestore.ts'], B['src/lib/netprefs.ts']]
+  const [secC, npC] = [C['src/lib/securestore.ts'], C['src/lib/netprefs.ts']]
+  const shown = (prefs) => (prefs === null || prefs === undefined ? 'undecided' : prefs.shown.join(' '))
+  // each change lands before the next one starts, as a person's would: two
+  // windows writing in the same moment can still lose one of the two (open
+  // by decision, SECURITY-REVIEW 9)
+  const landed = async () => {
+    await sec.securePersisted('netprefs')
+    await secB.securePersisted('netprefs')
+  }
+  // what storage holds, read by a third window that writes nothing
+  const onDisk = async () => {
+    await landed()
+    await secC.refreshSecure('netprefs')
+    return shown(npC.loadNetworkPrefs())
+  }
+  /** both windows open on what storage holds now */
+  const open = async () => {
+    await landed()
+    secB.lockSecureStore()
+    await secB.unlockSecureStore(MN)
+    await sec.refreshSecure('netprefs')
+  }
+  sec.clearSecureStore()
+  await sec.unlockSecureStore(MN)
+  await secC.unlockSecureStore(MN)
+  np.saveNetworkPrefs(['btc', 'doge', 'base'])
+  await open()
+  check('M0 window B is a copy of the module with a store of its own, over the same storage, and both read Bitcoin, Dogecoin and Base',
+    npB !== np && secB !== sec && shown(npB.loadNetworkPrefs()) === 'btc doge base' && shown(np.loadNetworkPrefs()) === 'btc doge base')
+
+  await np.setNetworkShown('tron', true) // A shows TRON, to receive USDT
+  await landed()
+  const bHides = await npB.setNetworkShown('doge', false) // B, still holding the three, hides Dogecoin
+  const k1 = await onDisk()
+  check("M1 window A shows TRON, then window B, which never read that, hides Dogecoin: TRON stays shown (B's own copy would have hidden it again, and it was never scanned)",
+    k1 === 'btc base tron' && shown(bHides) === 'btc base tron', k1)
+  await np.setNetworkShown('base', false) // A, whose copy still shows Dogecoin, hides Base
+  const k1b = await onDisk()
+  check("M1b ...and A's next toggle, from a copy that still shows Dogecoin, doesn't show it again", k1b === 'btc tron', k1b)
+
+  // an undecided window's automatic pick
+  sec.clearSecureStore()
+  await sec.unlockSecureStore(MN)
+  await open() // both undecided
+  await np.setNetworkShown('doge', false) // A hides Dogecoin by hand: the other eight stay shown
+  await landed()
+  const pick = await npB.decideNetworks(['btc', 'base', 'sol']) // B's first real scan has answered: its pick
+  const k2 = await onDisk()
+  const eight = 'btc ltc base ethereum arbitrum bnb sol tron'
+  check("M2 an undecided window's automatic pick doesn't overwrite a choice another window made since it opened: that choice stands, and is the one handed back to take up",
+    pick?.picked === false && shown(pick.prefs) === eight && k2 === eight, `${pick?.picked ? 'picked' : 'kept'}: ${k2}`)
+  sec.clearSecureStore()
+  await sec.unlockSecureStore(MN)
+  const own = await np.decideNetworks(['btc', 'base', 'sol'])
+  const k2b = await onDisk()
+  check('M2b ...while with no choice stored, the pick is stored and said to be one', own?.picked === true && k2b === 'btc base sol' && shown(own.prefs) === k2b, k2b)
+  sec.secureSet('netprefs', { v: 2, shown: ['btc'] })
+  await landed()
+  const unread = await np.decideNetworks(['btc', 'base'])
+  const k2c = await onDisk()
+  check("M2c ...and a choice this build can't read (a newer build's) is left as it is: nothing is picked over it, and the window stays undecided (every network shows)",
+    unread?.picked === false && unread.prefs === null && k2c === 'undecided' && JSON.stringify(sec.secureGet('netprefs')) === '{"v":2,"shown":["btc"]}', k2c)
+
+  // hearing of the other window's change
+  np.saveNetworkPrefs(['btc', 'base'])
+  await open()
+  let heardB = 0
+  const offB = npB.onNetworkPrefsChange(() => heardB++)
+  await secB.refreshSecure('netprefs')
+  const quiet = heardB
+  await np.setNetworkShown('sol', true)
+  await landed()
+  await secB.refreshSecure('netprefs') // as B's storage event does
+  check("M3 window B is told when a re-read brings in A's choice, and then reads it; a re-read that brings nothing new tells nothing",
+    quiet === 0 && heardB === 1 && shown(npB.loadNetworkPrefs()) === 'btc base sol', `${quiet} then ${heardB}; B reads ${shown(npB.loadNetworkPrefs())}`)
+  offB()
+
+  // what writes nothing
+  np.saveNetworkPrefs(['btc'])
+  await landed()
+  const last = await np.setNetworkShown('btc', false)
+  const k4 = await onDisk()
+  const late = np.setNetworkShown('doge', true)
+  sec.lockSecureStore()
+  const lateResult = await late
+  const k4b = await onDisk()
+  check('M4 hiding the last network shown writes nothing (one always stays shown), and a toggle started just before the wallet locked writes nothing; both say so (null)',
+    last === null && k4 === 'btc' && lateResult === null && k4b === 'btc', `${shown(last)} / ${k4}; ${shown(lateResult)} / ${k4b}`)
+  await sec.unlockSecureStore(MN)
+
+  // App builds no choice of its own any more
+  const app = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8')
+  const fn = (name) => {
+    const head = `const ${name} = useCallback`
+    const start = app.indexOf(head)
+    return start < 0 ? '' : app.slice(start, app.indexOf('useCallback', start + head.length))
+  }
+  const pickEffect = app.slice(app.indexOf('const pickedRef = useRef(false)'), app.indexOf('// Hardware accounts get their own effect'))
+  check("M5 App writes the choice only through the fresh-read changes: a toggle through setNetworkShown, the automatic pick through decideNetworks, never saveNetworkPrefs or a list built from its own copy; it takes up another window's choice; and what appeared is measured against what this window was scanning",
+    !/saveNetworkPrefs/.test(app) && !/netPrefsRef\.current\?\.shown|before\?\.shown \?\? REAL_NETWORKS/.test(app) &&
+      /void setNetworkShown\(id, show\)\.then/.test(fn('handleSetNetworkShown')) &&
+      /void decideNetworks\(shown\)\.then/.test(pickEffect) && !/saveNetworkPrefs|netPrefsRef\.current !== null/.test(pickEffect) &&
+      /onNetworkPrefsChange\(\(\) => applyNetPrefs\(loadNetworkPrefs\(\)\)\)/.test(app) &&
+      /const before = netPrefsRef\.current[\s\S]{0,400}const appeared = \(c: \{ id: string \}\) =>\s*!isNetworkShown\(before, c\.id\) && isNetworkShown\(prefs, c\.id\)/.test(fn('applyNetPrefs')))
+
+  // After one write storage refused (quota full), a window never read the
+  // choice again: a re-read kept its own copy of a name with no merge, so
+  // it never heard of a network another window showed or hid, and its next
+  // toggle that landed wrote its own copy back: a network shown there was
+  // hidden again and never scanned, and a later build's network went (review
+  // of round 2, 2026-12-16, r2rev-windows-2). It now re-reads and puts its
+  // own unsaved toggles back on top (mergeNetworkPrefs, through
+  // setSecureMerge), as the double-pay ledger and the contact book do.
+  /** everything storage holds, read by the third window */
+  const raw = async () => {
+    await landed()
+    await secC.refreshSecure('netprefs')
+    return secC.secureGet('netprefs')
+  }
+  /** storage holds `choice` (none: undecided), and windows A and B have read it */
+  const start = async (choice) => {
+    sec.clearSecureStore()
+    await sec.unlockSecureStore(MN)
+    if (choice !== undefined) np.saveNetworkPrefs(choice)
+    await open()
+  }
+  const realSet = globalThis.localStorage.setItem
+  /** `act` in window A with the browser refusing every write, until A's refused write has settled */
+  const refusing = async (act) => {
+    globalThis.localStorage.setItem = () => {
+      throw new Error('QuotaExceededError')
+    }
+    try {
+      const out = await act()
+      return { out, stored: await sec.securePersisted('netprefs') }
+    } finally {
+      globalThis.localStorage.setItem = realSet
+    }
+  }
+  /** A re-reads, as its storage event does; how many times it was told */
+  const rereadA = async () => {
+    let told = 0
+    const off = np.onNetworkPrefsChange(() => told++)
+    await sec.refreshSecure('netprefs')
+    off()
+    return told
+  }
+
+  await start(['btc', 'doge', 'base'])
+  const aHides = await refusing(() => np.setNetworkShown('base', false)) // A hides Base; storage is full
+  // meanwhile B, whose writes land, shows TRON and hides Dogecoin, and a
+  // later build's window shows a network this build doesn't know
+  await npB.setNetworkShown('tron', true)
+  await npB.setNetworkShown('doge', false)
+  await secB.securePersisted('netprefs')
+  secB.secureSet('netprefs', { v: 1, shown: [...secB.secureGet('netprefs').shown, 'newnet'] })
+  await secB.securePersisted('netprefs')
+  const toldM6 = await rereadA()
+  const m6 = shown(np.loadNetworkPrefs())
+  check("M6 after a toggle storage refused, window A still hears of the choice B stored meanwhile, and reads it with its own toggle on top: B's TRON shown and Dogecoin hidden, A's Base hidden (A used to keep its own copy for good)",
+    aHides.stored === false && shown(aHides.out) === 'btc doge' && toldM6 === 1 && m6 === 'btc tron', `${toldM6} told; A reads ${m6}`)
+  const aShows = await np.setNetworkShown('sol', true) // storage has room again: A shows Solana
+  const m6b = (await raw())?.shown?.join(' ')
+  check("M6b ...and A's next toggle that lands keeps B's toggles, A's own unsaved one and the later build's network: TRON stays shown, Dogecoin and Base hidden (it used to write its own copy over them)",
+    m6b === 'btc sol tron newnet' && shown(aShows) === 'btc sol tron' && (await onDisk()) === 'btc sol tron', m6b)
+
+  // an automatic pick storage refused: decideNetworks stores one only while
+  // storage holds no choice at all, so the merge never makes it an override
+  // of a choice stored since (`eight`: Dogecoin hidden, as in M2)
+  await start(undefined) // both windows undecided
+  const aPicks = await refusing(() => np.decideNetworks(['btc', 'base', 'sol'])) // A's first real scan has answered; storage is full
+  await sec.refreshSecure('netprefs') // a re-read while storage still holds no choice
+  const pickKept = shown(np.loadNetworkPrefs())
+  await npB.setNetworkShown('doge', false) // B's user hides Dogecoin by hand: the other eight stay shown
+  await secB.securePersisted('netprefs')
+  const toldM7 = await rereadA()
+  const m7 = shown(np.loadNetworkPrefs())
+  check("M7 an automatic pick storage refused stands in its window while storage holds no choice, and yields to a choice another window made by hand meanwhile: A takes up B's choice, never puts its pick over it",
+    aPicks.out?.picked === true && aPicks.stored === false && pickKept === 'btc base sol' && toldM7 === 1 && m7 === eight, `kept ${pickKept}; then ${m7}`)
+  await np.setNetworkShown('ltc', false) // storage has room again: A's user hides Litecoin
+  const m7b = await onDisk()
+  check("M7b ...and A's next toggle that lands is made on B's choice: every network B's user left shown stays shown, less the one A's user hid",
+    m7b === 'btc base ethereum arbitrum bnb sol tron', m7b)
+  await start(undefined)
+  await refusing(() => np.decideNetworks(['btc', 'base', 'sol']))
+  const bPicks = await npB.decideNetworks(['btc', 'base', 'tron']) // B's scan has answered too, and storage holds no choice
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m7c = shown(np.loadNetworkPrefs())
+  check("M7c ...and to another window's automatic pick stored meanwhile: both windows end on the one pick storage holds",
+    bPicks?.picked === true && m7c === 'btc base tron' && (await onDisk()) === 'btc base tron', m7c)
+
+  // a choice this build can't read, and input it can't make sense of
+  await start(['btc', 'base'])
+  await refusing(() => np.setNetworkShown('sol', true))
+  const newer = { v: 2, shown: ['btc', 'newnet'], order: ['newnet', 'btc'] }
+  secB.secureSet('netprefs', newer) // a later build's window stores its choice in a version this build can't read
+  await secB.securePersisted('netprefs')
+  let rereadThrew = null
+  try {
+    await sec.refreshSecure('netprefs')
+  } catch (e) {
+    rereadThrew = e
+  }
+  const held = sec.secureGet('netprefs')
+  const odd = [undefined, null, 7, 'btc', [], {}, { v: 1 }, { v: 1, shown: 'btc' }, { v: 1, shown: [null, 7, 'newnet'] }, { v: 1, shown: ['btc'] }, { v: 1, shown: ['btc', 'sol', 'newnet', 'newnet'] }, newer,
+    { v: 1, shown: ['btc'], hand: 'doge' }, { v: 1, shown: ['btc', 'doge'], hand: [null, 'doge', 7, 'newnet', 'newnet'] }, { v: 1, shown: ['sol'], hand: { doge: 1 } }, { v: 2, shown: ['btc'], hand: ['btc'] }]
+  let mergeThrew = null
+  for (const b of odd) for (const m of odd) for (const f of odd) {
+    try {
+      np.mergeNetworkPrefs(b, m, f)
+    } catch (e) {
+      mergeThrew = e
+    }
+  }
+  check("M8 a choice in a version this build can't read (a later build's) stays exactly as storage holds it in a window whose toggle storage refused, which reads it as undecided (every network shows); and the merge never throws, whatever the three copies hold, the networks set by hand included",
+    rereadThrew === null && same(held, newer) && np.loadNetworkPrefs() === null && mergeThrew === null, `${rereadThrew ?? mergeThrew ?? ''} A holds ${JSON.stringify(held)}`)
+
+  // one network always stays shown
+  await start(['btc', 'doge'])
+  await refusing(() => np.setNetworkShown('btc', false)) // A hides Bitcoin: Dogecoin is left
+  await npB.setNetworkShown('doge', false) // B hides Dogecoin: Bitcoin is left
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m9 = shown(np.loadNetworkPrefs())
+  check("M9 where A's unsaved toggle would hide the last network B's choice leaves shown, the stored choice stands, as setNetworkShown refuses to hide the last one",
+    m9 === 'btc', m9)
+
+  // While storage held no choice, A's automatic pick yields to a choice
+  // stored since, and the networks A's user set by hand on it don't: each
+  // toggle names its network as set by hand in the choice (A16), and the
+  // merge goes by those marks (verification of r2rev-windows-2, 2026-12-16,
+  // and the final verification of its repair, 2026-12-17; M12 to M14b).
+  // Taken as one change with the pick, a network A's user showed by hand
+  // after the pick had hidden it was hidden again by B's pick, and never
+  // scanned.
+  await start(undefined)
+  await refusing(() => np.decideNetworks(['btc', 'base', 'sol'])) // A's first real scan has answered: its pick; storage is full
+  await refusing(async () => {
+    await np.setNetworkShown('doge', true) // A's user shows Dogecoin, which the pick hid, to receive some
+    await np.setNetworkShown('sol', false) // and hides Solana, which it showed
+  })
+  const bPicksM10 = await npB.decideNetworks(['btc', 'base', 'sol', 'tron']) // B's scan has answered too, and storage holds no choice
+  await secB.securePersisted('netprefs')
+  const toldM10 = await rereadA()
+  const m10 = shown(np.loadNetworkPrefs())
+  check("M10 networks A's user showed or hid by hand after A's automatic pick (storage refused all three) keep A's choice when B's automatic pick lands, and the rest is as B picked: Dogecoin stays shown, Solana hidden, TRON shown (B's pick hid Dogecoin again, and it was never scanned)",
+    bPicksM10?.picked === true && toldM10 === 1 && m10 === 'btc doge base tron', `${toldM10} told; A reads ${m10}`)
+  await np.setNetworkShown('ltc', true) // storage has room again: A's user shows Litecoin
+  const m10b = await onDisk()
+  check("M10b ...and A's next toggle that lands stores B's pick with A's toggles on it", m10b === 'btc doge ltc base tron', m10b)
+  await start(undefined)
+  await refusing(() => np.setNetworkShown('doge', false)) // A's user hides Dogecoin on an undecided wallet; storage is full
+  await npB.setNetworkShown('tron', false) // B's user hides TRON, and storage takes it
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m10c = shown(np.loadNetworkPrefs())
+  check("M10c ...and so does a toggle A's user made on an undecided wallet, with no pick: B's choice comes in with A's hidden Dogecoin on it (B's choice stood whole over it, and Dogecoin showed again)",
+    m10c === 'btc ltc base ethereum arbitrum bnb sol', m10c)
+
+  // toggles of A's that cancel out are no change: what B changed stands
+  await start(['btc', 'doge', 'base', 'tron'])
+  await refusing(async () => {
+    await np.setNetworkShown('doge', false) // A's user hides Dogecoin
+    await np.setNetworkShown('doge', true) // and shows it again
+  })
+  await npB.setNetworkShown('tron', false) // B's user hides TRON
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m11A = shown(np.loadNetworkPrefs())
+  await np.setNetworkShown('sol', true) // storage has room again
+  const m11 = await onDisk()
+  check("M11 toggles of A's that cancel out are no change: TRON, which B's user hid meanwhile, stays hidden in A and through A's next toggle that lands",
+    m11A === 'btc doge base' && m11 === 'btc doge base sol', `A reads ${m11A}; storage ${m11}`)
+
+  // a later build's network that its own window hid meanwhile
+  sec.clearSecureStore()
+  await sec.unlockSecureStore(MN)
+  sec.secureSet('netprefs', { v: 1, shown: ['btc', 'base', 'newnet'] })
+  await open()
+  await refusing(() => np.setNetworkShown('sol', true))
+  secB.secureSet('netprefs', { v: 1, shown: ['btc', 'base'] }) // the later build's window hides its own network
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  await np.setNetworkShown('tron', true) // storage has room again
+  const m11b = (await raw())?.shown?.join(' ')
+  check("M11b a network a later build added, which that build's window hid meanwhile, stays hidden through A's next toggle that lands: ids this build doesn't know are as storage has them now, never as A's copy or the copy A last saw had them",
+    m11b === 'btc base sol tron', m11b)
+
+  // a choice in a version this build can't read, then a window of this build stores one over it
+  await start(['btc', 'doge', 'base'])
+  await refusing(() => np.setNetworkShown('sol', true))
+  secB.secureSet('netprefs', { v: 2, shown: ['btc', 'newnet'] }) // a later build's window stores its own version
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m11cFirst = shown(np.loadNetworkPrefs())
+  await secB.refreshSecure('netprefs')
+  await npB.setNetworkShown('doge', false) // B, of this build, reads that as undecided and hides Dogecoin: a choice it reads again
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m11cA = shown(np.loadNetworkPrefs())
+  await np.setNetworkShown('tron', false) // storage has room again
+  const m11c = await onDisk()
+  check("M11c ...and once window B, of this build, stores a choice over that one, A takes it up and its next toggle that lands keeps it: Dogecoin stays hidden (were A to hold on to its copy of the later build's choice, it would never hear of B's, and would show Dogecoin again)",
+    m11cFirst === 'undecided' && m11cA === eight && m11c === 'btc ltc base ethereum arbitrum bnb sol', `${m11cFirst}, then ${m11cA}; storage ${m11c}`)
+
+  // a stored choice that names none of this build's networks
+  await start(['btc'])
+  await refusing(() => np.setNetworkShown('doge', true))
+  secB.secureSet('netprefs', { v: 1, shown: ['newnet'] }) // a later build's window shows only its own network
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m11d = shown(np.loadNetworkPrefs())
+  check("M11d a stored choice that names none of this build's networks (a later build's window showing only its own) is read by the merge as loadNetworkPrefs reads it, undecided: A shows every network and keeps the later build's, never only the one A toggled",
+    m11d === 'btc doge ltc base ethereum arbitrum bnb sol tron' && sec.secureGet('netprefs')?.shown?.at(-1) === 'newnet', m11d)
+
+  // While storage held no choice, each window's toggles were made on its
+  // own automatic pick, or on undecided, so a network both windows' users
+  // set by hand can't be measured against one copy. Each stored choice
+  // names the networks set by hand (A16), and the merge goes by them: the
+  // fresh copy's (they landed after A's toggles, which A makes on a fresh
+  // read of storage), then A's, toggles that cancel out included, then the
+  // fresh copy's pick (final verification of the repair of
+  // r2rev-windows-2, 2026-12-17). Measured against A's pick, B's hand
+  // choice read as a pick of B's, and A's toggles that cancelled out as no
+  // change.
+  await start(undefined)
+  await refusing(async () => {
+    await np.decideNetworks(['btc', 'base', 'sol']) // A's pick hides Dogecoin; storage is full
+    await np.setNetworkShown('doge', true) // A's user shows Dogecoin by hand
+  })
+  await npB.setNetworkShown('doge', false) // then B's user, undecided there (every network shows), hides it by hand, and storage takes it
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m12A = shown(np.loadNetworkPrefs())
+  await np.setNetworkShown('tron', false) // storage has room again: A's user hides TRON
+  const m12 = await onDisk()
+  const m12hand = (await raw())?.hand?.join(' ')
+  await secB.refreshSecure('netprefs')
+  check("M12 while storage held no choice, a network B's user hid by hand after A's user showed it by hand stays hidden, in A and through A's next toggle that lands, and in B (A's earlier show came back over it in both windows); the rest is as B's choice has it, and the choice stored names as set by hand what either window's did",
+    m12A === eight && m12 === 'btc ltc base ethereum arbitrum bnb sol' && shown(npB.loadNetworkPrefs()) === m12 && m12hand === 'doge tron',
+    `A reads ${m12A}; storage ${m12}, by hand ${m12hand}`)
+
+  await start(undefined)
+  await refusing(async () => {
+    await np.decideNetworks(['btc', 'base', 'sol']) // A's pick shows Solana (A's lookup there couldn't tell)
+    await np.setNetworkShown('sol', false) // A's user hides Solana by hand
+    await np.setNetworkShown('sol', true) // and shows it again, to receive some
+  })
+  const bPicksM13 = await npB.decideNetworks(['btc', 'base']) // B's scan found Solana unused: B's pick hides it, and storage takes it
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m13A = shown(np.loadNetworkPrefs())
+  await np.setNetworkShown('doge', true) // storage has room again
+  const m13 = await onDisk()
+  const m13hand = (await raw())?.hand?.join(' ')
+  check("M13 ...and toggles of A's that cancel out are a hand choice too: Solana, which A's user hid and showed again, stays shown over B's automatic pick, in A and through A's next toggle that lands (B's pick hid it), and the choice stored still names it as set by hand",
+    bPicksM13?.picked === true && m13A === 'btc base sol' && m13 === 'btc doge base sol' && m13hand === 'doge sol', `A reads ${m13A}; storage ${m13}, by hand ${m13hand}`)
+
+  await start(undefined)
+  await refusing(async () => {
+    await np.decideNetworks(['btc', 'base', 'sol']) // A's pick shows Solana
+    await np.setNetworkShown('btc', false) // A's user hides Bitcoin by hand
+    await np.setNetworkShown('base', false) // and Base: Solana alone stays shown
+  })
+  await npB.decideNetworks(['btc', 'base']) // B's pick hides Solana, and storage takes it
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m14A = shown(np.loadNetworkPrefs())
+  await np.setNetworkShown('tron', true) // storage has room again
+  const m14 = await onDisk()
+  check("M14 where A's hand choice on B's automatic pick would leave no network shown, A's copy goes over B's pick as well: Solana, the one network A's user left shown, stays shown, and Bitcoin and Base stay hidden, through A's next toggle that lands (B's pick replaced A's hand choice whole)",
+    m14A === 'sol' && m14 === 'sol tron', `A reads ${m14A}; storage ${m14}`)
+
+  await start(undefined)
+  await refusing(async () => {
+    await np.decideNetworks(['btc', 'base', 'sol'])
+    await np.setNetworkShown('btc', false)
+    await np.setNetworkShown('base', false) // A's user leaves Solana alone shown
+    await npB.decideNetworks(['btc', 'base', 'sol']) // B's pick, which storage refuses too
+  })
+  await npB.setNetworkShown('sol', false) // B's user hides Solana by hand, and storage takes B's choice
+  await secB.securePersisted('netprefs')
+  await sec.refreshSecure('netprefs')
+  const m14bA = shown(np.loadNetworkPrefs())
+  check("M14b ...but where B's user hid by hand the one network A's user left shown, B's choice stands, as a stored choice does where A's toggle would leave none shown (M9)",
+    m14bA === 'btc base', `A reads ${m14bA}`)
+  sec.clearSecureStore()
+  secB.lockSecureStore()
+  secC.lockSecureStore()
 }
 
 console.log(failures === 0 ? '\nAll networks-shown checks passed.' : `\n${failures} CHECK(S) FAILED.`)

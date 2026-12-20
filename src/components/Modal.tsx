@@ -19,6 +19,30 @@ const FOCUSABLE =
 const modalStack: symbol[] = []
 
 /**
+ * Joins that stack until leave(); top() says whether the caller is the
+ * topmost. A modal's loading screen joins it too (ChunkBoundary's
+ * ModalPending), so one Esc closes only what is on top.
+ */
+export function joinModalStack(): { top: () => boolean; leave: () => void } {
+  const token = Symbol('modal')
+  modalStack.push(token)
+  return {
+    top: () => modalStack[modalStack.length - 1] === token,
+    leave: () => {
+      const i = modalStack.indexOf(token)
+      if (i !== -1) modalStack.splice(i, 1)
+    },
+  }
+}
+
+// The page behind stops scrolling while any modal is open: counted, never a
+// value each modal captured and put back. Two that unmount together (a lock
+// takes Settings and the real-mode confirm over it at once) put theirs back
+// in tree order, Settings' first, so the confirm's captured "hidden" won and
+// the page stayed unscrollable until a reload (audit 2026-12-16, shell-5).
+let openModals = 0
+
+/**
  * Accessible modal: role=dialog, aria-modal, focus trap, Esc + backdrop
  * dismissal (unless canDismiss=false), focus restore on close. Renders as a
  * centered card on desktop and a bottom sheet on small screens (CSS).
@@ -33,8 +57,7 @@ export default function Modal({ title, onClose, canDismiss = true, children }: M
   canDismissRef.current = canDismiss
 
   useEffect(() => {
-    const stackToken = Symbol('modal')
-    modalStack.push(stackToken)
+    const layer = joinModalStack()
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null
     const dialog = dialogRef.current
@@ -51,7 +74,7 @@ export default function Modal({ title, onClose, canDismiss = true, children }: M
     else dialog?.focus()
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (modalStack[modalStack.length - 1] !== stackToken) return
+      if (!layer.top()) return
       if (e.key === 'Escape') {
         if (canDismissRef.current) {
           e.stopPropagation()
@@ -81,13 +104,11 @@ export default function Modal({ title, onClose, canDismiss = true, children }: M
     }
 
     document.addEventListener('keydown', onKeyDown, true)
-    const prevOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
+    if (openModals++ === 0) document.body.style.overflow = 'hidden'
     return () => {
-      const i = modalStack.indexOf(stackToken)
-      if (i !== -1) modalStack.splice(i, 1)
+      layer.leave()
       document.removeEventListener('keydown', onKeyDown, true)
-      document.body.style.overflow = prevOverflow
+      if (--openModals === 0) document.body.style.overflow = ''
       previouslyFocused?.focus()
     }
   }, [])

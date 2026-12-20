@@ -3,6 +3,7 @@ import * as QRCode from 'qrcode'
 import type { TronChainConfig } from '../lib/tron'
 import Modal from './Modal'
 import CopyButton from './CopyButton'
+import PracticeAddressWarning from './PracticeAddressWarning'
 
 interface TronReceiveModalProps {
   chain: TronChainConfig
@@ -34,8 +35,9 @@ export default function TronReceiveModal({ chain, address, onClose }: TronReceiv
   }, [address])
 
   return (
-    <Modal title="Receive on TRON" onClose={onClose}>
+    <Modal title={chain.mainnet ? 'Receive on TRON' : 'Receive test TRX'} onClose={onClose}>
       <div className="stack receive-body">
+        {!chain.mainnet && <PracticeAddressWarning network="TRON" coins="TRX or USDT" />}
         <div className="qr-frame">
           {qr ? (
             <img src={qr} width={240} height={240} alt={`QR code for your ${chain.name} address`} />

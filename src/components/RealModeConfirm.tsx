@@ -16,8 +16,8 @@ export default function RealModeConfirm({ onConfirm, onCancel }: RealModeConfirm
           <div>
             <strong>Real mode moves real money.</strong>
             <p>
-              This is a hobby wallet — keep amounts small. If something goes wrong, your recovery
-              phrase is the only backup; without it, funds are gone.
+              Kailah is maintained by one person — keep amounts small. If something goes wrong,
+              your recovery phrase is the only backup; without it, funds are gone.
             </p>
           </div>
         </div>

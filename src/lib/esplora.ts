@@ -148,6 +148,10 @@ export class EsploraProvider implements ProviderApi {
 
   private async getText(path: string): Promise<string> {
     const res = await fetch(this.base + path, {
+      // The browser keeps no copy: the path names the wallet's addresses, and
+      // its own cache, on disk in the clear, outlasts a lock and an erase
+      // (audit 2026-12-16, r2storage-1).
+      cache: 'no-store',
       signal: deadline(EsploraProvider.REQUEST_TIMEOUT_MS),
     })
     if (res.status === 429) {
@@ -356,6 +360,8 @@ export class EsploraProvider implements ProviderApi {
   async broadcast(txHex: string): Promise<string> {
     // testnet4's node prefers a different broadcast base (broadcastBase). Keep
     // this a CORS "simple request": text/plain body only, never application/json.
+    // (The cache mode is no header of ours: the Fetch standard adds its
+    // no-cache lines after the CORS decision.)
     // fetch's TypeError (network/CORS) is intentionally left to propagate so
     // api.ts can distinguish "never reached a node" from "node rejected it".
     const base = this.spec.broadcastBase ?? this.base
@@ -366,6 +372,7 @@ export class EsploraProvider implements ProviderApi {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain' },
       body: txHex,
+      cache: 'no-store',
       signal: deadline(20_000),
     })
     const text = await res.text()

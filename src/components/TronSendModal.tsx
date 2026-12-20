@@ -26,7 +26,7 @@ import SaveContact from './SaveContact'
 import { useContactsFor } from './useContacts'
 import { knownAddresses, TRON_FORMAT } from '../lib/lookalike'
 import { sentToAddresses } from '../lib/sentlog'
-import { EarlierSendLanded, type Pending } from '../lib/pending'
+import { EarlierSendLanded, NotSent, type Pending } from '../lib/pending'
 import PrepareError from './PrepareError'
 
 interface TronSendModalProps {
@@ -42,7 +42,7 @@ interface TronSendModalProps {
 type Step =
   | { kind: 'form' }
   | { kind: 'preparing' }
-  | { kind: 'prepare-error'; message: string; landed?: Pending }
+  | { kind: 'prepare-error'; message: string; landed?: Pending; title?: string }
   | { kind: 'review'; prepared: PreparedTronSend; at: number; refreshed?: boolean }
   | { kind: 'broadcasting' }
   | { kind: 'success'; txId: string; prepared: PreparedTronSend }
@@ -124,9 +124,16 @@ export default function TronSendModal({
       onSent()
       if (aliveRef.current) setStep({ kind: 'success', txId, prepared })
     }).catch((e: unknown) => {
-      if (aliveRef.current) {
-        setStep({ kind: 'failed', message: errMessage(e), err: e instanceof TronBroadcastError ? e : undefined })
+      if (!aliveRef.current) return
+      if (e instanceof NotSent) {
+        // refused before anything went out (storage wouldn't keep its
+        // record, say), its record taken back: back to the form, whose
+        // Continue prepares it again. Never the failed screen, whose
+        // "Broadcast failed" says it went out (audit 2026-12-16, engines-5).
+        setStep({ kind: 'prepare-error', title: 'Not sent', message: e.message })
+        return
       }
+      setStep({ kind: 'failed', message: errMessage(e), err: e instanceof TronBroadcastError ? e : undefined })
     })
   }
   const handleBroadcast = (prepared: PreparedTronSend) => {
@@ -329,7 +336,7 @@ export default function TronSendModal({
 
       {step.kind === 'prepare-error' && (
         <PrepareError
-          title="Couldn’t prepare this transaction"
+          title={step.title ?? 'Couldn’t prepare this transaction'}
           message={step.message}
           landed={step.landed}
           onBack={() => setStep({ kind: 'form' })}

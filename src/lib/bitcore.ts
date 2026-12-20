@@ -207,7 +207,10 @@ export class BitcoreProvider implements ProviderApi {
       typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
         ? AbortSignal.timeout(15_000)
         : undefined
-    return fetch(this.base + path, { ...init, signal })
+    // The browser keeps no copy: the path names the wallet's addresses, and
+    // its own cache, on disk in the clear, outlasts a lock and an erase
+    // (audit 2026-12-16, r2storage-1). After the spread, so nothing undoes it.
+    return fetch(this.base + path, { ...init, cache: 'no-store', signal })
   }
 
   private async getJson<T>(path: string): Promise<T> {

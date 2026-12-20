@@ -3,6 +3,8 @@ import { formatCoin, formatUsd } from '../lib/format'
 import { IconArrowDown, IconArrowUp, IconSwap } from './Icons'
 import { coinsToUsd, relativeTime } from './ui'
 import ContactName from './ContactName'
+import { useXSwap, useXSwapByOut } from './useXSwaps'
+import { xswapIncomingTitle, xswapLate, xswapLateTitle, xswapRowTitle } from './xswapwords'
 
 interface TxRowProps {
   chain: ChainConfig
@@ -16,19 +18,36 @@ export default function TxRow({ chain, tx, price, onClick }: TxRowProps) {
   const sign = tx.amount > 0n ? '+' : tx.amount < 0n ? '−' : ''
   // served in part by the data service: no direction or amount to show
   const unknown = tx.partial === true
-  const title = unknown
-    ? 'Transaction'
-    : tx.direction === 'in'
-      ? 'Received'
-      : tx.direction === 'out'
-        ? 'Sent'
-        : 'Sent to self'
+  // A cross-chain swap is one ordinary payment on its own chain: only the
+  // wallet's own record (xswaplog.ts) says this row started one. Its other
+  // side is the swap network's address of the hour, so the row shows no
+  // contact name and is never called "Sent to" anyone.
+  const swap = useXSwap(chain.id, tx.txid)
+  // What the swap network sent back or paid out arrives as an ordinary
+  // incoming payment. The record names its id, on the swap network's word:
+  // a label, and nothing that makes the sender's address trusted.
+  const fromSwap = useXSwapByOut(chain.id, tx.txid)
+  const incoming = swap === undefined && !unknown && tx.direction === 'in' ? fromSwap : undefined
+  const title =
+    swap !== undefined
+      ? xswapLate(swap)
+        ? xswapLateTitle(swap)
+        : xswapRowTitle(swap)
+      : unknown
+        ? 'Transaction'
+        : incoming !== undefined
+          ? xswapIncomingTitle(incoming.kind)
+          : tx.direction === 'in'
+            ? 'Received'
+            : tx.direction === 'out'
+              ? 'Sent'
+              : 'Sent to self'
   const showUsd = price !== undefined && abs > 0n && !unknown
 
   return (
     <button type="button" className="tx-row" onClick={onClick}>
-      <span className={`tx-icon tx-icon-${unknown ? 'self' : tx.direction}`} aria-hidden="true">
-        {unknown ? (
+      <span className={`tx-icon tx-icon-${unknown || swap !== undefined ? 'self' : tx.direction}`} aria-hidden="true">
+        {unknown || swap !== undefined ? (
           <IconSwap size={16} />
         ) : tx.direction === 'in' ? (
           <IconArrowDown size={16} />
@@ -46,7 +65,7 @@ export default function TxRow({ chain, tx, price, onClick }: TxRowProps) {
             <span className="tx-badge tx-badge-pending">Pending</span>
           ) : (
             <>
-              {!unknown && tx.direction === 'out' && (
+              {!unknown && swap === undefined && tx.direction === 'out' && (
                 <ContactName chainId={chain.id} address={tx.counterparty} prefix="to " />
               )}
               <span>{relativeTime(tx.time)}</span>

@@ -1,7 +1,7 @@
 import type { ChainConfig, PricePoint, TxSummary, WatchAccountKeys } from '../lib/types'
 import { formatCoin, formatUsd, shortAddress } from '../lib/format'
 import { STRIKE_INVITE_URL } from '../lib/onramp'
-import { IconArrowDown, IconArrowUp, IconCard, IconRefresh, Spinner } from './Icons'
+import { IconArrowDown, IconArrowUp, IconCard, IconRefresh, IconShield, IconSwap, Spinner } from './Icons'
 import CopyButton from './CopyButton'
 import Sparkline from './Sparkline'
 import HistoryList from './HistoryList'
@@ -19,6 +19,12 @@ interface ChainCardProps {
   onReceive: () => void
   onSend: () => void
   onBuy: () => void
+  /**
+   * Swap to another coin the wallet holds (XSwapModal). Set only where a swap
+   * can start: a seed account on a real network, with swaps switched on. The
+   * card shows the button exactly when this is set.
+   */
+  onSwap?: () => void
   onSelectTx: (tx: TxSummary) => void
 }
 
@@ -33,6 +39,7 @@ export default function ChainCard({
   onReceive,
   onSend,
   onBuy,
+  onSwap,
   onSelectTx,
 }: ChainCardProps) {
   const { account: acct, loading, error } = state
@@ -169,7 +176,22 @@ export default function ChainCard({
         <span className="mono text-secondary" title={receiveAddr}>
           {shortAddress(receiveAddr)}
         </span>
-        <CopyButton text={receiveAddr} label={`Copy ${chain.name} address`} />
+        {deviceLabel === undefined ? (
+          <CopyButton text={receiveAddr} label={`Copy ${chain.name} address`} />
+        ) : (
+          // A device account's address is only as good as the device's word
+          // for it: this row opens Receive, which checks it there, rather
+          // than copying it in one tap (audit 2026-12-16, r2journeys-8)
+          <button
+            type="button"
+            className="btn btn-ghost btn-small"
+            onClick={onReceive}
+            aria-label={`Verify this address on your ${deviceLabel}`}
+          >
+            <IconShield size={14} />
+            Verify
+          </button>
+        )}
       </div>
 
       <div className="btn-row">
@@ -181,6 +203,12 @@ export default function ChainCard({
           <IconArrowDown size={17} />
           Receive
         </button>
+        {onSwap !== undefined && (
+          <button type="button" className="btn btn-secondary" onClick={onSwap}>
+            <IconSwap size={17} />
+            Swap
+          </button>
+        )}
         <button type="button" className="btn btn-primary" onClick={onSend}>
           <IconArrowUp size={17} />
           Send

@@ -52,6 +52,13 @@ interface VaultRecordV2 {
   salt: string
   iv: string
   ct: string
+  /**
+   * Written only by the v1 -> v2 upgrade (unlockVault): the salt of the v1
+   * record this one replaced, the same wallet sealed again under the same
+   * password. Biometric unlock set up under that record still opens it
+   * (vaultUpgradedFrom; final review 2026-12-16). Older builds read past it.
+   */
+  from?: string
 }
 
 type VaultRecord = VaultRecordV1 | VaultRecordV2
@@ -194,7 +201,12 @@ const VAULT_EXISTS =
   'A wallet was set up in another window of Kailah Wallet meanwhile, so this one was not saved over it. Reload this page to unlock that wallet.'
 
 /** The stored form of a new v2 (Argon2id) vault record. */
-async function sealVault(mnemonic: string, password: string, onProgress?: ProgressFn): Promise<string> {
+async function sealVault(
+  mnemonic: string,
+  password: string,
+  onProgress?: ProgressFn,
+  from?: string,
+): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES))
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES))
   const key = await deriveKeyArgon(password, salt, ARGON, onProgress)
@@ -210,8 +222,42 @@ async function sealVault(mnemonic: string, password: string, onProgress?: Progre
     salt: base64.encode(salt),
     iv: base64.encode(iv),
     ct: base64.encode(new Uint8Array(ctBuf)),
+    ...(from !== undefined && { from }),
   }
   return JSON.stringify(record)
+}
+
+/**
+ * Names the stored vault record: its salt, new in every record written (a
+ * new wallet, or the v1 -> v2 upgrade in unlockVault). Biometric unlock is
+ * bound to it (biometric.ts). Null with no vault, or one that can't be read.
+ * No secret: the record holds it in the clear.
+ */
+export function vaultId(): string | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw === null) return null
+    const salt = (JSON.parse(raw) as Partial<VaultRecord>).salt
+    return typeof salt === 'string' && salt !== '' ? salt : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The vault record the stored one replaced, when it is the v1 -> v2 upgrade
+ * of it (the same wallet): biometric unlock set up under the v1 record is
+ * still this wallet's. Null for any other record (a new wallet has none).
+ */
+export function vaultUpgradedFrom(): string | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw === null) return null
+    const rec = JSON.parse(raw) as Partial<VaultRecordV2>
+    return rec.v === 2 && typeof rec.from === 'string' && rec.from !== '' && rec.from !== rec.salt ? rec.from : null
+  } catch {
+    return null
+  }
 }
 
 /** Which KDF protects the stored vault right now (for the settings screen). */
@@ -297,9 +343,13 @@ export async function unlockVault(password: string, onProgress?: ProgressFn): Pr
     // Written only over the very record just unlocked: an erase during the
     // slow Argon2id derivation (or a wallet another window created) must
     // not be overwritten, and an erased vault came back (BL40; review
-    // 2026-10-28).
+    // 2026-10-28). The new record names the one it replaced (`from`), so a
+    // biometric unlock set up under the old record still opens this wallet
+    // (vaultUpgradedFrom; it was refused as another wallet's, final review
+    // 2026-12-16); v1 records come only from versions before Argon2id
+    // (2026-10-21).
     try {
-      const sealed = await sealVault(mnemonic, password, onProgress)
+      const sealed = await sealVault(mnemonic, password, onProgress, record.salt)
       if (localStorage.getItem(STORAGE_KEY) === raw) localStorage.setItem(STORAGE_KEY, sealed)
     } catch {
       // keep the legacy record

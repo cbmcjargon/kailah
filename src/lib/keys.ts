@@ -30,6 +30,37 @@ export function isValidMnemonic(m: string): boolean {
   return validateMnemonic(normalizeMnemonic(m), wordlist)
 }
 
+/** A word of a typed phrase that isn't on the english BIP39 list. */
+export interface UnknownWord {
+  /** where it is in the phrase, counted from 1 */
+  position: number
+  word: string
+  /**
+   * The one list word it begins, when it has four letters or more: every
+   * list word is told apart by its first four, so a backup that keeps only
+   * those (as steel plates often do) names each word.
+   */
+  suggestion?: string
+}
+
+/**
+ * The entries of a phrase that aren't list words, in order. Restore named
+ * none, so one misspelling in 24 words meant rechecking all 24 (audit
+ * 2026-12-16, r2journeys-4). Nothing is corrected here: a suggestion is
+ * only shown, and the phrase is restored as typed.
+ */
+export function unknownWords(m: string): UnknownWord[] {
+  const normalized = normalizeMnemonic(m)
+  if (normalized === '') return []
+  const out: UnknownWord[] = []
+  normalized.split(' ').forEach((word, i) => {
+    if (wordlist.includes(word)) return
+    const starts = word.length >= 4 ? wordlist.filter((w) => w.startsWith(word)) : []
+    out.push({ position: i + 1, word, ...(starts.length === 1 && { suggestion: starts[0] }) })
+  })
+  return out
+}
+
 const HARDENED_OFFSET = 0x80000000
 
 /**

@@ -2,8 +2,11 @@
 // "you've paid this address before" the lookalike-address check trusts.
 //
 // Contract:
-//   recordSentTo(chainKey, address): void      — once a send went out, or may
-//                                                have (never one every node refused)
+//   recordSentTo(chainKey, address, wallet): void — once a send went out, or
+//                                                may have (never one every node
+//                                                refused); `wallet` is
+//                                                storeWallet() when the
+//                                                broadcast began
 //   sentToAddresses(chainKey): string[]         — newest last
 //
 // A transaction history fetched from a data service can be edited by that
@@ -15,7 +18,7 @@
 // survive a restore on another device, which only means the warning may ask
 // once more about an address the user has paid before.
 
-import { secureGet, secureSet } from './securestore'
+import { secureGet, secureSet, storeWallet } from './securestore'
 
 const NAME = 'sentto'
 /** per chain; a personal wallet never nears this, and the list is scanned linearly */
@@ -33,7 +36,13 @@ function readLog(): Log {
   return out
 }
 
-export function recordSentTo(chainKey: string, address: string): void {
+/**
+ * A broadcast that settles after an erase and another wallet's unlock trusts
+ * nothing in that wallet: its log would vouch for an address it never paid
+ * (review 2026-12-09).
+ */
+export function recordSentTo(chainKey: string, address: string, wallet: string | null): void {
+  if (wallet !== storeWallet()) return
   const log = readLog()
   const list = (log[chainKey] ?? []).filter((a) => a !== address)
   list.push(address)

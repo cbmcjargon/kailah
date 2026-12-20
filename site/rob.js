@@ -8,7 +8,7 @@
 
   const K = window.KAILAH
   if (!K) return
-  const { lookalike: L, tron: T, doge: D, madeUp, hex, randomBytes, b58checkEncode } = K
+  const { address: A, lookalike: L, tron: T, doge: D, madeUp, hex, randomBytes, b58checkEncode } = K
   const $ = (id) => document.getElementById(id)
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
 
@@ -149,6 +149,21 @@
     return h('p', { class: 'rb-note' }, h('span', null, 'New address: you haven’t paid it from this device before.'))
   }
 
+  // The send form's own words for what isn't an address on its network
+  // (SolSendModal.tsx, EvmSendModal.tsx; the 0x form's as on Base).
+  function notAnAddress(net, a) {
+    if (net === 'evm') {
+      return /^(bc1|tb1|ltc1|D)/i.test(a)
+        ? 'That looks like a Bitcoin-family address — USDC on Base needs a 0x address.'
+        : 'Not a valid 0x address'
+    }
+    return /^0x/i.test(a)
+      ? "That's an Ethereum-style address — Solana addresses don't start with 0x."
+      : /^(bc1|tb1|ltc1)/i.test(a)
+        ? 'That looks like a Bitcoin-family address, not a Solana address.'
+        : 'Not a valid Solana address'
+  }
+
   // The wallet's own wording (LookalikeWarning.tsx, RecipientNote.tsx).
   function poisonCheck() {
     const address = input.value
@@ -156,6 +171,15 @@
     $('rb-p-sent').textContent = ''
     if (address.trim() === '') {
       fill(out)
+      proceed.disabled = true
+      return
+    }
+    // As the forms do, the address is tested first: one that isn't an address
+    // on this network gets the form's hint, no lookalike check and no "who is
+    // this" line, and Continue stays off (it got "New address" and an enabled
+    // Continue, which the wallet never gives it; audit 2026-12-16).
+    if (!A.isAddressOn(P.net, address.trim())) {
+      fill(out, h('p', { class: 'rb-hint-error' }, notAnAddress(P.net, address.trim())))
       proceed.disabled = true
       return
     }

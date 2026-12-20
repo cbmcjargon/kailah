@@ -12,6 +12,7 @@
 
 import { base64, base64urlnopad } from '@scure/base'
 import { IS_EXTENSION } from '../platform'
+import { vaultId, vaultUpgradedFrom } from './vault'
 
 const BIO_KEY = 'kailah.biovault.v1'
 const HKDF_INFO = new TextEncoder().encode('kailah-biometric-v1')
@@ -23,7 +24,22 @@ interface BioRecord {
   hkdfSalt: string
   iv: string
   ct: string
+  /**
+   * The vault record this copy of the phrase was set up under (vault.ts
+   * vaultId). An unlock under any other is refused and the copy removed:
+   * a setup that finished after another window's erase wrote the erased
+   * phrase back, and the next wallet's Face ID opened the old wallet (audit
+   * 2026-12-16, shell-6). Absent in a copy set up before that.
+   */
+  vault?: string
 }
+
+const WALLET_CHANGED_SETUP =
+  'The wallet changed in another window of Kailah Wallet, so biometric unlock wasn’t set up.'
+const WALLET_CHANGED_UNLOCK =
+  'The wallet changed in another window of Kailah Wallet, so this unlock opened nothing. Try again.'
+const NOT_THIS_WALLET =
+  'Biometric unlock no longer matches the wallet saved on this device, so it was turned off. Unlock with your password; you can set it up again in Settings.'
 
 interface PrfExtensionResults {
   prf?: { enabled?: boolean; results?: { first?: ArrayBuffer } }
@@ -106,9 +122,14 @@ async function forgetPasskey(credId: Uint8Array): Promise<boolean> {
 /**
  * Creates the platform passkey and stores a biometric-protected copy of the
  * mnemonic. Triggers two biometric prompts (passkey creation + first key
- * evaluation). Must be called while the wallet is unlocked.
+ * evaluation). Must be called while the wallet is unlocked. The copy is
+ * bound to the vault as it stands now; if another window erased or replaced
+ * it before the prompts were answered, nothing is stored and the passkey is
+ * given back.
  */
 export async function enrollBiometric(mnemonic: string): Promise<void> {
+  const vault = vaultId()
+  if (vault === null) throw new Error(WALLET_CHANGED_SETUP)
   const cred = (await navigator.credentials.create({
     publicKey: {
       rp: { name: 'Kailah Wallet', id: location.hostname },
@@ -134,11 +155,13 @@ export async function enrollBiometric(mnemonic: string): Promise<void> {
   if (cred === null) throw new Error('Biometric setup was cancelled.')
   const credId = new Uint8Array(cred.rawId)
   try {
-    await finishEnrollment(cred, credId, mnemonic)
+    await finishEnrollment(cred, credId, mnemonic, vault)
   } catch (e) {
     // the passkey exists but holds nothing: take it back, or say where it is
     const dropped = await forgetPasskey(credId)
-    const msg = e instanceof Error ? e.message : String(e)
+    // in the wallet's own words: cancelling the second prompt showed the
+    // browser's raw WebAuthn text (audit 2026-12-16, r2journeys-5)
+    const msg = biometricErrorMessage(e)
     throw new Error(
       dropped
         ? msg
@@ -147,7 +170,12 @@ export async function enrollBiometric(mnemonic: string): Promise<void> {
   }
 }
 
-async function finishEnrollment(cred: PublicKeyCredential, credId: Uint8Array, mnemonic: string): Promise<void> {
+async function finishEnrollment(
+  cred: PublicKeyCredential,
+  credId: Uint8Array,
+  mnemonic: string,
+  vault: string,
+): Promise<void> {
   const ext = cred.getClientExtensionResults() as PrfExtensionResults
   if (ext.prf?.enabled !== true) {
     throw new Error('This device does not support biometric key protection (PRF).')
@@ -172,7 +200,10 @@ async function finishEnrollment(cred: PublicKeyCredential, credId: Uint8Array, m
     hkdfSalt: base64.encode(hkdfSalt),
     iv: base64.encode(iv),
     ct: base64.encode(new Uint8Array(ct)),
+    vault,
   }
+  // the prompts can stay open a minute each: the vault is read again last
+  if (vaultId() !== vault) throw new Error(WALLET_CHANGED_SETUP)
   try {
     localStorage.setItem(BIO_KEY, JSON.stringify(record))
   } catch {
@@ -190,19 +221,37 @@ export async function biometricUnlock(): Promise<string> {
   }
   if (raw === null) throw new Error('Biometric unlock is not set up on this device.')
   const record = JSON.parse(raw) as BioRecord
+  const vault = vaultId()
+  // Set up under another vault record: never opened, and removed. (With no
+  // record readable there is nothing to tell by: the shell opens nothing
+  // without a vault, and a damaged one keeps this door.) The record a v1
+  // vault's upgrade replaced is this wallet's (vaultUpgradedFrom).
+  if (record.vault !== undefined && vault !== null && record.vault !== vault && record.vault !== vaultUpgradedFrom()) {
+    disableBiometric()
+    throw new Error(NOT_THIS_WALLET)
+  }
   const secret = await evalPrf(base64.decode(record.credId), base64.decode(record.prfSalt))
   const key = await deriveAesKey(secret, base64.decode(record.hkdfSalt))
   secret.fill(0)
+  let mnemonic: string
   try {
     const pt = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: base64.decode(record.iv) as BufferSource },
       key,
       base64.decode(record.ct) as BufferSource,
     )
-    return new TextDecoder().decode(pt)
+    mnemonic = new TextDecoder().decode(pt)
   } catch {
     throw new Error('Biometric unlock failed — use your password instead.')
   }
+  // the prompt can stay open a minute: a vault another window erased or
+  // replaced meanwhile is not the one this phrase belongs to (its upgrade,
+  // v1 to v2, is: it names the record it replaced)
+  const now = vaultId()
+  if (now !== vault && !(vault !== null && now !== null && vaultUpgradedFrom() === vault)) {
+    throw new Error(WALLET_CHANGED_UNLOCK)
+  }
+  return mnemonic
 }
 
 /**

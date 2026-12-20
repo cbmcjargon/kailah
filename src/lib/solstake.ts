@@ -273,8 +273,18 @@ export interface PreparedStakeAction {
   stakeAccount: string
   /** the blockhash's last valid block height: when this attempt can no longer land */
   lastValidBlockHeight: number
-  /** delegated lamports for create; withdrawn lamports for withdraw; 0 else */
+  /**
+   * delegated lamports for create; withdrawn lamports for withdraw; for
+   * deactivate, the stake account's balance as the list shows it, so the
+   * review can say which stake stops (nothing moves; audit 2026-12-16,
+   * r2money2-5)
+   */
   amount: bigint
+  /**
+   * for deactivate: the stake's state as the list shows it, so the review
+   * names it in the list's words (review of round 2, 2026-12-16)
+   */
+  state?: StakeAccountView['state']
   rentLamports: bigint
   feeLamports: bigint
   validator: string | null
@@ -292,20 +302,65 @@ export async function getMinimumStake(chain: SolChainConfig): Promise<bigint> {
 }
 
 /**
- * First seed slot with no account at all. A slot someone dusted with a plain
- * transfer is system-owned (so it isn't a stake and fetchStakeAccounts hides
- * it) but createAccountWithSeed can't be run over a funded address either —
- * such slots are skipped, not reused.
+ * The seed slots as the chain has them: the first with no account at all, how
+ * many hold a stake, and how many hold an account that isn't one (`blocked`).
+ * A slot someone dusted with a plain transfer is system-owned (so it isn't a
+ * stake and fetchStakeAccounts hides it) but createAccountWithSeed can't be
+ * run over a funded address either — such slots are skipped, not reused. An
+ * answer that isn't one entry per slot is a failed read, never "all in use".
  */
-async function emptyStakeSlotIndex(chain: SolChainConfig, owner: string): Promise<number> {
+async function readStakeSlots(
+  chain: SolChainConfig,
+  owner: string,
+): Promise<{ free: number; stakes: number; blocked: number }> {
   const addresses = Array.from({ length: MAX_STAKE_ACCOUNTS }, (_, i) =>
     stakeAccountAddress(owner, i),
   )
-  const res = await solRpc<{ value?: (object | null)[] }>(chain, 'getMultipleAccounts', [
+  const res = await solRpc<{ value?: unknown } | null>(chain, 'getMultipleAccounts', [
     addresses,
     { encoding: 'base64', commitment: 'confirmed' },
   ])
-  return (res.value ?? []).findIndex((v) => v === null)
+  const slots = res?.value
+  if (!Array.isArray(slots) || slots.length !== MAX_STAKE_ACCOUNTS) {
+    throw new Error(
+      `Couldn't read your stake accounts from the ${chain.networkName} network. Your coins are safe; try again in a few minutes.`,
+    )
+  }
+  const isStake = (v: unknown) =>
+    typeof v === 'object' && v !== null && (v as { owner?: unknown }).owner === STAKE_PROGRAM
+  const stakes = slots.filter(isStake).length
+  return {
+    free: slots.findIndex((v) => v === null),
+    stakes,
+    blocked: slots.filter((v) => v !== null).length - stakes,
+  }
+}
+
+/**
+ * Why no slot is free, in words that match the stake list. A slot holding SOL
+ * someone sent is no stake (the list hides it) and nothing in this version
+ * frees it, so "withdraw a finished stake" is said only when there is a stake
+ * to withdraw (audit 2026-12-16, engines-2).
+ */
+function noFreeSlotMessage(stakes: number, blocked: number): string {
+  if (blocked === 0) {
+    return `All ${MAX_STAKE_ACCOUNTS} stake slots are in use. Withdraw a finished stake to free one.`
+  }
+  if (stakes === 0) {
+    return (
+      `Someone has sent SOL to all ${MAX_STAKE_ACCOUNTS} addresses this wallet opens stakes at, and coins ` +
+      `sitting there block a new stake. Your coins are safe: nothing sent there can take from your ` +
+      `balance, and there's nothing you need to do. This version of the wallet can't open a stake ` +
+      `while those addresses are blocked; you can still send and receive SOL as usual.`
+    )
+  }
+  return (
+    `Of the ${MAX_STAKE_ACCOUNTS} addresses this wallet opens stakes at, ${stakes} ` +
+    `${stakes === 1 ? 'holds your stake' : 'hold your stakes'}, and SOL someone has sent to the other ` +
+    `${blocked === 1 ? 'one blocks a new stake' : `${blocked} blocks new stakes`} there. Your coins and ` +
+    `stakes are safe: nothing sent there can take from them. Withdraw a finished stake to free its ` +
+    `address for a new one.`
+  )
 }
 
 export async function prepareCreateStake(
@@ -315,8 +370,8 @@ export async function prepareCreateStake(
   votePubkey: string,
 ): Promise<PreparedStakeAction> {
   await assertNoSolInFlight(chain)
-  const [freeSlot, minStake, balance, rentRes, mainRentRes, bh] = await Promise.all([
-    emptyStakeSlotIndex(chain, key.address),
+  const [slots, minStake, balance, rentRes, mainRentRes, bh] = await Promise.all([
+    readStakeSlots(chain, key.address),
     getMinimumStake(chain),
     getSolBalance(chain, key.address),
     solRpc<number>(chain, 'getMinimumBalanceForRentExemption', [STAKE_ACCOUNT_SIZE]).catch(
@@ -327,12 +382,8 @@ export async function prepareCreateStake(
       { commitment: 'confirmed' },
     ]),
   ])
-  const index = freeSlot
-  if (index < 0) {
-    throw new Error(
-      `All ${MAX_STAKE_ACCOUNTS} stake slots are in use. Withdraw a finished stake to free one.`,
-    )
-  }
+  const index = slots.free
+  if (index < 0) throw new Error(noFreeSlotMessage(slots.stakes, slots.blocked))
   const rent = rentRes != null ? BigInt(rentRes) : STAKE_RENT_FALLBACK
   const mainRent = mainRentRes != null ? BigInt(mainRentRes) : MAIN_RENT_FALLBACK
   const fee = 5000n
@@ -398,7 +449,8 @@ export async function prepareDeactivate(
     kind: 'deactivate',
     lastValidBlockHeight: blockHeightOf(bh.value.lastValidBlockHeight),
     stakeAccount: account.address,
-    amount: 0n,
+    amount: account.lamports,
+    state: account.state,
     rentLamports: 0n,
     feeLamports: 5000n,
     validator: account.validator,
@@ -457,6 +509,6 @@ export async function broadcastStakeAction(
     ts: Date.now(),
     lastValidBlockHeight: prepared.lastValidBlockHeight,
   }
-  recordPending(entry)
+  await recordPending(entry)
   return submitSolTx(prepared.chain, txid, signed, entry)
 }

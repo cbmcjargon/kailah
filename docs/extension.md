@@ -17,8 +17,7 @@ extension build packages the **same source** as a Manifest V3 extension:
   and, with `unlimitedStorage`, quota eviction too.
 
 The web app stays the practice and try-it front door, and its build is
-untouched. The `dist/` produced on this branch is byte-identical to the one
-from `main` before the extension work.
+untouched. Its output is byte-identical with or without the extension code.
 
 ## Build
 
@@ -41,7 +40,7 @@ background worker entry, `publicDir: false`, and the plugin in
 | `assets/ccip-*.js` | viem's lazily loaded chunk, same as the web build |
 | `background.js` | `src/extension/background.ts` |
 | `icons/icon-{16,32,48,128}.png` | `extension/icons/`, rendered from `public/icon.svg` by `scripts/make-extension-icons.mjs` |
-| `icon.svg`, `icon-192.png` | `public/` (favicon and notification icon) |
+| `icon.svg`, `icon-192.png`, `badge-96.png` | `public/` (favicon, notification icon and the notification's monochrome badge, rendered from `public/icon.svg` by `scripts/make-badge.mjs`) |
 
 Nothing else from `public/` is copied. `sw.js`, `_headers`,
 `manifest.webmanifest` and the offline page are the PWA shell.
@@ -58,6 +57,9 @@ The build checks its own output and fails if any of these breaks:
   offline page.
 - `index.html` may only load packaged `/assets/*.js` scripts. No inline or
   remote scripts.
+- `index.html` must keep its own words inside `#root`: a line saying the
+  wallet is opening, with a link that reloads the page, for when the app's
+  script doesn't load. React replaces it on its first render.
 - `background.js` must not mention `caches`, `fetch`, `importScripts`,
   `localStorage`, `indexedDB` or any URL, and must not import other chunks.
 
@@ -74,7 +76,7 @@ diff -r store-copy dist-extension  # built from the tag of the version in store-
 
 The store adds a `_metadata/` folder with its signature and an `update_url` line
 in `manifest.json`; Chrome adds a `key` line when it installs. Every other file
-should match, and on the store's 2.7.7, 2.7.9, 2.7.10, 2.7.11 and 2.8.0 packages every other file did.
+should match, and on the store's 2.7.7, 2.7.9, 2.7.10, 2.7.11, 2.8.0 and 2.8.2 packages every other file did.
 
 CI (`.github/workflows/ci.yml`) runs `npm run build:extension` on every push, so
 the checks above run there too.
@@ -116,11 +118,12 @@ extension, so each has an equivalent or does not apply:
 | `Cross-Origin-Opener-Policy: same-origin` | `cross_origin_opener_policy` manifest key | MV3's own mechanism |
 | `Strict-Transport-Security` | not applicable | code is not fetched over the network |
 | `X-Content-Type-Options: nosniff` | not applicable | Chrome serves packaged files with fixed types |
-| `Permissions-Policy: camera=(self), geolocation=(), microphone=(), payment=()` | no equivalent | see below |
+| `Permissions-Policy: camera=(self), geolocation=(), microphone=(), payment=(), hid=(self), usb=(self)` | no equivalent | see below |
 
 **Permissions-Policy.** An extension page cannot hard-disable features the way
-the header does. Camera is still limited to the page itself, because the CSP
-blocks frames, so no third-party document exists to ask. Microphone,
+the header does. Camera, WebHID and WebUSB, which the header allows to the page
+itself (QR codes and a Ledger), are still limited to the page itself, because
+the CSP blocks frames, so no third-party document exists to ask. Microphone,
 geolocation and payment are not disabled by policy, but nothing in the code
 requests them, the CSP forbids any code that is not packaged, and Chrome would
 show a prompt naming the extension.
@@ -168,7 +171,21 @@ Deliberately absent:
   would mean a compromised page could read cookie-authenticated responses from
   hosts such as `api.coinbase.com`. It would also add the install warning
   "Read and change your data on a number of websites". The CSP's `connect-src`
-  is what limits where the page can connect, as on the web.
+  is what limits where the page can connect, as on the web. The swap
+  network's two servers, added on 2026-12-08 for the swap from Bitcoin,
+  Dogecoin or Litecoin in 2.9.0 ([cross-chain-swap.md](cross-chain-swap.md)), allow any origin on every
+  call the wallet makes. That was measured with the requests a browser
+  would send, and on 2026-12-17 from an extension page itself: a 2.9.0
+  build in a fresh Chrome profile asked both servers each of those calls
+  and loaded the swap form and a quote, with no CSP or CORS message.
+  `npm run check:health` asks each server every call a swap makes (nine,
+  the fee name's record among them; eight in a build with no fee name)
+  from the website's origin, asks each of
+  them again from the mirror's origin and the extension's, and fails when a
+  browser at any of the three would be refused one of those answers. A
+  server too busy to answer is reported instead, with what went unchecked.
+  Every other service is checked from the three origins on its first call
+  only.
 - **Others.** No `tabs`: `background.ts` uses `chrome.runtime.getContexts`,
   which needs no permission. No `scripting`, content scripts, or
   `web_accessible_resources`. `externally_connectable: { "ids": [] }` refuses
@@ -305,7 +322,7 @@ safety: you can compare the store's copy with the public source file by file
 - **Remote code.** "No, I am not using remote code." All JavaScript is in the
   package. Network requests fetch only JSON data from the blockchain and price
   APIs listed in the CSP.
-- **Data usage and privacy disclosure.** No data is sent to the developer (the 0.5% swap fee is an on-chain USDC payment, disclosed in the listing).
+- **Data usage and privacy disclosure.** No data is sent to the developer (the 0.5% swap fees are paid on-chain and disclosed in the listing: in USDC to the developer's fee account for a swap on Solana, and collected by the swap network for a swap from Bitcoin, Dogecoin or Litecoin).
   There are no accounts, analytics, or servers. The recovery phrase, keys and
   password never leave the device. They are stored only as AES-256-GCM
   ciphertext under an Argon2id-derived key. To show balances and send coins, the
@@ -319,8 +336,7 @@ safety: you can compare the store's copy with the public source file by file
     purposes, not used for creditworthiness" certified.
   - A privacy policy URL is required once any category is disclosed. It is
     [PRIVACY.md](../PRIVACY.md), at
-    https://github.com/cbmcjargon/kailah/blob/main/PRIVACY.md once the
-    repository is public.
+    https://github.com/cbmcjargon/kailah/blob/main/PRIVACY.md.
 - **Referral links.** The Chrome Web Store's affiliate policy allows them
   only when the listing and the UI describe them and they give the user a
   direct benefit. The description's "Referral links" section says which
@@ -329,8 +345,19 @@ safety: you can compare the store's copy with the public source file by file
   with its sign-up offer in the blurb (`src/lib/onramp.ts`). Keep the two in
   step when an offer or link changes.
 - **Description.** Paste-ready plain text in
-  `extension/store/description.txt` (about 3,500 characters; the store allows
+  `extension/store/description.txt` (about 4,400 characters; the store allows
   16,000). The short summary is the manifest `description`.
+  - **With the release that ships the swap (2.9.0).** Two passages in it,
+    the bullet that begins "A swap from Bitcoin, Dogecoin or Litecoin" and
+    the clause "and from Bitcoin, Dogecoin or Litecoin into most of the
+    others listed above" with "on each" after the fee, describe the swap
+    through THORChain ([cross-chain-swap.md](cross-chain-swap.md)). They
+    were written for 2.9.0 and go into the store with its package, never
+    before it, together with the privacy disclosure above, which names the
+    swap's fee (check-xswap M4 holds that disclosure to the release). The
+    bullet ends "New; tested so far with small real amounts, so start
+    small.", as the Ledger one does, since three shapes of swap are still
+    untried (§12 there).
   - **No keyword lists.** The store rejected 2.7.6 as keyword spam ("Yellow
     Argon") for the summary's ticker list, "BTC, DOGE, LTC, USDC, ETH, BNB,
     SOL and TRX". Its rule also counts long lists of brands and any keyword
@@ -358,8 +385,10 @@ safety: you can compare the store's copy with the public source file by file
 ## Maintenance
 
 - **New provider host.** Edit `public/_headers` and
-  `.netlify/netlify.toml`, as before. The next `build:extension` picks the host
-  up. There is no manifest edit.
+  `.netlify/netlify.toml`, as before, and name the host in `PRIVACY.md` with a
+  new effective date on its third line (check-headers B4 fails until it is
+  there). The next `build:extension` picks the host up. There is no manifest
+  edit.
 - **New permission or manifest key.** Add it to the allowed lists in
   `extension/manifest.ts` and justify it in this file. The build refuses
   otherwise.

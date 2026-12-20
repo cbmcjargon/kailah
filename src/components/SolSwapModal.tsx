@@ -18,9 +18,11 @@ import {
   prepareSwap,
   routeLabels,
   swapMarketGap,
+  swapMarketPrice,
   swapRate,
   SWAP_SLIPPAGE_BPS,
   SWAP_SOL_FLOOR,
+  swapFeeBpsFor,
   swapSolShort,
 } from '../lib/solswap'
 import { evmToUsd } from '../lib/units'
@@ -29,7 +31,8 @@ import Modal from './Modal'
 import CopyButton from './CopyButton'
 import { IconBack, IconCheck, IconExternal, IconWarning, Spinner } from './Icons'
 import { errMessage } from './ui'
-import { EarlierSendLanded, type Pending } from '../lib/pending'
+import { EarlierSendLanded, NotSent, type Pending } from '../lib/pending'
+import type { PriceStamp } from '../lib/pricestamp'
 import PrepareError from './PrepareError'
 
 interface SolSwapModalProps {
@@ -38,6 +41,9 @@ interface SolSwapModalProps {
   state: SolUiState
   price: number | undefined
   usdcPrice: number | undefined
+  /** when the price feed gave each price: the market check takes only recent ones */
+  priceStamp: PriceStamp | undefined
+  usdcPriceStamp: PriceStamp | undefined
   onClose: () => void
   onSwapped: () => void
   /** what this swap may credit, said before it goes out (it can land though its answer is lost) */
@@ -47,7 +53,7 @@ interface SolSwapModalProps {
 type Step =
   | { kind: 'form' }
   | { kind: 'preparing' }
-  | { kind: 'prepare-error'; message: string; landed?: Pending }
+  | { kind: 'prepare-error'; message: string; landed?: Pending; title?: string }
   | { kind: 'review'; prepared: PreparedSwap; at: number }
   | { kind: 'broadcasting' }
   | { kind: 'success'; signature: string; prepared: PreparedSwap }
@@ -75,6 +81,8 @@ export default function SolSwapModal({
   state,
   price,
   usdcPrice,
+  priceStamp,
+  usdcPriceStamp,
   onClose,
   onSwapped,
   onOwnCredit,
@@ -179,16 +187,19 @@ export default function SolSwapModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [amountStr, direction, chain, requote, refreshTick])
 
-  // Refresh only while the form shows a quote and the page is visible: a
-  // hidden tab or the review screen asks Jupiter nothing.
+  // Refresh only while the form shows a quote, or the error its last ask
+  // ended in, and the page is visible: a hidden tab or the review screen asks
+  // Jupiter nothing. A failed quote is asked again on the same beat, so it is
+  // no dead end (audit 2026-12-16; the cross-chain form does the same).
   const hasQuote = quote !== null
+  const hasQuoteError = quoteError !== null
   useEffect(() => {
-    if (step.kind !== 'form' || !hasQuote) return
+    if (step.kind !== 'form' || !(hasQuote || hasQuoteError)) return
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') setRefreshTick((n) => n + 1)
     }, QUOTE_REFRESH_MS)
     return () => window.clearInterval(timer)
-  }, [step.kind, hasQuote])
+  }, [step.kind, hasQuote, hasQuoteError])
 
   const usdHint =
     parsedAmount !== null && (solToUsdc ? price : usdcPrice) !== undefined
@@ -200,10 +211,28 @@ export default function SolSwapModal({
   // honest all the way to the review screen (audit 2026-10-26, M8). The
   // review checks again: a stale quote is rebuilt, and a failed route is
   // re-routed, after the form's check, so the route prepared can differ.
+  // Only prices the feed gave in the last two minutes count: against an
+  // older one the check could pass a bad quote, or flag every fair one, once
+  // the market had moved. Without them both screens say the check couldn't
+  // run (audit 2026-12-16, engines-6).
+  const solMarket = swapMarketPrice(price, priceStamp)
+  const usdcMarket = swapMarketPrice(usdcPrice, usdcPriceStamp)
   const gapOf = (d: SwapDirection, inAmount: bigint, outAmount: bigint) => {
-    const gap = swapMarketGap(d, inAmount, outAmount, price, usdcPrice, chain.usdc.decimals)
+    const gap = swapMarketGap(d, inAmount, outAmount, solMarket, usdcMarket, chain.usdc.decimals)
     return gap !== null && gap.pct > MARKET_GAP_WARN_PCT ? gap : null
   }
+  const unpriced = [solMarket === undefined ? 'SOL' : null, usdcMarket === undefined ? chain.usdc.symbol : null]
+    .filter((s): s is string => s !== null)
+  // "a SOL price", "SOL or USDC prices"
+  const unpricedText = unpriced.length === 1 ? `a ${unpriced[0]} price` : `${unpriced.join(' or ')} prices`
+  const marketUnchecked = (next: 'continue' | 'confirm') =>
+    unpriced.length > 0 && (
+      <p className="text-tertiary" role="status">
+        This quote couldn&rsquo;t be checked against the market: the wallet&rsquo;s price feed
+        hasn&rsquo;t given {unpricedText} in the last two minutes. Compare the rate with another
+        source before you {next}.
+      </p>
+    )
   const ackKey = (d: SwapDirection, inAmount: bigint, outAmount: bigint) => `${d}:${inAmount}:${outAmount}`
   // A swap's own direction names its sides — on the review and after it, the
   // form's toggle may say otherwise (BM20).
@@ -242,8 +271,15 @@ export default function SolSwapModal({
   const reviewAcked =
     step.kind === 'review' &&
     rateAcks.has(ackKey(step.prepared.direction, step.prepared.inAmount, step.prepared.outAmount))
-  const rateWarning = (gap: MarketGap, acked: boolean, key: string, d: SwapDirection) => (
-    <div className="warning-box" role="alert">
+  // An alert on the review, which never changes; on the form, where the quote
+  // refreshes every 20 s and moves its figures, a group named by its headline,
+  // so a screen reader doesn't read the whole box again at every refresh.
+  const rateWarning = (gap: MarketGap, acked: boolean, key: string, d: SwapDirection, onReview: boolean) => (
+    <div
+      className="warning-box"
+      role={onReview ? 'alert' : 'group'}
+      aria-label={onReview ? undefined : `This quote is ${gap.pct.toFixed(1)}% below the market price`}
+    >
       <IconWarning size={20} />
       <div>
         <strong>This quote is {gap.pct.toFixed(1)}% below the market price</strong>
@@ -304,14 +340,21 @@ export default function SolSwapModal({
         if (aliveRef.current) setStep({ kind: 'success', signature, prepared })
       })
       .catch((e: unknown) => {
-        if (aliveRef.current) {
-          setStep({
-            kind: 'failed',
-            message: errMessage(e),
-            prepared,
-            ...(e instanceof SolBroadcastError && { signature: e.signature, signed: e.signed }),
-          })
+        if (!aliveRef.current) return
+        if (e instanceof NotSent) {
+          // refused before anything went out (storage wouldn't keep its
+          // record, say), its record taken back: back to the form for a
+          // fresh quote. Never the failed screen, which is for a swap that
+          // may have gone out (audit 2026-12-16, engines-5).
+          setStep({ kind: 'prepare-error', title: 'Not sent', message: e.message })
+          return
         }
+        setStep({
+          kind: 'failed',
+          message: errMessage(e),
+          prepared,
+          ...(e instanceof SolBroadcastError && { signature: e.signature, signed: e.signed }),
+        })
       })
   }
 
@@ -382,6 +425,16 @@ export default function SolSwapModal({
   }
   const quoteRate = quote !== null ? rateText(quote.direction, quote.inAmount, quote.outAmount) : null
   const quoteRoute = quote !== null ? routeLabels(quote.build) : []
+  // Kailah's fee is a line of its own on every swap, there before any quote
+  // (the review has the same row): the rate this wallet pays, none for the
+  // fee wallet itself, and about how much once a quote is in.
+  const feeBps = swapFeeBpsFor(chain, solKey.address)
+  const feeLine =
+    feeBps > 0
+      ? `Includes a ${feeBps / 100}% Kailah fee, paid in USDC${
+          quote !== null && quote.feeBps > 0 ? ` (≈ ${formatSolUsdc(chain, quote.estimatedFee)} USDC)` : ''
+        }.`
+      : 'No Kailah fee: this is the fee wallet.'
 
   return (
     <Modal title="Swap" onClose={onClose} canDismiss={!broadcasting}>
@@ -483,24 +536,17 @@ export default function SolSwapModal({
                 <span className="field-hint">
                   At least {fmtOut(quote.minOutAmount)} {outSymbol} after slippage (
                   {SWAP_SLIPPAGE_BPS / 100}%). Routed by Jupiter across Solana exchanges; the quote
-                  refreshes every {QUOTE_REFRESH_MS / 1000} seconds.{' '}
-                  {quote.feeBps > 0 ? (
-                    <>
-                      Includes Kailah&rsquo;s {quote.feeBps / 100}% fee (≈{' '}
-                      {formatSolUsdc(chain, quote.estimatedFee)} USDC).
-                    </>
-                  ) : (
-                    <>No Kailah fee: this is the fee wallet.</>
-                  )}
+                  refreshes every {QUOTE_REFRESH_MS / 1000} seconds.
                 </span>
               </>
             ) : (
               <span className="field-hint">Enter an amount to see a live quote.</span>
             )}
+            <span className="field-hint">{feeLine}</span>
           </div>
 
           {highImpact && (
-            <div className="warning-box" role="alert">
+            <div className="warning-box" role="group" aria-label="Large price impact">
               <IconWarning size={20} />
               <div>
                 <strong>Large price impact</strong>
@@ -514,7 +560,8 @@ export default function SolSwapModal({
 
           {badRate !== null &&
             quote !== null &&
-            rateWarning(badRate, rateAcked, ackKey(quote.direction, quote.inAmount, quote.outAmount), quote.direction)}
+            rateWarning(badRate, rateAcked, ackKey(quote.direction, quote.inAmount, quote.outAmount), quote.direction, false)}
+          {quote !== null && marketUnchecked('continue')}
 
           {expiredNote && (
             <p className="text-tertiary">
@@ -546,7 +593,7 @@ export default function SolSwapModal({
 
       {step.kind === 'prepare-error' && (
         <PrepareError
-          title="Swap not signed"
+          title={step.title ?? 'Swap not signed'}
           message={step.message}
           landed={step.landed}
           onBack={() => {
@@ -654,7 +701,9 @@ export default function SolSwapModal({
               reviewAcked,
               ackKey(step.prepared.direction, step.prepared.inAmount, step.prepared.outAmount),
               step.prepared.direction,
+              true,
             )}
+          {marketUnchecked('confirm')}
           <div className="btn-row">
             <button type="button" className="btn btn-ghost" onClick={() => setStep({ kind: 'form' })}>
               <IconBack size={16} />

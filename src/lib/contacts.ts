@@ -10,6 +10,7 @@
 //   renameContact(id, name) / removeContact(id)
 //   syncContacts(): Promise<void>         — before a change: another window may have written
 //   contactsUnstored(): boolean           — the last change didn't reach storage
+//   storeContactsAgain(): Promise<boolean> — after that, the banner's Try again
 //   onContactsChange(listener) / contactsRevision()   — for the UI to re-read
 //
 // Why it exists: address poisoning works on people who copy an address out of
@@ -54,14 +55,20 @@
 // an erase drops it with that object. Unlike a cache, the book is the user's
 // own data: a screen brings this window up to date before it changes it
 // (syncContacts: another window may have written), and says so when the
-// browser refused to store a change (contactsUnstored).
+// browser refused to store a change (contactsUnstored). What another build
+// of the wallet wrote is kept: an entry this build can't read is carried
+// through every write as stored, and a book a newer version wrote is never
+// written over (CONTACTS_NEWER). A window whose
+// change storage refused still reads what other windows stored, with its
+// own unsaved changes put back on top (mergeContacts), and can store the
+// book again once there is room (storeContactsAgain).
 //
 // Engines: this module names chain ids itself (as netprefs.ts does) and
 // judges addresses through addrcheck.ts, so it pulls no engine into the App
 // chunk; check-contacts A holds the table to the engines' own configs.
 
 import { addressKey, canonicalAddress, isAddressOn, type AddressKind } from './addrcheck'
-import { refreshSecure, secureGet, securePersisted, secureSet } from './securestore'
+import { refreshSecure, secureGet, securePersisted, secureSet, setSecureMerge } from './securestore'
 
 export interface ContactNetwork {
   /** the chain id, as in the engine configs */
@@ -203,6 +210,20 @@ function fromStored(v: unknown): Contact | null {
 interface Parsed {
   list: Contact[]
   byAddress: Map<string, Contact>
+  /**
+   * Entries this build can't read, exactly as stored: another build wrote
+   * them (a contact on a network this one doesn't know, say). Never shown,
+   * never trusted, and written back after this build's own contacts by every
+   * write: without them, a contact saved in a newer tab was erased by the
+   * next change made in a tab still running this build (audit 2026-12-16,
+   * r2storage-5). Filed by id: an entry with none can't be told from rubbish
+   * and is dropped, and a contact this build reads with the same id stands
+   * in its place. A field a later build adds to a contact this build reads
+   * must be safe to lose: this build writes such a contact without it.
+   */
+  carried: unknown[]
+  /** false for a book a newer version of the wallet wrote: it reads as empty, and nothing writes over it */
+  writable: boolean
   /** differs for every object the store has handed back */
   revision: number
 }
@@ -211,7 +232,7 @@ interface Parsed {
 // keeps the object they were read from, and no longer: a lock or an erase
 // clears the store's mirror, and these go with it.
 const parsedOf = new WeakMap<object, Parsed>()
-const EMPTY: Parsed = { list: [], byAddress: new Map(), revision: 0 }
+const EMPTY: Parsed = { list: [], byAddress: new Map(), carried: [], writable: true, revision: 0 }
 let revisions = 0
 const listeners = new Set<() => void>()
 // written objects whose ciphertext the browser refused to keep
@@ -224,14 +245,20 @@ function load(): Parsed {
   if (known !== undefined) return known
   const list: Contact[] = []
   const byAddress = new Map<string, Contact>()
+  const ids = new Set<string>()
+  const unread = new Map<string, unknown>()
   const stored = (raw as { v?: unknown; list?: unknown }).list
   if ((raw as { v?: unknown }).v === 1 && Array.isArray(stored)) {
-    const ids = new Set<string>()
     const addresses = new Set<string>()
     const names = new Set<string>()
     for (const v of stored) {
       const c = fromStored(v)
-      if (c === null) continue
+      if (c === null) {
+        const id = v !== null && typeof v === 'object' ? (v as { id?: unknown }).id : undefined
+        if (typeof id === 'string' && !unread.has(id)) unread.set(id, v)
+        continue
+      }
+      if (list.length >= CONTACT_LIMIT) continue
       const net = BY_ID.get(c.chain)!
       const addr = keyOf(net, c.address)
       const name = `${net.scope}|${nameKey(c.name)}`
@@ -242,11 +269,11 @@ function load(): Parsed {
       names.add(name)
       list.push(c)
       byAddress.set(addr, c)
-      if (list.length >= CONTACT_LIMIT) break
     }
   }
   list.sort(byName)
-  const parsed: Parsed = { list, byAddress, revision: ++revisions }
+  const carried = [...unread].filter(([id]) => !ids.has(id)).slice(0, CONTACT_LIMIT).map(([, v]) => v)
+  const parsed: Parsed = { list, byAddress, carried, writable: !newerBook(raw), revision: ++revisions }
   parsedOf.set(raw, parsed)
   return parsed
 }
@@ -257,8 +284,21 @@ const notify = (): void => {
   for (const listener of [...listeners]) listener()
 }
 
+/**
+ * What a change is refused with when the stored book was written by a newer
+ * version of the wallet (its `v` is above this build's): before this rule
+ * the book read as empty here, and the next contact saved here replaced
+ * every contact in it (audit 2026-12-16, r2storage-5). The words cover both
+ * ways there: another window running newer code, and a release taken back.
+ */
+export const CONTACTS_NEWER =
+  'Your contacts were saved by a newer version of the wallet. Reload this window; if this stays, update the wallet.'
+
+/** Store these contacts, followed by every entry carried as it was read; a newer version's book is never written over. */
 function write(list: Contact[]): void {
-  const value = { v: 1, list }
+  const parsed = load()
+  if (!parsed.writable) throw new ContactError(CONTACTS_NEWER)
+  const value = { v: 1, list: [...list, ...parsed.carried] }
   secureSet(NAME, value)
   notify()
   // the store persists in the background and never fails out loud
@@ -276,6 +316,106 @@ function write(list: Contact[]): void {
  */
 export async function syncContacts(): Promise<void> {
   await refreshSecure(NAME)
+}
+
+/** The entries of a stored book, as stored: none for anything that isn't a book this build reads. */
+function entriesOf(raw: unknown): unknown[] {
+  if (raw === null || typeof raw !== 'object') return []
+  const { v, list } = raw as { v?: unknown; list?: unknown }
+  return v === 1 && Array.isArray(list) ? list : []
+}
+
+/** A book a newer version of the wallet wrote (its `v` is above this build's). */
+function newerBook(raw: unknown): boolean {
+  if (raw === null || typeof raw !== 'object') return false
+  const { v } = raw as { v?: unknown }
+  return typeof v === 'number' && v > 1
+}
+
+/** Which entry this is in any copy of the book: a contact by its id, anything else by its text. */
+function entryKey(x: unknown): string {
+  const id = x !== null && typeof x === 'object' ? (x as { id?: unknown }).id : undefined
+  return typeof id === 'string' ? `id:${id}` : `text:${JSON.stringify(x)}`
+}
+
+/** What an entry says: a contact as this build reads it, anything else as stored. */
+const entryText = (x: unknown): string => JSON.stringify(fromStored(x) ?? x)
+
+/** The address and the name a contact takes within its scope (nothing, for an entry this build can't read). */
+function claims(x: unknown): string[] {
+  const c = fromStored(x)
+  if (c === null) return []
+  const net = BY_ID.get(c.chain)!
+  return [`address ${keyOf(net, c.address)}`, `name ${net.scope}|${nameKey(c.name)}`]
+}
+
+/**
+ * A fresh copy of the book with this window's unsaved changes put back on
+ * top: the secure store's merge for a window whose write storage refused
+ * (quota full). Without it that window kept its own copy for good: it never
+ * saw a contact another window saved, and its next write that landed erased
+ * that contact with no word in either window (audit 2026-12-16,
+ * r2storage-3). `base` is what storage held when this window last saw it,
+ * `mine` this window's copy, `fresh` what storage holds now. By contact id:
+ * a contact this window added or changed replaces the fresh copy's, one it
+ * removed goes unless another window changed it meanwhile, and everything
+ * else is as storage has it, other windows' contacts and removals included.
+ * Within a scope a name means one address and an address one name: where an
+ * unsaved change here would take a name or an address a stored contact
+ * has, the stored one stands and the change goes. A book a newer version of
+ * the wallet wrote stands as it is. What comes out still holds changes
+ * storage doesn't have, so the screens go on saying so (contactsUnstored).
+ */
+export function mergeContacts(base: unknown, mine: unknown, fresh: unknown): unknown {
+  if (newerBook(fresh)) return fresh
+  const byKey = (entries: unknown[]) => new Map(entries.map((x) => [entryKey(x), x]))
+  const was = byKey(entriesOf(base))
+  const now = byKey(entriesOf(mine))
+  const theirs = byKey(entriesOf(fresh))
+  const changed = new Set<string>()
+  let out = [...entriesOf(fresh)]
+  for (const [k, x] of now) {
+    const before = was.get(k)
+    if (before !== undefined && entryText(before) === entryText(x)) continue // unchanged here
+    changed.add(k)
+    const i = out.findIndex((q) => entryKey(q) === k)
+    if (i >= 0) out[i] = x
+    else out.push(x)
+  }
+  for (const [k, x] of was) {
+    if (now.has(k)) continue
+    out = out.filter((q) => !(entryKey(q) === k && entryText(q) === entryText(x)))
+  }
+  const taken = new Set<string>()
+  for (const q of out) if (!changed.has(entryKey(q))) for (const c of claims(q)) taken.add(c)
+  out = out.flatMap((q) => {
+    const k = entryKey(q)
+    if (!changed.has(k) || !claims(q).some((c) => taken.has(c))) return [q]
+    const stored = theirs.get(k)
+    return stored === undefined ? [] : [stored]
+  })
+  const value = { v: 1, list: out }
+  unstored.add(value)
+  return value
+}
+
+setSecureMerge(NAME, mergeContacts)
+
+/**
+ * Store the book again after the browser refused a change (the banner's Try
+ * again): bring this window up to date first, its unsaved changes put back
+ * on top of what storage holds now (mergeContacts), then write that.
+ * Resolves to whether it was stored. Saving the contact again couldn't do
+ * it: the book already held it, so the save was refused and nothing was
+ * written (audit 2026-12-16, r2storage-3). A book a newer version of the
+ * wallet wrote is not written over.
+ */
+export async function storeContactsAgain(): Promise<boolean> {
+  await syncContacts()
+  if (!contactsUnstored()) return true
+  if (newerBook(secureGet(NAME))) return false
+  write(read())
+  return securePersisted(NAME)
 }
 
 /**

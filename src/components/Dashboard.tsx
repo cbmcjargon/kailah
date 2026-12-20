@@ -10,17 +10,23 @@ import type {
   TxSummary,
 } from '../lib/types'
 import { CHAINS } from '../lib/networks'
+import { ENGINE_NETWORKS } from '../lib/netprefs'
 import { hardwareSlotKey } from '../lib/hwaccount'
 import { evmToUsd } from '../lib/units'
 import type { DetectedToken, EvmChainConfig, EvmChainId, EvmKey, EvmTx, EvmUiState } from '../lib/evm'
 import type { SolChainConfig, SolChainId, SolKey, SolUiState } from '../lib/sol'
 import type { TronChainConfig, TronChainId, TronKey, TronUiState } from '../lib/tron'
 import type { Engine, EvmEngine, SolEngine, TronEngine } from '../engines'
+import type { XSwapRecord } from '../lib/xswaplog'
+import type { EngineLoad, XSwapEngines } from './XSwapModal'
+import { isXSwapFrom, xswapAsset, xswapOn } from '../lib/xswapcfg'
+import type { PriceStamp } from '../lib/pricestamp'
 import { IconLock, IconRefresh, IconSettings, IconShield, LogoMark } from './Icons'
 import ChainCard from './ChainCard'
 import ModeToggle from './ModeToggle'
 import PortfolioHeader, { type PortfolioSegment } from './PortfolioHeader'
 import ChunkBoundary, { ModalFailed, ModalPending } from './ChunkBoundary'
+import XSwapWatch from './XSwapWatch'
 import { coinsToUsd, type ChainStates } from './ui'
 import { IS_EXTENSION } from '../platform'
 
@@ -32,6 +38,11 @@ const SendModal = lazy(() => import('./SendModal'))
 const BuyModal = lazy(() => import('./BuyModal'))
 const TxDetailModal = lazy(() => import('./TxDetailModal'))
 const BumpModal = lazy(() => import('./BumpModal'))
+// The swap to another coin: its chunk carries lib/xswap.ts, the module that
+// calls the swap network. Nothing else here may value-import that module (the
+// card's button and the records come from xswapcfg.ts and xswaplog.ts), and
+// the screen mounts in a boundary of its own, below.
+const XSwapModal = lazy(() => import('./XSwapModal'))
 
 /** stable empty history, so the EVM send form's lookalike check isn't recomputed every render */
 const EMPTY_EVM_TXS: EvmTx[] = []
@@ -57,9 +68,12 @@ interface DashboardProps {
   tronKey: TronKey | null
   tronStates: Record<TronChainId, TronUiState>
   prices: Record<string, number>
+  /** when the price feed last gave each price (the Solana swap's market check asks) */
+  priceStamps: Record<string, PriceStamp>
   priceHistory: Record<string, PricePoint[]>
   onRequestModeChange: (mode: NetMode) => void
-  onRefreshChain: (chain: ChainConfig) => void
+  /** `quick`: only look for a change (App's refreshChain), as a background poll does */
+  onRefreshChain: (chain: ChainConfig, opts?: { silent?: boolean; quick?: boolean }) => void
   onRefreshHw: (account: HardwareAccountKeys) => void
   onAddHardware: () => void
   onRefreshEvm: (chain: EvmChainConfig) => void
@@ -70,6 +84,12 @@ interface DashboardProps {
   onRefreshAll: () => void
   /** this mode's networks hidden by Settings › Networks shown */
   hiddenCount: number
+  /**
+   * this mode's networks the dashboard shows (netprefs ids), whether or not
+   * their engine has loaded: the total names the ones it can't count yet, and
+   * the swap form tells a network still loading from one hidden in Settings
+   */
+  shownNetworks: readonly string[]
   onShowHidden: () => void
   onLock: () => void
   /** browser declined (or lacks) persistent storage — remind about the backup */
@@ -100,6 +120,8 @@ type ActiveModal =
   // Carries the tx snapshot: a successful bump makes the original txid vanish
   // from the next scan, and the modal must stay open on its success screen.
   | { kind: 'bump'; slot: string; tx: TxSummary }
+  // a swap from this card's coin to another coin the wallet holds (seed account, real mode)
+  | { kind: 'xswap'; slot: string }
   | { kind: 'evm-receive' | 'evm-send' | 'evm-buy'; evmId: EvmChainId }
   | { kind: 'evm-send-custom'; evmId: EvmChainId; token: DetectedToken }
   | { kind: 'sol-receive' | 'sol-send' | 'sol-buy' | 'sol-swap' | 'sol-stake'; solId: SolChainId }
@@ -125,6 +147,7 @@ export default function Dashboard({
   tronKey,
   tronStates,
   prices,
+  priceStamps,
   priceHistory,
   onRequestModeChange,
   onRefreshChain,
@@ -136,6 +159,7 @@ export default function Dashboard({
   onOwnCredit,
   onRefreshAll,
   hiddenCount,
+  shownNetworks,
   onShowHidden,
   onLock,
   storageNudge,
@@ -161,19 +185,28 @@ export default function Dashboard({
     chain.priceSymbol !== undefined ? (priceHistory[chain.priceSymbol] ?? []) : []
 
   // Per-asset USD segments for the portfolio header (only assets whose price
-  // and balance have both loaded; UTXO chains by confirmed balance, EVM
-  // networks as USDC + gas ETH combined per network).
+  // and balance have both loaded; UTXO chains by confirmed balance; EVM,
+  // Solana and TRON networks with their assets combined per network).
   const segments: PortfolioSegment[] = []
+  // Shown networks with something left out of that total, so the header can
+  // say so: a sum that silently skips a network that didn't load reads as
+  // money gone (audit 2026-12-16). An asset is left out when it has no dollar
+  // figure and isn't known to hold nothing: its balance hasn't loaded (or
+  // failed to), or it holds coins whose price is missing.
+  const notCounted = new Set<string>()
+  const leftOut = (amount: bigint | null | undefined, usd: number | null) => usd === null && amount !== 0n
   for (const { key, chain, hw } of slots) {
     if (chain.priceSymbol === undefined) continue
     const price = prices[chain.priceSymbol]
     const balance = chainStates[key]?.account?.balance
-    if (price === undefined || balance === undefined) continue
+    const usd = price !== undefined && balance !== undefined ? coinsToUsd(balance.confirmed, chain.decimals, price) : null
+    if (leftOut(balance?.confirmed, usd)) notCounted.add(chain.id)
+    if (usd === null) continue
     segments.push({
       id: key,
       label: hw !== null ? `${chain.ticker} · Ledger` : chain.ticker,
       color: chain.color,
-      usd: coinsToUsd(balance.confirmed, chain.decimals, price),
+      usd,
     })
   }
   for (const c of evmChains) {
@@ -185,6 +218,7 @@ export default function Dashboard({
     // network's ETH/BNB too (bug audit 2026-10-27, BM9)
     const tokenUsd = s?.token != null && tokenPrice !== undefined ? evmToUsd(s.token, c.token.decimals, tokenPrice) : null
     const gasUsd = s?.gas != null && gasPrice !== undefined ? evmToUsd(s.gas, 18, gasPrice) : null
+    if (leftOut(s?.token, tokenUsd) || leftOut(s?.gas, gasUsd)) notCounted.add(c.id)
     if (tokenUsd === null && gasUsd === null) continue
     segments.push({ id: c.id, label: c.name, color: c.color, usd: (tokenUsd ?? 0) + (gasUsd ?? 0) })
   }
@@ -192,28 +226,39 @@ export default function Dashboard({
     if (!c.mainnet) continue
     const st = solStates[c.id]
     const price = prices[c.priceSymbol]
-    if (st?.balance == null || price === undefined) continue
-    // staked SOL is the holder's too (BM9)
-    const staked = st.stakeAccounts.reduce((sum, a) => sum + a.lamports, 0n)
-    let usd = evmToUsd(st.balance + staked, c.decimals, price)
     const usdcPrice = prices[c.usdc.priceSymbol]
-    if (st.usdcBalance != null && usdcPrice !== undefined) {
-      usd += evmToUsd(st.usdcBalance, c.usdc.decimals, usdcPrice)
-    }
-    segments.push({ id: c.id, label: 'SOL', color: c.color, usd })
+    // staked SOL is the holder's too (BM9); and USDC counts on its own, as
+    // an EVM network's halves do: a SOL read or price that failed used to
+    // drop it too (audit 2026-12-16)
+    const staked = st?.stakeAccounts.reduce((sum, a) => sum + a.lamports, 0n) ?? 0n
+    const solUsd = st?.balance != null && price !== undefined ? evmToUsd(st.balance + staked, c.decimals, price) : null
+    const usdcUsd = st?.usdcBalance != null && usdcPrice !== undefined ? evmToUsd(st.usdcBalance, c.usdc.decimals, usdcPrice) : null
+    if (leftOut(st?.balance == null ? null : st.balance + staked, solUsd) || leftOut(st?.usdcBalance, usdcUsd)) notCounted.add(c.id)
+    if (solUsd === null && usdcUsd === null) continue
+    // named by network, as an EVM network's is: it can hold the USDC alone (final review 2026-12-16)
+    segments.push({ id: c.id, label: c.name, color: c.color, usd: (solUsd ?? 0) + (usdcUsd ?? 0) })
   }
   for (const c of tronChains) {
     if (!c.mainnet) continue
     const st = tronStates[c.id]
     const price = prices[c.priceSymbol]
-    if (st?.balance == null || price === undefined) continue
-    // and so is staked or unstaking TRX (BM9)
-    let usd = evmToUsd(st.balance + (st.staked ?? 0n), c.decimals, price)
     const usdtPrice = prices[c.usdt.priceSymbol]
-    if (st.usdtBalance != null && usdtPrice !== undefined) {
-      usd += evmToUsd(st.usdtBalance, c.usdt.decimals, usdtPrice)
-    }
-    segments.push({ id: c.id, label: 'TRX', color: c.color, usd })
+    // and so is staked or unstaking TRX (BM9); USDT counts on its own (audit 2026-12-16)
+    const trxUsd = st?.balance != null && price !== undefined ? evmToUsd(st.balance + (st.staked ?? 0n), c.decimals, price) : null
+    const usdtUsd = st?.usdtBalance != null && usdtPrice !== undefined ? evmToUsd(st.usdtBalance, c.usdt.decimals, usdtPrice) : null
+    if (leftOut(st?.balance == null ? null : st.balance + (st.staked ?? 0n), trxUsd) || leftOut(st?.usdtBalance, usdtUsd)) notCounted.add(c.id)
+    if (trxUsd === null && usdtUsd === null) continue
+    segments.push({ id: c.id, label: c.name, color: c.color, usd: (trxUsd ?? 0) + (usdtUsd ?? 0) })
+  }
+  // An engine still loading, or that couldn't load, shows no balance yet:
+  // every network of it shown here is left out.
+  for (const [engine, ids] of [
+    [evm, ENGINE_NETWORKS.evm[mode]],
+    [sol, ENGINE_NETWORKS.sol[mode]],
+    [tron, ENGINE_NETWORKS.tron[mode]],
+  ] as const) {
+    if (engine.lib !== null || !engine.wanted) continue
+    for (const id of ids) if (shownNetworks.includes(id)) notCounted.add(id)
   }
 
   const activeEvmChain =
@@ -248,6 +293,53 @@ export default function Dashboard({
       : null
   const receiveFor = (s: Slot): AccountAddressInfo =>
     chainStates[s.key]?.account?.nextReceive ?? { address: s.account.address(0, 0).address, branch: 0, index: 0, used: false }
+
+  // The wallet's own address on every real network it SHOWS, by network id,
+  // for the swap screen: a swap pays one of these and nothing else. Built from
+  // the shown lists and the unlocked keys only, so a hidden network, or an
+  // engine that hasn't loaded, is simply absent and can't be swapped to (its
+  // card isn't being checked). A Bitcoin-style address is derived from the key
+  // here, at the scan's next unused index; the address itself is never copied
+  // from scan state.
+  const ownAddresses = (): Partial<Record<string, string>> => {
+    const own: Partial<Record<string, string>> = {}
+    if (mode !== 'real') return own
+    for (const s of slots) {
+      if (s.hw === null && s.chain.mainnet) own[s.chain.id] = s.account.address(0, receiveFor(s).index).address
+    }
+    if (evmKey !== null) for (const c of evmChains) if (c.mainnet) own[c.id] = evmKey.address
+    if (solKey !== null) for (const c of solChains) if (c.mainnet) own[c.id] = solKey.address
+    if (tronKey !== null) for (const c of tronChains) if (c.mainnet) own[c.id] = tronKey.address
+    return own
+  }
+  // Where each engine's chunk stands, for the same screen: a network the user
+  // shows has no address above until its engine has loaded, and the screen
+  // says that, never that the network is hidden. Plain values: no engine is
+  // imported here, and no address is made up for one that hasn't loaded.
+  const xswapEngines: XSwapEngines = { evm: chunkLoad(evm), sol: chunkLoad(sol), tron: chunkLoad(tron) }
+
+  // A swap ended (XSwapWatch): look at the card its coins arrived on. Paid, or
+  // paid in part: the coin swapped to. Returned, or returned in part: the coin
+  // sent. The lists are the shown ones, so a hidden network is never asked;
+  // a Bitcoin-style card gets the quick look a background poll does (a full
+  // Dogecoin scan costs most of an hour's request budget). One swap can end
+  // twice, days apart (not found or nothing paid, and later paid or returned
+  // after all), so this is told of it twice: it only ever refreshes a card,
+  // which is safe to do again. Keep it so.
+  const refreshNetwork = (id: string | undefined): void => {
+    const utxo = chains.find((c) => c.id === id)
+    if (utxo !== undefined) return onRefreshChain(utxo, { quick: true })
+    const evmChain = evmChains.find((c) => c.id === id)
+    if (evmChain !== undefined) return onRefreshEvm(evmChain)
+    const solChain = solChains.find((c) => c.id === id)
+    if (solChain !== undefined) return onRefreshSol(solChain)
+    const tronChain = tronChains.find((c) => c.id === id)
+    if (tronChain !== undefined) onRefreshTron(tronChain)
+  }
+  const handleSwapSettled = (row: XSwapRecord): void => {
+    if (row.state === 'paid' || row.state === 'part') refreshNetwork(xswapAsset(row.to)?.network)
+    if (row.state === 'refunded' || row.state === 'part') refreshNetwork(row.from)
+  }
 
   return (
     <div className="app-shell">
@@ -286,7 +378,9 @@ export default function Dashboard({
         </div>
       </header>
 
-      {mode === 'real' && <PortfolioHeader segments={segments} partial={hiddenCount > 0} />}
+      {mode === 'real' && (
+        <PortfolioHeader segments={segments} partial={hiddenCount > 0} notCounted={notCounted.size} />
+      )}
 
       {mode === 'practice' && (
         <div className="practice-banner">
@@ -298,9 +392,10 @@ export default function Dashboard({
       {storageNudge && (
         <div className="practice-banner storage-nudge" role="status">
           <div>
-            <strong>Keep your 12 words somewhere safe.</strong> This browser hasn&rsquo;t promised to
-            keep the wallet&rsquo;s saved data if you don&rsquo;t open it for a while. Installing the
-            app to your home screen helps — and your recovery phrase restores everything either way.
+            <strong>Keep your recovery phrase somewhere safe.</strong> This browser hasn&rsquo;t
+            promised to keep the wallet&rsquo;s saved data if you don&rsquo;t open it for a while.
+            Installing the app to your home screen helps — and the phrase restores everything either
+            way.
           </div>
           <button type="button" className="btn btn-ghost btn-small" onClick={onDismissStorageNudge}>
             Got it
@@ -327,6 +422,7 @@ export default function Dashboard({
             chain={s.chain}
             account={s.account}
             {...(s.hw !== null && { deviceLabel: 'Ledger' })}
+            {...(xswapOn() && mode === 'real' && s.hw === null && s.chain.mainnet && isXSwapFrom(s.chain.id) && { onSwap: () => setActive({ kind: 'xswap', slot: s.key }) })}
             state={chainStates[s.key] ?? { account: null, loading: false, error: null }}
             price={priceFor(s.chain)}
             priceHistory={historyFor(s.chain)}
@@ -576,6 +672,8 @@ export default function Dashboard({
               }
               price={prices[activeSolChain.priceSymbol]}
               usdcPrice={prices[activeSolChain.usdc.priceSymbol]}
+              priceStamp={priceStamps[activeSolChain.priceSymbol]}
+              usdcPriceStamp={priceStamps[activeSolChain.usdc.priceSymbol]}
               onClose={() => setActive(null)}
               onSwapped={() => onRefreshSol(activeSolChain)}
               onOwnCredit={(asset, amount) => onOwnCredit(activeSolChain.id, asset, amount)}
@@ -672,8 +770,42 @@ export default function Dashboard({
             )}
         </Suspense>
       </ChunkBoundary>
+
+      {/* The swap screen, in a boundary of its own: if its chunk fails to load,
+          that ends here in a message with a way out, and never reaches the
+          shell's boundary, which zeroes the keys. Only a seed account on a real
+          network gets here, and `accounts` holds seed accounts alone. */}
+      {active?.kind === 'xswap' && xswapOn() && mode === 'real' && activeSlot !== undefined && activeSlot.hw === null && activeSlot.chain.mainnet && (
+        <ChunkBoundary fallback={<ModalFailed onClose={closeModal} />}>
+          <Suspense fallback={<ModalPending onClose={closeModal} />}>
+            <XSwapModal
+              chain={activeSlot.chain}
+              account={accounts[activeSlot.chain.id]}
+              accountState={activeAccountState}
+              prices={prices}
+              ownAddresses={ownAddresses()}
+              shownNetworks={shownNetworks}
+              engines={xswapEngines}
+              onClose={closeModal}
+              onSent={() => refreshSlot(activeSlot)}
+            />
+          </Suspense>
+        </ChunkBoundary>
+      )}
+
+      {/* keeps time for the status check of the swaps still followed, while the page is visible; renders nothing */}
+      <XSwapWatch
+        mode={mode}
+        shown={chains.filter((c) => c.mainnet).map((c) => c.id)}
+        onSettled={handleSwapSettled}
+      />
     </div>
   )
+}
+
+/** An engine chunk as the swap screen reads it: loaded, still loading, or failed to load (until the page is reloaded). */
+function chunkLoad(engine: Engine<unknown>): EngineLoad {
+  return engine.lib !== null ? 'loaded' : engine.failed ? 'failed' : 'loading'
 }
 
 /** An engine's place on the dashboard while its chunk loads, or if it failed to. */

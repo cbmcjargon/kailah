@@ -6,6 +6,10 @@
 // and against a mock signer that only sees standard PSBTv2 bytes parsed by
 // @scure/btc-signer. The core claim: a send or RBF bump signed through the
 // device path is BYTE-IDENTICAL to the software path's buildTxV2/buildBump.
+// Section L: two windows of the wallet keep each other's Ledger accounts
+// (audit 2026-12-16, r2storage-2), also after storage refused one window's
+// write (L6 to L6h4, r2rev-windows-2, its verification and the final
+// verification of its repair).
 //
 // Run: npx tsx scripts/check-hw.mjs   (part of npm run check:offline)
 
@@ -552,6 +556,24 @@ console.log('--- I: storage, lock, erase ---')
   check('I3 unlocked again: both records come back intact', json(loadHardwareRecords()) === json(recs))
   saveHardwareRecords([...recs, { ...hw.btc.record, verifiedAddress: 'bc1qforged' }])
   check('I4 an inconsistent record is dropped on load, the rest survive', loadHardwareRecords().length === 2)
+  // What another build wrote (audit 2026-12-16, r2storage-5): a record this
+  // build can't read (here one of a later version) was dropped by the next
+  // add or removal made here, so an account added in a newer tab left it.
+  // It is kept as stored, never used. One with the id of a record this
+  // build reads (the forged copy above) is not: the readable one stands.
+  const sec = await import('../src/lib/securestore.ts')
+  const later = { ...hw.ltc.record, v: 2, id: 'ledger:ltc:0123456789abcdef' }
+  saveHardwareRecords([...recs, later, { ...hw.btc.record, verifiedAddress: 'bc1qforged' }])
+  await hwacc.addHardwareRecord(hw['btc-testnet'].record)
+  await hwacc.removeHardwareRecord(hw.ltc.record.id)
+  await sec.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts')
+  const stored = sec.secureGet('hwaccounts') ?? []
+  const laterKept = stored.filter((r) => r.id === later.id)
+  check("I4b a record this build can't read is kept as stored through an add and a removal here, and never loaded; a copy with a readable record's id goes",
+    laterKept.length === 1 && json(laterKept[0]) === json(later) && stored.length === 3 && stored.filter((r) => r.id === hw.btc.record.id).length === 1 &&
+      json(loadHardwareRecords().map((r) => r.id).sort()) === json([hw.btc.record.id, hw['btc-testnet'].record.id].sort()),
+    `${stored.length} stored: ${stored.map((r) => r.id.split(':')[1]).join(', ')}`)
   await new Promise((r) => setTimeout(r, 50))
   clearSecureStore()
   check('I5 erase removes kailah.sec.hwaccounts', localStorage.getItem('kailah.sec.hwaccounts') === null && [...store.keys()].every((k) => !k.startsWith('kailah.sec.')))
@@ -657,9 +679,10 @@ console.log('--- K: a Ledger that re-enumerates, a check that can\'t be abandone
   const read = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8')
   // BM28: the Receive check holds the modal open while the device shows the address
   check('K5 the Receive modal can\'t be closed while "Verify on Ledger" waits on the device (BM28)', /canDismiss=\{!device\.busy\}/.test(read('components/ReceiveModal.tsx')))
-  // BM29: removing a Ledger account mid-scan
+  // BM29: removing a Ledger account mid-scan (or another window removing it:
+  // both reach the slot through applyHwRecords)
   const app = read('App.tsx')
-  const removal = app.slice(app.indexOf('const handleHardwareRemove'), app.indexOf('const handleExportCsv'))
+  const removal = app.slice(app.indexOf('const applyHwRecords'), app.indexOf('const handleExportCsv'))
   check('K6 removing a Ledger account clears its slot\'s scan bookkeeping, so re-adding it doesn\'t spin until lock (BM29)',
     ['scanInFlightRef', 'pendingManualScanRef', 'escalatedRef', 'lastTotalsRef'].every((r) => removal.includes(`delete ${r}.current[key]`)))
   check('K6b ...and a scan still in flight for it keeps no address map (persist: isCurrent)', /persist: isCurrent,/.test(app))
@@ -680,6 +703,396 @@ console.log('--- K: a Ledger that re-enumerates, a check that can\'t be abandone
   check('K9 a decline says nothing was signed (true of an address check too), and an error from outside the device is not a "Ledger problem" (BL48)',
     declined.kind === 'rejected' && /nothing was signed/.test(declined.message) && !/Nothing was sent/.test(declined.message) && outside.kind === 'other' &&
       /'Couldn’t finish'/.test(read('components/LedgerPrompt.tsx')) && !/tap Connect/.test(read('lib/ledger/index.ts')))
+}
+
+// ===========================================================================
+// Two windows of the wallet open at once (two tabs, or the installed app and
+// a tab) share the Ledger list in storage. Each read it at unlock and wrote
+// its own copy back on every add or removal: an add in one window dropped
+// the account the other had added, and a removal put back one the other had
+// removed (audit 2026-12-16, r2storage-2). Window B here is a second copy of
+// the store and the module over the same storage (second-window.mjs); a
+// window that hasn't re-read holds its old copy, as one whose storage event
+// hasn't come yet does, or as App's state did.
+console.log('--- L: two windows (audit 2026-12-16, r2storage-2) ---')
+{
+  const sec = await import('../src/lib/securestore.ts')
+  const { secondWindow } = await import('./second-window.mjs')
+  const B = await secondWindow(['src/lib/securestore.ts', 'src/lib/hwaccount.ts'])
+  const C = await secondWindow(['src/lib/securestore.ts', 'src/lib/hwaccount.ts'])
+  const [secB, hwB] = [B['src/lib/securestore.ts'], B['src/lib/hwaccount.ts']]
+  const [secC, hwC] = [C['src/lib/securestore.ts'], C['src/lib/hwaccount.ts']]
+  const ids = (list) => (list ?? []).map((r) => r.id.split(':')[1]).sort().join(' + ') || 'none'
+  // what storage holds, read by a third window that writes nothing
+  const onDisk = async () => {
+    await sec.securePersisted('hwaccounts')
+    await secB.securePersisted('hwaccounts')
+    await secC.refreshSecure('hwaccounts')
+    return ids(hwC.loadHardwareRecords())
+  }
+  const [ltc, btc, tbtc] = [hw.ltc.record, hw.btc.record, hw['btc-testnet'].record]
+  sec.clearSecureStore()
+  await sec.unlockSecureStore(MN)
+  await secB.unlockSecureStore(MN)
+  await secC.unlockSecureStore(MN)
+  check('L0 window B is a copy of the module with a store of its own, over the same storage', hwB !== hwacc && secB !== sec && hwB.loadHardwareRecords().length === 0)
+
+  // both windows read an empty list at unlock
+  // each change lands before the next one starts, as a person's would: two
+  // windows writing in the same moment can still lose one of the two (open
+  // by decision, SECURITY-REVIEW 9)
+  const landed = async () => {
+    await sec.securePersisted('hwaccounts')
+    await secB.securePersisted('hwaccounts')
+  }
+  await hwacc.addHardwareRecord(ltc) // A adds a Litecoin account
+  await landed()
+  const bAdds = await hwB.addHardwareRecord(btc) // B, still holding the empty list, adds a Bitcoin one
+  const l1 = await onDisk()
+  check("L1 window B adds a Ledger account after window A added one it never read: storage keeps both (B's own copy said none)",
+    l1 === 'btc + ltc' && ids(bAdds) === 'btc + ltc', l1)
+  await hwacc.addHardwareRecord(tbtc) // A, holding only its own Litecoin add, adds a testnet one
+  await landed()
+  const l1b = await onDisk()
+  check("L1b ...and the other way round: A's next add, from a copy without B's account, keeps it", l1b === 'btc + btc-testnet + ltc', l1b)
+
+  const bRemoves = await hwB.removeHardwareRecord(ltc.id) // B, which never read A's testnet add, removes the Litecoin account
+  await landed()
+  const l2 = await onDisk()
+  check("L2 a removal in B keeps the account A added since B read the list", l2 === 'btc + btc-testnet' && ids(bRemoves) === 'btc + btc-testnet', l2)
+  await hwacc.removeHardwareRecord(tbtc.id) // A, whose copy still lists the Litecoin account, removes the testnet one
+  const l2b = await onDisk()
+  check("L2b ...and a removal in A doesn't put back the account B removed (A's copy still had it)", l2b === 'btc', l2b)
+
+  // hearing of the other window's change
+  await secB.refreshSecure('hwaccounts') // B up to date
+  let heardB = 0
+  const offB = hwB.onHardwareRecordsChange(() => heardB++)
+  await secB.refreshSecure('hwaccounts')
+  const quiet = heardB
+  await hwacc.addHardwareRecord(ltc)
+  await sec.securePersisted('hwaccounts')
+  await secB.refreshSecure('hwaccounts') // as B's storage event does
+  check("L3 window B is told when a re-read brings in A's list, and then reads it; a re-read that brings nothing new tells nothing",
+    quiet === 0 && heardB === 1 && ids(hwB.loadHardwareRecords()) === 'btc + ltc', `${quiet} then ${heardB}; B reads ${ids(hwB.loadHardwareRecords())}`)
+  let heardA = 0
+  const offA = hwacc.onHardwareRecordsChange(() => heardA++)
+  await hwacc.removeHardwareRecord(ltc.id)
+  check("L3b ...and a window's own change tells it nothing (its caller has the list)", heardA === 0)
+  offA()
+  offB()
+
+  // a change started just before a lock writes nothing
+  await sec.securePersisted('hwaccounts')
+  const late = hwacc.addHardwareRecord(tbtc)
+  sec.lockSecureStore()
+  const lateResult = await late
+  const l4 = await onDisk()
+  check('L4 an add started just before the wallet locked writes nothing and says so (null)', lateResult === null && l4 === 'btc', `${lateResult === null ? 'null' : ids(lateResult)}; storage ${l4}`)
+  await sec.unlockSecureStore(MN)
+
+  // App builds no list of its own any more
+  const { readFileSync } = await import('node:fs')
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
+  // a callback's text, up to the next one
+  const fn = (name) => {
+    const head = `const ${name} = useCallback`
+    const start = app.indexOf(head)
+    return start < 0 ? '' : app.slice(start, app.indexOf('useCallback', start + head.length))
+  }
+  check('L5 App writes the Ledger list only through the fresh-read changes (no saveHardwareRecords, no list built from its own copy), and takes up a list another window stored',
+    !/saveHardwareRecords/.test(app) && !/\[\.\.\.hwRecordsRef\.current|hwRecordsRef\.current\.filter\(/.test(app) &&
+      /void addHardwareRecord\(rec\)\.then/.test(fn('handleHardwareAdded')) && /void removeHardwareRecord\(id\)\.then/.test(fn('handleHardwareRemove')) &&
+      /onHardwareRecordsChange\(\(\) => applyHwRecords\(loadHardwareRecords\(\)\)\)/.test(app))
+
+  // After one write storage refused (quota full), a window never read the
+  // list again: a re-read kept its own copy of a name with no merge, so it
+  // never heard of a Ledger account another window added or removed, and
+  // its next add or removal that landed erased that window's change, and a
+  // record a later build had stored (review of round 2, 2026-12-16,
+  // r2rev-windows-2). It now re-reads and puts its own unsaved changes back
+  // on top (mergeHardwareRecords, through setSecureMerge), as the double-pay
+  // ledger and the contact book do.
+  // Another device's Bitcoin account gives A something new to add once
+  // storage has room again; `later` is a record of a later build, on a
+  // network this build doesn't know.
+  const other = await importLedgerAccount('btc', src(emu('btc', OTHER)))
+  const later = {
+    v: 2, id: 'ledger:newnet:00112233aabbccdd', chain: 'newnet', device: 'ledger', app: 'newapp', accountPath: "m/84'/7'/0'",
+    xpub: 'a later build\'s key', masterFingerprint: null, verifiedAddress: 'nw1qlater', label: 'On a newer network', addedAt: 13,
+  }
+  const label = new Map([[ltc.id, 'ltc'], [btc.id, 'btc'], [tbtc.id, 'tbtc'], [other.id, 'other'], [later.id, 'later']])
+  const named = (list) => (Array.isArray(list) ? list.map((r) => label.get(r?.id) ?? json(r)).sort().join(' + ') || 'none' : json(list))
+  // everything storage holds, read by the third window
+  const rawDisk = async () => {
+    await landed()
+    await secC.refreshSecure('hwaccounts')
+    return secC.secureGet('hwaccounts')
+  }
+  /** storage holds `list`, and windows A and B have read it */
+  const start = async (list) => {
+    sec.clearSecureStore()
+    await sec.unlockSecureStore(MN)
+    saveHardwareRecords(list)
+    await landed()
+    secB.lockSecureStore()
+    await secB.unlockSecureStore(MN)
+  }
+  const realSet = globalThis.localStorage.setItem
+  /** `act` in window A with the browser refusing every write, until A's refused write has settled */
+  const refusing = async (act) => {
+    globalThis.localStorage.setItem = () => {
+      throw new Error('QuotaExceededError')
+    }
+    try {
+      const out = await act()
+      return { out, stored: await sec.securePersisted('hwaccounts') }
+    } finally {
+      globalThis.localStorage.setItem = realSet
+    }
+  }
+
+  await start([ltc])
+  const aAdds = await refusing(() => hwacc.addHardwareRecord(btc)) // A adds a Bitcoin account; storage is full
+  // meanwhile B, whose writes land, adds a testnet account and removes the
+  // Litecoin one, and a later build's window stores a record of its own
+  await hwB.addHardwareRecord(tbtc)
+  await hwB.removeHardwareRecord(ltc.id)
+  await secB.securePersisted('hwaccounts')
+  secB.secureSet('hwaccounts', [...secB.secureGet('hwaccounts'), later])
+  await secB.securePersisted('hwaccounts')
+  let toldA = 0
+  const offTold = hwacc.onHardwareRecordsChange(() => toldA++)
+  await sec.refreshSecure('hwaccounts') // as A's storage event does
+  offTold()
+  const l6 = named(hwacc.loadHardwareRecords())
+  check("L6 after an add storage refused, window A still hears of the list B stored meanwhile, and reads it with its own unsaved add on top: B's testnet account in, the Litecoin account B removed out (A used to keep its own copy for good)",
+    aAdds.stored === false && named(aAdds.out) === 'btc + ltc' && toldA === 1 && l6 === 'btc + tbtc', `${toldA} told; A reads ${l6}`)
+  const aAddsAgain = await hwacc.addHardwareRecord(other) // storage has room again: A adds another device's account
+  const l6b = await rawDisk()
+  check("L6b ...and A's next add that lands keeps B's add and B's removal, A's own unsaved add and new one, and the later build's record as it stored it (never loaded here): it used to write its own copy over them",
+    named(l6b) === 'btc + later + other + tbtc' && json(l6b.find((r) => r.id === later.id)) === json(later) &&
+      named(hwC.loadHardwareRecords()) === 'btc + other + tbtc' && named(aAddsAgain) === 'btc + other + tbtc',
+    named(l6b))
+
+  // the same account added in both windows: one id (the chain, and the key
+  // the device gave for that chain's account path) is one account, and the
+  // copy storage holds stands for it
+  await start([btc])
+  await refusing(() => hwacc.addHardwareRecord({ ...tbtc, label: 'Testnet (A)' }))
+  await hwB.addHardwareRecord({ ...tbtc, label: 'Testnet (B)' })
+  await hwB.addHardwareRecord(ltc)
+  await secB.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts')
+  const heldOnce = hwacc.loadHardwareRecords().filter((r) => r.id === tbtc.id)
+  await hwacc.addHardwareRecord(other)
+  const l6c = await rawDisk()
+  // where storage holds a later build's copy under that id, the record this build reads stands in its place
+  const overLater = hwacc.mergeHardwareRecords?.([btc], [btc, tbtc], [{ ...tbtc, v: 2 }, btc])
+  check("L6c an account added in both windows (one id) is held and stored once, as storage has it (B's copy), beside B's other add; over a later build's copy of it, A's readable record stands in its place",
+    heldOnce.length === 1 && heldOnce[0].label === 'Testnet (B)' && named(l6c) === 'btc + ltc + other + tbtc' &&
+      l6c.filter((r) => r.id === tbtc.id).length === 1 && l6c.find((r) => r.id === tbtc.id)?.label === 'Testnet (B)' &&
+      json(overLater) === json([tbtc, btc]),
+    `${heldOnce.length} held, ${heldOnce[0]?.label}; storage ${named(l6c)}`)
+
+  // ...and then removed in the other window (verification of
+  // r2rev-windows-2, 2026-12-16): A held its own copy, which differed from
+  // the stored one by its import time alone, and read that as a change of
+  // its own for good, so B's removal came back with A's next change, in
+  // both windows
+  await start([btc])
+  await refusing(() => hwacc.addHardwareRecord({ ...ltc, addedAt: 2000 }))
+  await hwB.addHardwareRecord({ ...ltc, addedAt: 3000 }) // B's user adds the same account, and storage takes it
+  await secB.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts') // A's storage event
+  const asStored = hwacc.loadHardwareRecords().find((r) => r.id === ltc.id)?.addedAt
+  await hwB.removeHardwareRecord(ltc.id) // then B's user removes it
+  await secB.securePersisted('hwaccounts')
+  let toldL6c2 = 0
+  const offL6c2 = hwacc.onHardwareRecordsChange(() => toldL6c2++)
+  await sec.refreshSecure('hwaccounts')
+  offL6c2()
+  const l6c2A = named(hwacc.loadHardwareRecords())
+  await hwacc.addHardwareRecord(tbtc) // storage has room again: A's next change lands
+  const l6c2 = named(await rawDisk())
+  await secB.refreshSecure('hwaccounts')
+  check("L6c2 ...and once storage holds that account, A holds the stored copy: when B's user then removes it, A is told and drops it, and A's next change that lands doesn't put it back (it came back in both windows)",
+    asStored === 3000 && toldL6c2 === 1 && l6c2A === 'btc' && l6c2 === 'btc + tbtc' && named(hwB.loadHardwareRecords()) === 'btc + tbtc',
+    `A held ${asStored}; ${toldL6c2} told; A reads ${l6c2A}; storage ${l6c2}`)
+
+  // ...and one A's user removed and added again, both writes refused,
+  // which B's user then removed (final verification of the repair of
+  // r2rev-windows-2, 2026-12-17): A's copy differed from the one A last saw
+  // there by its import time alone, which read as a change of A's, and B's
+  // removal came back with A's next change that landed, in both windows.
+  // Removed and added again, it is the same account (the id is the chain and
+  // the key the device gave), so no change of A's: B's removal, which
+  // landed after A's two changes (A reads storage before each), stands.
+  await start([btc, ltc])
+  const l6hRefused = await refusing(async () => {
+    await hwacc.removeHardwareRecord(ltc.id)
+    return hwacc.addHardwareRecord({ ...ltc, addedAt: 5000 })
+  })
+  await hwB.removeHardwareRecord(ltc.id)
+  await secB.securePersisted('hwaccounts')
+  let toldL6h = 0
+  const offL6h = hwacc.onHardwareRecordsChange(() => toldL6h++)
+  await sec.refreshSecure('hwaccounts')
+  offL6h()
+  const l6hA = named(hwacc.loadHardwareRecords())
+  await hwacc.addHardwareRecord(other) // storage has room again: A's next change lands
+  const l6h = named(await rawDisk())
+  await secB.refreshSecure('hwaccounts')
+  check("L6h an account A's user removed and added again, both writes refused, is no change of A's: when B's user then removes it, A is told and drops it, and A's next change that lands doesn't put it back (it came back in both windows)",
+    l6hRefused.stored === false && named(l6hRefused.out) === 'btc + ltc' && toldL6h === 1 && l6hA === 'btc' && l6h === 'btc + other' &&
+      named(hwB.loadHardwareRecords()) === 'btc + other',
+    `${toldL6h} told; A reads ${l6hA}; storage ${l6h}`)
+  // ...while one A's user adds after A has read B's removal is an add of A's
+  await start([btc, ltc])
+  await refusing(() => hwacc.removeHardwareRecord(ltc.id))
+  await hwB.removeHardwareRecord(ltc.id)
+  await secB.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts')
+  await refusing(() => hwacc.addHardwareRecord({ ...ltc, addedAt: 6000 }))
+  await hwacc.addHardwareRecord(other) // storage has room again
+  const l6h2 = await rawDisk()
+  check("L6h2 ...while an account A's user adds again once A has read B's removal is an add of A's: A's next change that lands stores it, as A added it",
+    named(l6h2) === 'btc + ltc + other' && l6h2.find((r) => r.id === ltc.id)?.addedAt === 6000, named(l6h2))
+
+  // ...and an account A's user added over a later build's copy of it, which
+  // A read but couldn't load, its write refused: when that build's window
+  // then removes it, the removal came after A's add (A reads storage
+  // before each change) and stands; A's add came back over it, in every
+  // window (verification of 74c24af, 2026-12-17). Where that build's window
+  // rewrites its copy instead, A's record stands in its place, as a record
+  // this build can load does over any later build's copy (L6c, L6c3).
+  await start([{ ...ltc, v: 2 }, btc])
+  const l6h3Refused = await refusing(() => hwacc.addHardwareRecord(ltc))
+  secB.secureSet('hwaccounts', [btc]) // the later build's window removes its Litecoin account, and storage takes it
+  await secB.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts')
+  const l6h3A = named(hwacc.loadHardwareRecords())
+  await hwacc.addHardwareRecord(other) // storage has room again
+  const l6h3 = named(await rawDisk())
+  await start([{ ...ltc, v: 2 }, btc])
+  await refusing(() => hwacc.addHardwareRecord(ltc))
+  secB.secureSet('hwaccounts', [{ ...ltc, v: 2, note: 'rewritten by a later build' }, btc])
+  await secB.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts')
+  await hwacc.addHardwareRecord(other)
+  const l6h3b = await rawDisk()
+  check("L6h3 an account A's user added over a later build's copy of it, its write refused, stays removed once that build's window removes it, in A and through A's next change that lands (it came back); rewritten there instead, A's record stands in its place, as over any later build's copy (L6c)",
+    l6h3Refused.stored === false && l6h3A === 'btc' && l6h3 === 'btc + other' && named(l6h3b) === 'btc + ltc + other' && json(l6h3b.find((r) => r.id === ltc.id)) === json(ltc),
+    `A reads ${l6h3A}; storage ${l6h3}, then ${named(l6h3b)}`)
+  // ...while an account A's user removed and added again, no change of A's,
+  // leaves a later build's copy written there since as it is
+  await start([btc, ltc])
+  await refusing(async () => {
+    await hwacc.removeHardwareRecord(ltc.id)
+    await hwacc.addHardwareRecord({ ...ltc, addedAt: 7000 })
+  })
+  const laterLtc = { ...ltc, v: 2, note: "a later build's copy" }
+  secB.secureSet('hwaccounts', [btc, laterLtc]) // a later build's window rewrites the account in its own form
+  await secB.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts')
+  await hwacc.addHardwareRecord(other) // storage has room again
+  const l6h4 = await rawDisk()
+  check("L6h4 ...and a later build's copy written since stands as stored over an account A's user removed and added again (no change of A's), through A's next change that lands",
+    named(l6h4) === 'btc + ltc + other' && json(l6h4.find((r) => r.id === ltc.id)) === json(laterLtc), named(l6h4))
+
+  // an account A's user adds where storage holds a later build's copy of
+  // it, which A read but can't load: A's record is a change of A's own
+  // (the copy A last saw is that later build's), and stands in that copy's
+  // place when B changes another account
+  await start([{ ...ltc, v: 2 }, btc])
+  await refusing(() => hwacc.addHardwareRecord(ltc))
+  await hwB.addHardwareRecord(tbtc)
+  await secB.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts')
+  const l6c3A = named(hwacc.loadHardwareRecords())
+  await hwacc.addHardwareRecord(other) // storage has room again
+  const l6c3 = await rawDisk()
+  check("L6c3 an account A's user added over a later build's copy of it that A had read (and couldn't load) is a change of A's against that copy: it stays in the copy's place when B adds another account, A goes on loading it, and A's next change that lands stores it beside B's",
+    l6c3A === 'btc + ltc + tbtc' && named(l6c3) === 'btc + ltc + other + tbtc' && l6c3.filter((r) => r.id === ltc.id).length === 1 &&
+      l6c3.find((r) => r.id === ltc.id)?.v === 1,
+    `A reads ${l6c3A}; storage ${named(l6c3)}`)
+
+  // a removal storage refused, and the other window's change to that account
+  await start([ltc, btc, tbtc])
+  await refusing(async () => {
+    await hwacc.removeHardwareRecord(ltc.id)
+    await hwacc.removeHardwareRecord(tbtc.id)
+  })
+  await hwB.addHardwareRecord({ ...ltc, label: 'Litecoin, renamed' }) // B changes the Litecoin account meanwhile
+  await secB.securePersisted('hwaccounts')
+  await hwacc.addHardwareRecord(other)
+  const l6d = await rawDisk()
+  check("L6d A's removals storage refused still go when its next change lands, except where B changed the account meanwhile: B's change stands",
+    named(l6d) === 'btc + ltc + other' && l6d.find((r) => r.id === ltc.id)?.label === 'Litecoin, renamed', named(l6d))
+
+  // a list this build can't read, and input it can't make sense of
+  await start([btc])
+  await refusing(() => hwacc.addHardwareRecord(ltc))
+  const newer = { v: 2, accounts: [{ id: btc.id, of: "a later build's list" }] }
+  secB.secureSet('hwaccounts', newer)
+  await secB.securePersisted('hwaccounts')
+  let rereadThrew = null
+  try {
+    await sec.refreshSecure('hwaccounts')
+  } catch (e) {
+    rereadThrew = e
+  }
+  const heldNewer = sec.secureGet('hwaccounts')
+  const odd = [undefined, null, 7, 'x', {}, [], [null, 7, 'x', [], {}], [{ id: 7 }, { id: 'ledger:x:1' }, { id: 'ledger:x:1', v: 3 }], [later], newer]
+  let mergeThrew = null
+  for (const b of odd) for (const m of odd) for (const f of odd) {
+    try {
+      hwacc.mergeHardwareRecords(b, m, f)
+    } catch (e) {
+      mergeThrew = e
+    }
+  }
+  for (const [b, m, f] of [[[btc], [btc, btc, { ...btc, verifiedAddress: 'bc1qforged' }], [{ ...btc, verifiedAddress: 'bc1qforged' }, btc]], [odd[6], [btc], odd[7]], [[btc], 'x', [btc, later]]]) {
+    try {
+      hwacc.mergeHardwareRecords(b, m, f)
+    } catch (e) {
+      mergeThrew = e
+    }
+  }
+  check("L6e a list in a shape this build can't read (a later build's) stays exactly as storage holds it in a window whose add storage refused, which then loads no account from it; and the merge never throws, whatever the three copies hold",
+    rereadThrew === null && json(heldNewer) === json(newer) && hwacc.loadHardwareRecords().length === 0 && mergeThrew === null,
+    `${rereadThrew ?? mergeThrew ?? ''} A holds ${json(heldNewer)}`)
+  // ...and once a window of this build stores a list over it, A takes that
+  // list up: were it to hold on to its copy of the later build's list, it
+  // would never hear of B's account, and its next add that landed would
+  // drop it
+  await secB.refreshSecure('hwaccounts')
+  await hwB.addHardwareRecord(btc) // B, which reads the later build's list as none, adds a Bitcoin account: a list again
+  await secB.securePersisted('hwaccounts')
+  await sec.refreshSecure('hwaccounts')
+  const l6fA = named(hwacc.loadHardwareRecords())
+  await hwacc.addHardwareRecord(other) // storage has room again: A adds another device's account
+  const l6f = named(await rawDisk())
+  check("L6f ...and once window B, of this build, stores a list over that one, A (whose unsaved add went with the list it couldn't read) takes B's list up, and its next add that lands keeps B's account",
+    l6fA === 'btc' && l6f === 'btc + other', `A reads ${l6fA}; storage ${l6f}`)
+
+  // one account stored twice under its id, a later build's copy and one
+  // this build reads, in either order (a later build may keep both)
+  const twice = []
+  for (const order of [[{ ...ltc, v: 2 }, ltc], [ltc, { ...ltc, v: 2 }]]) {
+    await start([btc])
+    await refusing(() => hwacc.addHardwareRecord(tbtc))
+    secB.secureSet('hwaccounts', [...order, btc])
+    await secB.securePersisted('hwaccounts')
+    await sec.refreshSecure('hwaccounts')
+    const held = sec.secureGet('hwaccounts')
+    twice.push(`${named(hwacc.loadHardwareRecords())}, held v${held.filter((r) => r?.id === ltc.id).map((r) => r.v).join(' v')}`)
+  }
+  check("L6g one account stored twice under its id, a later build's copy and a record this build reads, in either order: a window whose add storage refused holds the one it reads, once, and loads it beside its own add (holding the later build's copy instead, it would lose the account, and its next write would drop it from storage)",
+    twice.every((t) => t === 'btc + ltc + tbtc, held v1'), twice.join('; '))
+  sec.clearSecureStore()
+  secB.lockSecureStore()
+  secC.lockSecureStore()
 }
 
 console.log(`\n${failures === 0 ? 'ALL HARDWARE CHECKS PASSED' : `${failures} CHECK(S) FAILED`}`)

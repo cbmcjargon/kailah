@@ -1,7 +1,8 @@
 // Kailah Wallet marketing site: the wallet's own checks, for the demo (rob/).
-// The lookalike check and the TRON decoder follow src/lib/lookalike.ts and
-// src/lib/tron.ts line for line, and a Dogecoin coin's ID is rawtxcache.ts's
-// double SHA-256; every refusal carries the wallet's own message. The `why`
+// The Solana and 0x address rules, the lookalike check and the TRON decoder
+// follow src/lib/addrcheck.ts, src/lib/lookalike.ts and src/lib/tron.ts line
+// for line, and a Dogecoin coin's ID is rawtxcache.ts's double SHA-256; every
+// refusal carries the wallet's own message. The `why`
 // notes are the page's own and change no verdict. scripts/check-sitedemo.mjs
 // runs all of it beside the real modules on every change and fails on any
 // difference. The rest (encoders, made-up addresses, the staged attacks)
@@ -244,6 +245,94 @@
       out.push({ address, relation: 'other' })
     }
     return out
+  }
+
+  // ------------------------------------------------------------ Keccak-256
+  // Ethereum's hash (Keccak's own padding, not SHA-3's), for the checksum a
+  // mixed-case 0x address carries (EIP-55).
+  const KECCAK_ROT = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
+  const KECCAK_RC = [
+    0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
+    0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
+    0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
+    0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
+    0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
+    0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
+  ]
+  const MASK64 = (1n << 64n) - 1n
+  const rotl64 = (x, n) => (n === 0 ? x : ((x << BigInt(n)) | (x >> BigInt(64 - n))) & MASK64)
+  function keccakF(A) {
+    for (let round = 0; round < 24; round++) {
+      const C = [0, 1, 2, 3, 4].map((x) => A[x] ^ A[x + 5] ^ A[x + 10] ^ A[x + 15] ^ A[x + 20])
+      for (let x = 0; x < 5; x++) {
+        const D = C[(x + 4) % 5] ^ rotl64(C[(x + 1) % 5], 1)
+        for (let y = 0; y < 25; y += 5) A[x + y] ^= D
+      }
+      const B = new Array(25)
+      for (let x = 0; x < 5; x++) {
+        for (let y = 0; y < 5; y++) B[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(A[x + 5 * y], KECCAK_ROT[x + 5 * y])
+      }
+      for (let x = 0; x < 5; x++) {
+        for (let y = 0; y < 5; y++) A[x + 5 * y] = B[x + 5 * y] ^ (~B[((x + 1) % 5) + 5 * y] & MASK64 & B[((x + 2) % 5) + 5 * y])
+      }
+      A[0] ^= KECCAK_RC[round]
+    }
+  }
+  function keccak256(msg) {
+    const RATE = 136
+    const A = new Array(25).fill(0n)
+    const padded = new Uint8Array(Math.ceil((msg.length + 1) / RATE) * RATE)
+    padded.set(msg)
+    padded[msg.length] ^= 0x01
+    padded[padded.length - 1] ^= 0x80
+    for (let off = 0; off < padded.length; off += RATE) {
+      for (let i = 0; i < RATE / 8; i++) {
+        let lane = 0n
+        for (let b = 7; b >= 0; b--) lane = (lane << 8n) | BigInt(padded[off + i * 8 + b])
+        A[i] ^= lane
+      }
+      keccakF(A)
+    }
+    const out = new Uint8Array(32)
+    for (let i = 0; i < 4; i++) for (let b = 0; b < 8; b++) out[i * 8 + b] = Number((A[i] >> BigInt(8 * b)) & 0xffn)
+    return out
+  }
+
+  // ---------------------------------------------- addrcheck.ts, line for line
+  // The Solana and 0x rules a send form tests an address by before anything
+  // else: no lookalike check and no "who is this" line for one that isn't an
+  // address on the network, and Continue stays off.
+  const EVM_SHAPE = /^0x[a-fA-F0-9]{40}$/
+  /** this wallet's bech32 shapes, in one case throughout */
+  const BECH32 = /^(?:(?:bc|tb|ltc)1[02-9ac-hj-np-z]+|(?:BC|TB|LTC)1[02-9AC-HJ-NP-Z]+)$/
+
+  function evmChecksum(address) {
+    const hexPart = address.slice(2).toLowerCase()
+    const hash = keccak256(utf8(hexPart))
+    let out = '0x'
+    for (let i = 0; i < 40; i++) {
+      const nibble = (hash[i >> 1] >> (i % 2 === 0 ? 4 : 0)) & 0x0f
+      out += nibble >= 8 ? hexPart[i].toUpperCase() : hexPart[i]
+    }
+    return out
+  }
+  function isEvmAddress(address) {
+    if (!EVM_SHAPE.test(address)) return false
+    // all-lowercase and all-uppercase carry no checksum; mixed case must be right
+    const hexPart = address.slice(2)
+    const mixed = /[a-f]/.test(hexPart) && /[A-F]/.test(hexPart)
+    return mixed ? evmChecksum(address) === address : true
+  }
+  function isSolAddress(address) {
+    // a Litecoin address in capitals is often valid base58 of 32 bytes too
+    if (BECH32.test(address)) return false
+    const bytes = b58decode(address)
+    return bytes !== null && bytes.length === 32
+  }
+  /** isAddressOn for the demo's two networks ('sol' and 'evm'), `address` already trimmed */
+  function isAddressOn(net, address) {
+    if (typeof address !== 'string' || address === '' || address.length > 120) return false
+    return net === 'evm' ? isEvmAddress(address) : isSolAddress(address)
   }
 
   // ------------------------------------------------ tron.ts, line for line
@@ -690,6 +779,8 @@
     b58decode,
     b58checkEncode,
     madeUp,
+    keccak256,
+    address: { isAddressOn, isSolAddress, isEvmAddress },
     lookalike: { SOL_FORMAT, TRON_FORMAT, EVM_FORMAT, findLookalike, findKnown, knownAddresses, fakeOf },
     tron: {
       UNEXPECTED,

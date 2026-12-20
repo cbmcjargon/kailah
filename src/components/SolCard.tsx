@@ -130,18 +130,26 @@ export default function SolCard({
       )}
 
       <div className="chain-address">
+        {/* a practice key's address is valid on the real network too, and real
+            coins sent to it show nowhere in this wallet (audit 2026-12-16) */}
+        {!chain.mainnet && <span className="chain-address-label text-tertiary">Practice address</span>}
         <span className="mono text-secondary" title={address}>
           {shortAddress(address)}
         </span>
-        <CopyButton text={address} label={`Copy ${chain.name} address`} />
+        <CopyButton
+          text={address}
+          label={chain.mainnet ? `Copy ${chain.name} address` : 'Copy practice address (test coins only)'}
+        />
       </div>
 
       {balance !== null && (
         <button type="button" className="stake-row" onClick={onStake}>
           <span>
             {stakedTotal > 0n ? (
+              // the stakes this wallet made: another wallet's for the same
+              // phrase aren't read (audit 2026-12-16, r2money2-4)
               <>
-                <span className="tnum">{formatSol(stakedTotal)}</span> SOL staked
+                <span className="tnum">{formatSol(stakedTotal)}</span> SOL staked in Kailah
               </>
             ) : (
               'Stake SOL'

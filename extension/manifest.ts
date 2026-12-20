@@ -166,8 +166,16 @@ export function assertPrivilegeSurface(manifest: Manifest): void {
     if (!ALLOWED_PERMISSIONS.includes(p)) throw new Error(`manifest: permission "${p}" is not allowed`)
   }
   const name = manifest.name
-  if (typeof name !== 'string' || name.length > 75 || !name.startsWith('Kailah Wallet')) {
-    throw new Error('manifest: name must start with "Kailah Wallet" and be at most 75 characters (Chrome Web Store limit)')
+  if (typeof name !== 'string' || name.length > 75) {
+    throw new Error('manifest: name must be a string of at most 75 characters (Chrome Web Store limit)')
+  }
+  // This project's own rule, not the store's: an official build is called
+  // Kailah Wallet. A fork under another name changes this line with the name
+  // (TRADEMARK.md), and scripts/check-netprefs.mjs I9 with them.
+  if (!name.startsWith('Kailah Wallet')) {
+    throw new Error(
+      'manifest: name must start with "Kailah Wallet", this project\'s own rule for its official builds (TRADEMARK.md). A fork under another name changes this check in extension/manifest.ts.',
+    )
   }
   const coinWord = /\b(Bitcoin|Dogecoin|Litecoin|Ethereum|Base|Arbitrum|BNB|Solana|TRON|USDC|USDT|BTC|DOGE|LTC|ETH|SOL|TRX)\b/
   if (coinWord.test(name)) {

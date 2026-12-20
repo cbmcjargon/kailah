@@ -118,10 +118,16 @@ export default function TronCard({
       )}
 
       <div className="chain-address">
+        {/* a practice key's address is valid on the real network too, and real
+            coins sent to it show nowhere in this wallet (audit 2026-12-16) */}
+        {!chain.mainnet && <span className="chain-address-label text-tertiary">Practice address</span>}
         <span className="mono text-secondary" title={address}>
           {shortAddress(address)}
         </span>
-        <CopyButton text={address} label={`Copy ${chain.name} address`} />
+        <CopyButton
+          text={address}
+          label={chain.mainnet ? `Copy ${chain.name} address` : 'Copy practice address (test coins only)'}
+        />
       </div>
 
       {balance !== null && (
