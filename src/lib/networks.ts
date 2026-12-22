@@ -9,7 +9,8 @@ import type { ChainConfig, ChainId, NetMode } from './types'
 // was verified live from the wallet origin (2026-07-20). BTC mainnet (three
 // mempool instances) and Dogecoin have a genuine second provider; BTC
 // mainnet and testnet4 (blockstream.info) and Litecoin (Bitcore, BlockCypher)
-// have backup-only ones too. Scanning is
+// have backup-only ones too, and Dogecoin a source of raw transactions alone
+// (SoChain, behind BlockCypher). Scanning is
 // per-address gap-limit (see scanner.ts), which works uniformly on every one
 // of these esplora/blockcypher/bitcore backends.
 
@@ -112,8 +113,16 @@ export const CHAINS: Record<ChainId, ChainConfig> = {
       // A second, independent service (2026-10-27): BlockCypher's hourly
       // budget is shared with Litecoin's backup, and when it ran out Dogecoin
       // went dark. Bitcore has no raw-tx endpoint; the funding txs Dogecoin
-      // signs with still come from BlockCypher, cached (rawtxcache.ts).
+      // signs with come from BlockCypher, kept on the device (rawtxcache.ts).
       { name: 'bitcore', kind: 'bitcore', base: 'https://api.bitcore.io/api/DOGE/mainnet' },
+      // Raw transactions alone, behind BlockCypher (2.9.1): SoChain, keyless
+      // at 2,500 lookups a day per IP. Its transaction answer names every
+      // field of the bytes, which are rebuilt and used only if they hash to
+      // the txid (sochain.ts has what was measured). Asked only once
+      // BlockCypher has failed a funding tx or is cooling down, never for
+      // anything else: a spent BlockCypher allowance stopped every Dogecoin
+      // send and swap (2026-12-17).
+      { name: 'sochain', kind: 'sochain', base: 'https://sochain.com/api/v3', backupOnly: true, budgetLimited: true },
     ],
     explorerTx: (t) => `https://dogechain.info/tx/${t}`,
     explorerAddr: (a) => `https://dogechain.info/address/${a}`,

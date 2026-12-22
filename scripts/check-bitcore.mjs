@@ -18,7 +18,8 @@
 //      coins being spent or conflicting are never offered, and a list that
 //      could be cut short or names another address is refused;
 //   D. Dogecoin's legacy funding txs come from the other provider, are kept
-//      only when they hash to their txid, cost one request per session, and
+//      only when they hash to their txid, cost one request each (I: per
+//      device, not per session), and
 //      the other provider's outage never reads as Bitcore's;
 //   E. txSeen, broadcast (a rejection is final, never retried elsewhere),
 //      fees (0.00001 LTC/kB is exactly 1 per vbyte), and a 429;
@@ -28,7 +29,18 @@
 //      minute);
 //   H. one transaction Bitcore can't describe is left out of the history,
 //      not the address's whole history; a rate limit or an outage still
-//      fails the call.
+//      fails the call;
+//   J. SoChain serves Dogecoin's funding transactions when BlockCypher can't
+//      (2.9.1): the bytes rebuilt from its answer, kept only if they hash to
+//      the txid, every lie refused; asked only behind BlockCypher, for raw
+//      transactions alone, with its 429 final;
+//   I. funding transactions are kept on the device, encrypted, across
+//      reloads (kailah.sec.rawtxs): hashed again when read back, written only
+//      by the scan that asked under its own unlock (through Bitcore and
+//      SoChain too) and never while locked, bounded with no eviction (one new
+//      coin, one fetch), room made only by a complete scan's prune (never of
+//      another window's new coin or another chain's), and two windows keep
+//      each other's, refused writes and prunes included.
 const { readFileSync } = await import('node:fs')
 const { BitcoreProvider, bitcoreBalance, bitcoreTxInfo } = await import('../src/lib/bitcore.ts')
 const { BlockcypherProvider } = await import('../src/lib/blockcypher.ts')
@@ -109,8 +121,9 @@ console.log('--- A. provider lists, CSP, privacy policy ---')
 {
   const d = DOGE.providers
   const l = LTC.providers
-  check('A1 Dogecoin: BlockCypher then Bitcore, both regular',
-    d.map((p) => p.name).join() === 'blockcypher,bitcore' && d.every((p) => p.backupOnly !== true) && d[1].kind === 'bitcore' && d[1].base === BC_DOGE)
+  check('A1 Dogecoin: BlockCypher then Bitcore, both regular, then SoChain for raw transactions alone, a backup with a budget (2.9.1)',
+    d.map((p) => p.name).join() === 'blockcypher,bitcore,sochain' && d.slice(0, 2).every((p) => p.backupOnly !== true) && d[1].kind === 'bitcore' && d[1].base === BC_DOGE &&
+      d[2].kind === 'sochain' && d[2].base === 'https://sochain.com/api/v3' && d[2].backupOnly === true && d[2].budgetLimited === true)
   check('A2 Litecoin: litecoinspace, then Bitcore and BlockCypher as backups, in that order',
     l.map((p) => p.name).join() === 'litecoinspace.org,bitcore,blockcypher' && l.map((p) => p.backupOnly === true).join() === 'false,true,true' && l[1].base === BC_LTC)
   const csp = (file, re) => new Set(readFileSync(file, 'utf8').match(re)[1].trim().split(/\s+/))
@@ -407,6 +420,450 @@ console.log('--- H. one transaction Bitcore can\'t describe (bug audit 2026-10-2
   check('H3 a rate limit still fails the call, for the failover client to pause and retry', h3?.rateLimited === true)
   reset({ [BC_DOGE]: answering((id) => (id === tx(2) ? text('boom', 500) : null)) })
   check('H4 and so does a server error', (await rejects(() => doge().getAddressTxs(D))) !== null)
+}
+
+console.log('--- I. funding transactions kept on the device, encrypted (2.9.1) ---')
+// A coin's funding transaction was asked for once per SESSION: every unlock,
+// and in the extension every opening of its window, asked BlockCypher for
+// every coin's again, on an allowance of about 100 requests an hour; when it
+// ran out, Dogecoin sends and swaps stopped (2026-12-17). The bytes are named
+// by their own hash, so a copy verified once is the transaction for good: it
+// is kept on the device now, encrypted like the other caches
+// (kailah.sec.rawtxs). A page here is a fresh copy of the modules over the
+// same storage (second-window.mjs), as a reload or another window is.
+{
+  process.setMaxListeners(40) // each page copy cleans up after itself on exit
+  const disk = new Map()
+  globalThis.localStorage = {
+    getItem: (k) => (disk.has(k) ? disk.get(k) : null),
+    setItem: (k, v) => void disk.set(k, String(v)),
+    removeItem: (k) => void disk.delete(k),
+    key: (i) => [...disk.keys()][i] ?? null,
+    get length() {
+      return disk.size
+    },
+  }
+  const MN = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
+  const OTHER = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
+  const KEY = 'kailah.sec.rawtxs'
+  const { secondWindow } = await import('./second-window.mjs')
+  const raw = await import('../src/lib/rawtxcache.ts')
+  const MODS = ['src/lib/securestore.ts', 'src/lib/rawtxcache.ts', 'src/lib/bitcore.ts', 'src/lib/blockcypher.ts', 'src/lib/api.ts', 'src/lib/sochain.ts']
+  /** a fresh page of the wallet, unlocked with `mn` (null: locked) */
+  const page = async (mn = MN) => {
+    const W = await secondWindow(MODS)
+    W['src/lib/bitcore.ts'].BitcoreProvider.requestGapMs = 0
+    if (mn !== null) await W['src/lib/securestore.ts'].unlockSecureStore(mn)
+    W['src/lib/sochain.ts'].SochainProvider.requestGapMs = 0
+    return { sec: W['src/lib/securestore.ts'], raw: W['src/lib/rawtxcache.ts'], Bitcore: W['src/lib/bitcore.ts'].BitcoreProvider, Blockcypher: W['src/lib/blockcypher.ts'].BlockcypherProvider, api: W['src/lib/api.ts'] }
+  }
+  const spec = DOGE.providers.find((p) => p.kind === 'bitcore')
+  const unspentFund = [coin(D, { mintTxid: FUND, mintIndex: 0, mintHeight: 6116929, value: 214674000000 })]
+  const source = () => {
+    const c = { asked: 0 }
+    c.fn = async () => {
+      c.asked++
+      return F.dogeRawHex.hex
+    }
+    return c
+  }
+  /** a made-up "transaction": any bytes are the transaction their hash names */
+  const fake = (size = 250) => {
+    const b = new Uint8Array(size)
+    crypto.getRandomValues(b)
+    const hex = Buffer.from(b).toString('hex')
+    return { id: raw.txidOfRawHex(hex), hex }
+  }
+  const has = (W, t) => W.raw.cachedRawTx(t.id) === t.hex
+  const keep = (W, list) => {
+    const s = W.sec.storeSession()
+    for (const t of list) W.raw.rememberRawTx(t.id, t.hex, { session: s, chain: 'doge' })
+    return W.raw.rawTxWritesSettled()
+  }
+  /** what storage holds, by a page that writes nothing */
+  const stored = async (mn = MN) => {
+    const W = await page(mn)
+    const v = W.sec.secureGet('rawtxs')
+    return Array.isArray(v?.t) ? v.t : []
+  }
+
+  hosts = { [BC_DOGE]: () => json(unspentFund) }
+  const p1 = await page()
+  const c1 = source()
+  const u1 = await new p1.Bitcore(spec, DOGE, c1.fn).getAddressUtxos(D, p1.sec.storeSession())
+  await p1.raw.rawTxWritesSettled()
+  const p2 = await page() // a reload, or the extension's window opened again
+  const c2 = source()
+  const u2 = await new p2.Bitcore(spec, DOGE, c2.fn).getAddressUtxos(D, p2.sec.storeSession())
+  check('I1 a coin\'s funding transaction is asked for once per device: after a reload the scan serves it from the device, with no request (every unlock asked for it again)',
+    c1.asked === 1 && u1[0].rawTxHex === F.dogeRawHex.hex && c2.asked === 0 && u2[0].rawTxHex === F.dogeRawHex.hex, `${c1.asked} then ${c2.asked}`)
+  // asked with no session (not a scan's read), it keeps nothing on the device
+  const p2b = await page()
+  disk.delete(KEY)
+  await new p2b.Bitcore(spec, DOGE, source().fn).getAddressUtxos(D)
+  await p2b.raw.rawTxWritesSettled()
+  const noSession = disk.has(KEY)
+  const p2c = await page() // a fresh page puts it back for I2 (memory empty, so it is read and kept again)
+  await new p2c.Bitcore(spec, DOGE, source().fn).getAddressUtxos(D, p2c.sec.storeSession())
+  await p2c.raw.rawTxWritesSettled()
+  const blob = disk.get(KEY) ?? ''
+  check('I1b a read no scan asked for (no session given) keeps the bytes in memory only: a provider never takes the unlock itself',
+    noSession === false && p2b.raw.cachedRawTx(FUND) === F.dogeRawHex.hex)
+  check('I2 ...kept encrypted: storage holds ciphertext, with neither the txid nor the bytes in the clear',
+    blob.length > 0 && !blob.includes(FUND) && !blob.includes(F.dogeRawHex.hex.slice(0, 40)) && !blob.includes(F.dogeRawHex.hex.slice(-40)))
+
+  // a stored copy whose bytes aren't that transaction (damaged, or written by something else)
+  const forged = F.dogeRawHex.hex.slice(0, -2) + (F.dogeRawHex.hex.endsWith('00') ? '01' : '00')
+  const p3 = await page()
+  p3.sec.secureSet('rawtxs', { v: 1, t: [[FUND, forged, 'doge']] })
+  await p3.sec.securePersisted('rawtxs')
+  const p4 = await page()
+  const c4 = source()
+  const served = p4.raw.cachedRawTx(FUND)
+  const u4 = await new p4.Bitcore(spec, DOGE, c4.fn).getAddressUtxos(D, p4.sec.storeSession())
+  await p4.raw.rawTxWritesSettled()
+  const after = await stored()
+  check('I3 bytes read back from the device are hashed again: a stored copy that isn\'t the transaction is never served, the true one is asked for, and it replaces the bad copy on the device',
+    served === undefined && c4.asked === 1 && u4[0].rawTxHex === F.dogeRawHex.hex && after.length === 1 && after[0][1] === F.dogeRawHex.hex, `${c4.asked} asked; device holds ${after.map((e) => (e[1] === forged ? 'the bad copy' : 'the true one')).join(', ')}`)
+
+  // a read still under way when the wallet is erased and another one opened
+  disk.clear()
+  const p5 = await page()
+  let release
+  const gate = new Promise((r) => (release = r))
+  const slow = new p5.Bitcore(spec, DOGE, async () => {
+    await gate
+    return F.dogeRawHex.hex
+  })
+  const reading = slow.getAddressUtxos(D, p5.sec.storeSession())
+  await new Promise((r) => setTimeout(r, 20))
+  p5.sec.clearSecureStore()
+  await p5.sec.unlockSecureStore(OTHER)
+  release()
+  const u5 = await reading
+  await p5.raw.rawTxWritesSettled()
+  check('I4 only the unlock that asked for a transaction keeps it on the device: one that arrives after an erase and another wallet\'s unlock stays out of that wallet\'s store (in memory for the page only)',
+    u5[0].rawTxHex === F.dogeRawHex.hex && !disk.has(KEY) && p5.sec.secureGet('rawtxs') === undefined && (await page(OTHER)).raw.cachedRawTx(FUND) === undefined)
+
+  // ...through the real wiring: BlockCypher out, Bitcore lists the coin and
+  // borrows its bytes from SoChain (review of 2.9.1: SoChain's getRawTxHex took
+  // the session when it was called, and wrote the erased wallet's coin into
+  // the next wallet's store)
+  disk.clear()
+  const SO_BASE = 'https://sochain.com/api/v3'
+  const SA = JSON.parse(readFileSync('scripts/fixtures/sochain-answers.json', 'utf8'))
+  let releaseList
+  const listGate = new Promise((r) => (releaseList = r))
+  hosts = {
+    [CY_DOGE]: refuse,
+    [BC_DOGE]: async (path) => {
+      if (path === '/block/tip') return json({ height: 6503110 })
+      if (path.startsWith(`/address/${D}?unspent=true`)) {
+        await listGate
+        return json(unspentFund)
+      }
+      return text('no', 404)
+    },
+    [SO_BASE]: (path) => (path === `/transaction/DOGE/${FUND}` ? json(SA.dogeFund.body) : json(SA.notFound.body, 404)),
+  }
+  const pw = await page()
+  const wired = pw.api.createFailoverClient(pw.api.buildProviders(DOGE))
+  const wiredRead = wired.getAddressUtxos(D, pw.sec.storeSession())
+  await new Promise((r) => setTimeout(r, 50))
+  pw.sec.clearSecureStore()
+  await pw.sec.unlockSecureStore(OTHER)
+  releaseList()
+  const wu = await wiredRead
+  await pw.raw.rawTxWritesSettled()
+  check('I4b ...and through the real wiring too: a coin of the erased wallet whose bytes Bitcore borrowed from SoChain after another wallet\'s unlock is in memory only, never in that wallet\'s store',
+    wu[0]?.rawTxHex === F.dogeRawHex.hex && !disk.has(KEY) && pw.sec.secureGet('rawtxs') === undefined, `${disk.has(KEY) ? 'written into the next wallet\'s store' : 'kept out'}`)
+  hosts = { [BC_DOGE]: () => json(unspentFund) }
+
+  disk.clear()
+  const p6 = await page(null)
+  const c6 = source()
+  await new p6.Bitcore(spec, DOGE, c6.fn).getAddressUtxos(D, p6.sec.storeSession())
+  await p6.raw.rawTxWritesSettled()
+  check('I5 a locked store keeps nothing: no blob, and nothing in its memory for the next unlock to write', c6.asked === 1 && !disk.has(KEY) && p6.sec.secureGet('rawtxs') === undefined)
+
+  // BlockCypher reading the coins itself
+  disk.clear()
+  hosts = {
+    [CY_DOGE]: (path) =>
+      path.startsWith(`/addrs/${D}?unspentOnly`)
+        ? json({ txrefs: [{ tx_hash: FUND, tx_output_n: 0, value: 214674000000 }] })
+        : path.startsWith(`/txs/${FUND}?includeHex`)
+          ? json({ hash: FUND, hex: F.dogeRawHex.hex })
+          : text('{"error":"unexpected"}', 500),
+  }
+  log.length = 0
+  const p7 = await page()
+  await new p7.Blockcypher(DOGE.providers[0], DOGE).getAddressUtxos(D, p7.sec.storeSession())
+  await p7.raw.rawTxWritesSettled()
+  const before = calls(CY_DOGE).length
+  log.length = 0
+  const p8 = await page()
+  const u8 = await new p8.Blockcypher(DOGE.providers[0], DOGE).getAddressUtxos(D, p8.sec.storeSession())
+  check('I6 so do the coins BlockCypher lists itself: after a reload it is asked for the coin list alone',
+    before === 2 && calls(CY_DOGE).length === 1 && u8[0].rawTxHex === F.dogeRawHex.hex, `${before} requests, then ${calls(CY_DOGE).length}`)
+
+  // the bounds
+  disk.clear()
+  const many = Array.from({ length: raw.RAWTX_KEEP + 5 }, () => fake(250))
+  await keep(await page(), many)
+  const n1 = await stored()
+  const blobLen = (disk.get(KEY) ?? '').length
+  check(`I7 at most ${raw.RAWTX_KEEP} transactions on the device; past that, a new one stays in memory for the page, pushing nothing out`,
+    n1.length === raw.RAWTX_KEEP && many.slice(0, raw.RAWTX_KEEP).every((t, i) => n1[i]?.[0] === t.id) && blobLen < 300_000, `${n1.length} kept, ${blobLen} characters stored`)
+  // a wallet whose coins need more than fits: the missing ones read first, as
+  // a scan can, each landing on the device before the next is read (a scan
+  // waits on the network between them)
+  let fetched = 0
+  for (let round = 0; round < 2; round++) {
+    const W = await page()
+    const s = W.sec.storeSession()
+    for (const t of [...many.slice(raw.RAWTX_KEEP), ...many.slice(0, raw.RAWTX_KEEP)]) {
+      if (W.raw.cachedRawTx(t.id) === t.hex) continue
+      fetched++
+      W.raw.rememberRawTx(t.id, t.hex, { session: s, chain: 'doge' })
+      await W.raw.rawTxWritesSettled()
+    }
+  }
+  check('I7b ...and a wallet needing more than fits fetches only what doesn\'t fit, the same each time: a new one never pushes out one the wallet still uses (an eviction would push out the next coin it reads, and miss every time)',
+    fetched === 10, `${fetched} fetched over two reloads, for 5 that don't fit`)
+
+  // the reviewer's case (review of 2.9.1): a full device copy that hasn't
+  // changed in weeks, and one new coin, read before the others. Making room
+  // by age pushed out the coins the scan read next, one after another: 191
+  // fetches for one new coin.
+  disk.clear()
+  const full = Array.from({ length: raw.RAWTX_KEEP }, () => fake(250))
+  await keep(await page(), full)
+  const newcomer = fake(250)
+  let refetched = 0
+  {
+    const W = await page()
+    const s = W.sec.storeSession()
+    for (const t of [...full.slice(0, 10), newcomer, ...full.slice(10)]) {
+      if (W.raw.cachedRawTx(t.id) === t.hex) continue
+      refetched++
+      W.raw.rememberRawTx(t.id, t.hex, { session: s, chain: 'doge' })
+      await W.raw.rawTxWritesSettled()
+    }
+  }
+  check('I7c a full device copy and one new coin: one fetch, for the new coin, whatever the order the scan reads them in (making room by age cost 191)',
+    refetched === 1, `${refetched} fetched`)
+
+  // room is made by a complete scan's list of coins
+  disk.clear()
+  const [spentA, heldB, heldC] = [fake(), fake(), fake()]
+  const ltcOld = fake()
+  const pa = await page()
+  await keep(pa, [spentA, heldB, heldC])
+  pa.raw.rememberRawTx(ltcOld.id, ltcOld.hex, { session: pa.sec.storeSession(), chain: 'ltc' })
+  await pa.raw.rawTxWritesSettled()
+  const pb = await page()
+  const pc = await page() // another window, which keeps a new coin's transaction while pb's scan runs
+  const prune = pb.raw.rawTxPruner('doge', pb.sec.storeSession()) // pb's scan begins
+  const meanwhile = fake()
+  await keep(pc, [meanwhile])
+  prune([heldB.id, heldC.id.toUpperCase()]) // pb's scan ends: its coins need B and C
+  await pb.raw.rawTxWritesSettled()
+  const left = new Set((await stored()).map((e) => e[0]))
+  check('I10 a complete scan lets go of the transactions no coin needs any more (a spent coin\'s); those its coins need stay, so does one kept since the scan began (another window\'s new coin), and so does another chain\'s',
+    !left.has(spentA.id) && left.has(heldB.id) && left.has(heldC.id) && left.has(meanwhile.id) && left.has(ltcOld.id),
+    [['spent', spentA], ['held', heldB], ['held', heldC], ['kept meanwhile', meanwhile], ['ltc', ltcOld]].map(([w, t]) => `${w} ${left.has(t.id) ? 'kept' : 'gone'}`).join(', '))
+  const pd = await page()
+  const latePrune = pd.raw.rawTxPruner('doge', pd.sec.storeSession()) // it saw heldB at its start
+  pd.sec.clearSecureStore()
+  await pd.sec.unlockSecureStore(OTHER)
+  await keep(pd, [heldB]) // the next wallet holds the same transaction (both were paid by it)
+  const nextWallet = (await stored(OTHER)).map((e) => e[0])
+  latePrune([]) // the erased wallet's scan ends: none of its coins needs heldB
+  await pd.raw.rawTxWritesSettled()
+  const after10b = (await stored(OTHER)).map((e) => e[0])
+  check('I10b a scan that ends after an erase and another wallet\'s unlock lets go of nothing in that wallet\'s store, not even a transaction both wallets hold',
+    nextWallet.join() === heldB.id && after10b.join() === heldB.id, `${after10b.length} left`)
+
+  disk.clear()
+  const p10 = await page()
+  const big = fake(raw.RAWTX_KEEP_ONE_HEX / 2 + 1)
+  await keep(p10, [big])
+  const bigKept = (await stored()).some((e) => e[0] === big.id)
+  const sizable = Array.from({ length: 21 }, () => fake(raw.RAWTX_KEEP_ONE_HEX / 2 - 100))
+  await keep(p10, sizable)
+  const n3 = await stored()
+  const total = n3.reduce((n, e) => n + e[1].length, 0)
+  check(`I7d nothing over ${raw.RAWTX_KEEP_ONE_HEX} characters goes to the device (it stays in memory for the page), and the device copy holds at most ${raw.RAWTX_KEEP_HEX} in all`,
+    has(p10, big) && !bigKept && total <= raw.RAWTX_KEEP_HEX && n3.length === Math.floor(raw.RAWTX_KEEP_HEX / sizable[0].hex.length), `${bigKept ? 'the big one stored; ' : ''}${n3.length} kept, ${total} characters`)
+
+  // two windows
+  disk.clear()
+  const wa = await page()
+  const wb = await page()
+  const [t1, t2, t3] = [fake(), fake(), fake()]
+  const realSet = globalThis.localStorage.setItem
+  globalThis.localStorage.setItem = () => {
+    throw new Error('QuotaExceededError')
+  }
+  await keep(wa, [t1])
+  const refused = (await wa.sec.securePersisted('rawtxs')) === false
+  globalThis.localStorage.setItem = realSet
+  await keep(wb, [t2])
+  await wa.sec.refreshSecure('rawtxs') // A hears of B's write
+  const aHas = has(wa, t2)
+  await keep(wa, [t3])
+  const wc = await page()
+  check('I8 a window whose write storage refused (quota full) still takes in what another window kept, and its next write that lands keeps both windows\' transactions',
+    refused && aHas && has(wc, t1) && has(wc, t2) && has(wc, t3), `refused ${refused}; A read B's: ${aHas}; on disk: ${[t1, t2, t3].map((t) => has(wc, t)).join(', ')}`)
+
+  // a prune storage refused: it still applies once storage takes writes again, and spares what the other window kept
+  disk.clear()
+  const wg = await page()
+  const wh = await page()
+  const [gone, stays, theirs] = [fake(), fake(), fake()]
+  await keep(wg, [gone, stays])
+  await wh.sec.refreshSecure('rawtxs')
+  const pruneRefused = wg.raw.rawTxPruner('doge', wg.sec.storeSession())
+  globalThis.localStorage.setItem = () => {
+    throw new Error('QuotaExceededError')
+  }
+  pruneRefused([stays.id])
+  await wg.raw.rawTxWritesSettled()
+  const pruneStored = await wg.sec.securePersisted('rawtxs')
+  globalThis.localStorage.setItem = realSet
+  await keep(wh, [theirs])
+  await wg.sec.refreshSecure('rawtxs')
+  await keep(wg, [fake()]) // wg's next write, which lands
+  const wi = await page()
+  check('I8b a prune storage refused is put back on top of what another window kept meanwhile: the spent coin\'s transaction goes, the other window\'s new one stays',
+    pruneStored === false && !has(wi, gone) && has(wi, stays) && has(wi, theirs), `on disk: gone ${has(wi, gone)}, stays ${has(wi, stays)}, theirs ${has(wi, theirs)}`)
+
+  disk.clear()
+  const wd = await page()
+  const we = await page() // open before wd writes, and never told of it
+  const [t4, t5] = [fake(), fake()]
+  await keep(wd, [t4])
+  await keep(we, [t5])
+  const wf = await page()
+  check('I9 two windows keeping transactions one after the other: each write is made on a fresh read of storage, so neither erases the other\'s',
+    has(wf, t4) && has(wf, t5))
+  disk.clear()
+}
+
+console.log('--- J. SoChain: Dogecoin\'s funding transactions when BlockCypher can\'t (2.9.1) ---')
+// When BlockCypher's keyless allowance was spent, Bitcore still listed the
+// coins but nothing served their funding transactions, and every Dogecoin
+// send and swap stopped (2026-12-17). SoChain's transaction answer names
+// every field of the bytes; they are rebuilt and kept only if they hash to
+// the txid. Real answers recorded 2026-12-17 and 2026-12-18, one of them
+// still in the mempool (scripts/fixtures/sochain-answers.json).
+{
+  const { SochainProvider, sochainTxBytes } = await import('../src/lib/sochain.ts')
+  const { bytesToHex } = await import('@noble/hashes/utils')
+  const S = JSON.parse(readFileSync('scripts/fixtures/sochain-answers.json', 'utf8'))
+  const SO = 'https://sochain.com/api/v3'
+  SochainProvider.requestGapMs = 0
+  const spec = DOGE.providers.find((p) => p.kind === 'sochain')
+  const rebuilt = (body) => bytesToHex(sochainTxBytes(body))
+  const kinds = ['dogeFund', 'coinbase', 'manyInputs', 'fiveOutputs', 'unconfirmed']
+  check('J1 every recorded answer rebuilds to bytes that hash to its txid (a coinbase, 1 to 11 inputs, 1 to 5 outputs, and one still in the mempool when recorded: no block, no confirmations), and the test address\'s funding transaction to BlockCypher\'s very bytes',
+    kinds.every((k) => txidOfRawHex(rebuilt(S[k].body)) === S[k].txid) && rebuilt(S.dogeFund.body) === F.dogeRawHex.hex &&
+      S.unconfirmed.body.data.confirmations === 0 && S.unconfirmed.body.data.block_height === null,
+    kinds.map((k) => `${S[k].body.data.inputs_n} in, ${S[k].body.data.outputs_n} out`).join('; '))
+
+  // the provider, on a fake network
+  const serving = (body, status = 200) => (path) => (path === `/transaction/DOGE/${FUND}` ? json(body, status) : json(S.notFound.body, 404))
+  reset({ [SO]: serving(S.dogeFund.body) })
+  const p = new SochainProvider(spec, DOGE)
+  const got = await p.getRawTxHex(FUND)
+  const asked = calls(SO).length
+  const again = await p.getRawTxHex(FUND)
+  check('J2 it asks /transaction/DOGE/<txid>, keeps the rebuilt bytes (rawtxcache.ts), and serves them again with no request',
+    got === F.dogeRawHex.hex && again === got && asked === 1 && calls(SO).length === 1 && calls(SO)[0].path === `/transaction/DOGE/${FUND}` && cachedRawTx(FUND) === got)
+  const lies = {
+    'an amount ten times the coin': (b) => (b.data.outputs[0].value = '21467.40000000'),
+    'another payee': (b) => (b.data.outputs[0].script.hex = b.data.outputs[1].script.hex),
+    'a changed signature': (b) => (b.data.inputs[0].scriptSig.hex = '00' + b.data.inputs[0].scriptSig.hex.slice(2)),
+    'inputs in another order': (b) => ([b.data.inputs[0].index, b.data.inputs[1].index] = [1, 0]),
+    'an input left out': (b) => b.data.inputs.pop(),
+    'an output left out, counted out too': (b) => (b.data.outputs.pop(), (b.data.outputs_n -= 1)),
+    'an amount as a float': (b) => (b.data.outputs[0].value = 2146.74),
+    'an amount without its 8 decimals': (b) => (b.data.outputs[0].value = '2146.74'),
+    'a lock time that isn\'t one': (b) => (b.data.locktime = -1),
+    'no scripts': (b) => delete b.data.inputs[0].scriptSig,
+    'a failed answer': (b) => (b.status = 'fail'),
+  }
+  const refused = []
+  for (const [what, lie] of Object.entries(lies)) {
+    const body = structuredClone(S.dogeFund.body)
+    lie(body)
+    reset({ [SO]: serving(body) })
+    const e = await rejects(() => new SochainProvider(spec, DOGE).getRawTxHex(FUND))
+    if (e === null || cachedRawTx(FUND) !== undefined || NET_WORDS.test(e.message)) refused.push(`${what}: ${e === null ? 'ACCEPTED' : 'kept or read as an outage'}`)
+  }
+  check(`J3 an answer that isn't the transaction is refused and nothing is kept: ${Object.keys(lies).join(', ')}`, refused.length === 0, refused.join('; '))
+  reset({ [SO]: () => json(S.notFound.body, 404) })
+  const nf = await rejects(() => new SochainProvider(spec, DOGE).getRawTxHex(FUND))
+  reset({ [SO]: () => json({ status: 'fail', data: { error_message: 'Too many requests' } }, 429) })
+  const rl = await rejects(() => new SochainProvider(spec, DOGE).getRawTxHex(FUND))
+  check('J3b a transaction it doesn\'t know is an explicit not-found, and its 429 is marked as a rate limit, each from one request',
+    nf?.notFound === true && rl?.rateLimited === true && calls(SO).length === 1)
+  check('J3c it serves raw transactions alone: asked anything else it refuses without a request, and it is a backup with a budget',
+    (await rejects(() => p.getAddressUtxos(D)))?.message === 'sochain serves raw transactions only' && (await rejects(() => p.broadcast('00'))) !== null &&
+      p.rawOnly === true && p.backupOnly === true && p.budgetLimited === true && calls(SO).length === 1)
+
+  // behind BlockCypher, through the failover client
+  const SECOND = S.manyInputs.txid
+  const twoCoins = [coin(D, { mintTxid: FUND, mintIndex: 0, mintHeight: 6116929, value: 214674000000 }), coin(D, { mintTxid: SECOND, mintIndex: 1, mintHeight: 6503100, value: 5000000000 })]
+  const soServes = (path) => (path === `/transaction/DOGE/${FUND}` ? json(S.dogeFund.body) : path === `/transaction/DOGE/${SECOND}` ? json(S.manyInputs.body) : json(S.notFound.body, 404))
+  const bitcoreLists = (path) => (path === '/block/tip' ? json({ height: 6503110 }) : path.startsWith(`/address/${D}`) ? json(twoCoins) : text('no', 404))
+  reset({ [CY_DOGE]: refuse, [BC_DOGE]: bitcoreLists, [SO]: soServes })
+  let c = createFailoverClient(buildProviders(DOGE))
+  const us = await c.getAddressUtxos(D)
+  await new Promise((r) => setTimeout(r, 700)) // BlockCypher's probe waits in its own 500 ms queue
+  const cyRaw = calls(CY_DOGE).filter((r) => r.path.startsWith('/txs/'))
+  check('J4 BlockCypher out of its allowance (a CORS-less 429): Bitcore lists the coins and each carries the funding transaction SoChain served, verified',
+    us.length === 2 && us.find((u) => u.txid === FUND)?.rawTxHex === F.dogeRawHex.hex && txidOfRawHex(us.find((u) => u.txid === SECOND)?.rawTxHex ?? '00') === SECOND && calls(SO).length === 2,
+    `${us.length} coins; SoChain asked ${calls(SO).length} times`)
+  check('J4b ...BlockCypher was asked for one of them, then left to cool down: not once per coin (they used to be tried in a plain loop)',
+    cyRaw.length === 1, `${cyRaw.length} raw requests to BlockCypher`)
+  check('J4c ...and SoChain was asked for nothing else: no tip at start-up, no coins, no history', calls(SO).every((r) => r.path.startsWith('/transaction/DOGE/')))
+
+  reset({
+    [CY_DOGE]: (path) =>
+      path === '' ? json({ height: 6503110 }) : path.startsWith(`/addrs/${D}?unspentOnly`) ? json({ txrefs: [{ tx_hash: FUND, tx_output_n: 0, value: 214674000000 }] }) : path.startsWith(`/txs/${FUND}?includeHex`) ? json({ hash: FUND, hex: F.dogeRawHex.hex }) : text('{"error":"no"}', 500),
+    [BC_DOGE]: bitcoreLists,
+    [SO]: soServes,
+  })
+  c = createFailoverClient(buildProviders(DOGE))
+  const fromCy = await c.getAddressUtxos(D)
+  check('J5 with BlockCypher answering, SoChain is never asked', fromCy[0]?.rawTxHex === F.dogeRawHex.hex && c.activeProvider() === 'blockcypher' && calls(SO).length === 0)
+  reset({ [CY_DOGE]: (path) => (path.startsWith(`/txs/${FUND}?includeHex`) ? json({ hash: FUND, hex: F.dogeRawHex.hex }) : path === '' ? refuse() : text('{"error":"no"}', 500)), [BC_DOGE]: bitcoreLists, [SO]: soServes })
+  c = createFailoverClient(buildProviders(DOGE))
+  const viaBitcore = await rejects(async () => (soServes.got = await c.getAddressUtxos(D)))
+  check('J5b ...nor while Bitcore lists the coins and BlockCypher still serves their bytes: SoChain only for the one BlockCypher fails',
+    viaBitcore === null && calls(SO).map((r) => r.path).join() === `/transaction/DOGE/${SECOND}` && soServes.got.every((u) => u.rawTxHex !== undefined))
+
+  reset({ [CY_DOGE]: refuse, [BC_DOGE]: refuse, [SO]: soServes })
+  c = createFailoverClient(buildProviders(DOGE))
+  const down = await rejects(() => c.getAddressStats(D))
+  const pushed = await rejects(() => c.broadcast('0100'))
+  check('J6 with BlockCypher and Bitcore both down, a lookup and a broadcast fail in their own words and SoChain gets neither',
+    /Couldn't reach the network data service/.test(down?.message ?? '') && /could not reach any provider/.test(pushed?.message ?? '') && calls(SO).length === 0,
+    `${down?.message?.slice(0, 50)} | ${pushed?.message?.slice(0, 50)}`)
+  const viaClient = await c.getRawTxHex(FUND)
+  check('J7 the client\'s own raw-transaction lookup (Speed up, Ledger signing) reaches SoChain too, and that doesn\'t make the chain read as running on a backup',
+    viaClient === F.dogeRawHex.hex && calls(SO).length === 1 && c.onBackup() === false)
+
+  reset({ [CY_DOGE]: refuse, [BC_DOGE]: bitcoreLists, [SO]: () => json({ status: 'fail', data: { error_message: 'daily limit' } }, 429) })
+  c = createFailoverClient(buildProviders(DOGE))
+  const spent = await rejects(() => c.getAddressUtxos(D))
+  const soAsked = calls(SO).length
+  const stats = await rejects(async () => (soServes.stats = await c.getAddressStats(D)))
+  check('J8 SoChain\'s own 429 (its day spent) is final: asked once, no retry, and the coins read as unavailable, never as Bitcore\'s outage (balances still come from Bitcore)',
+    spent !== null && soAsked === 1 && stats === null && soServes.stats?.txCount > 0 && c.activeProvider() === 'bitcore', `${soAsked} asked; ${spent?.message?.slice(0, 60)}`)
+  SochainProvider.requestGapMs = 250
 }
 
 console.log(failures === 0 ? '\nAll Bitcore checks passed.' : `\n${failures} CHECK(S) FAILED.`)

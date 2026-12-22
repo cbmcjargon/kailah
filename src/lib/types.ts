@@ -93,7 +93,8 @@ export interface ChainConfig {
 /** One backend for a chain. `kind` selects the ProviderApi implementation. */
 export interface ProviderSpec {
   name: string
-  kind: 'esplora' | 'blockcypher' | 'bitcore'
+  /** 'sochain': a source of raw transactions alone (ProviderApi.rawOnly; sochain.ts) */
+  kind: 'esplora' | 'blockcypher' | 'bitcore' | 'sochain'
   base: string
   /** esplora only: first /txs page size (mempool.space=50, blockstream=25) */
   pageSize?: number
@@ -326,7 +327,17 @@ export interface AccountState {
 /** Per-address provider surface (every provider implements this). */
 export interface AddressApi {
   getAddressStats(address: string): Promise<{ balance: Balance; txCount: number }>
-  getAddressUtxos(address: string): Promise<Utxo[]>
+  /**
+   * The address's spendable coins; on a chain signed with funding
+   * transactions (Dogecoin), each with its verified bytes. `session` is the
+   * storeSession() of the scan that asks, taken when it began: only then are
+   * the bytes kept on the device, and only while the store is still in that
+   * unlock (rawtxcache.ts). A provider never takes the session itself: a scan
+   * goes on after an erase, and a read it starts after another wallet's unlock
+   * would write the erased wallet's coins into that wallet's store (review of
+   * 2.9.1, 2026-12-18).
+   */
+  getAddressUtxos(address: string, session?: number): Promise<Utxo[]>
   getAddressTxs(address: string): Promise<RawTxInfo[]>
   getRawTxHex(txid: string): Promise<string>
   getTipHeight(): Promise<number>
@@ -388,6 +399,13 @@ export interface ProviderApi extends AddressApi {
    * failover never spends one to dodge the active provider's brief pause.
    */
   budgetLimited?: boolean
+  /**
+   * Serves getRawTxHex alone (SoChain for Dogecoin, sochain.ts): the
+   * FailoverClient asks it for nothing else, and, as a backup, only once the
+   * providers before it have failed that request or are cooling down. Its
+   * answers never make the chain read as running on a backup (onBackup).
+   */
+  rawOnly?: boolean
 }
 
 /** getClient(chain) v2: failover over an ordered ProviderApi list. */
@@ -400,6 +418,15 @@ export interface FailoverClient extends AddressApi {
   activeProvider(): string
   /** the last answer came from a backup (the regular providers are failing); polls slow down */
   onBackup(): boolean
+  /**
+   * Chains whose coins are signed with their funding transactions (Dogecoin):
+   * taken when a scan begins (its storeSession()), and called with the
+   * funding txids of every coin once a complete scan has listed them all, so
+   * the device lets go of the ones no coin needs any more (rawtxcache.ts
+   * rawTxPruner). Absent on other chains. On the client, not imported by the
+   * scanner, which loads with the first chunk (Shell imports it).
+   */
+  rawTxPruner?: (session: number) => (needed: Iterable<string>) => void
 }
 
 export interface BuildTxArgsV2 {

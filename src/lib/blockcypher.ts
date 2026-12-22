@@ -6,7 +6,7 @@
 // second) per IP, shared by every chain it serves — every call here is
 // precious. Requests to the host queue behind ONE 500ms gate shared by all
 // instances, legacy (p2pkh) funding txs' raw hex is fetched at most once each
-// (segwit needs none), and history paging is capped. Callers should cache
+// per device (rawtxcache.ts; segwit needs none), and history paging is capped. Callers should cache
 // aggressively on top of this; Litecoin reaches it only while its primary is
 // failing (ProviderApi.backupOnly).
 //
@@ -232,7 +232,7 @@ export class BlockcypherProvider implements ProviderApi {
     }
   }
 
-  async getAddressUtxos(address: string): Promise<Utxo[]> {
+  async getAddressUtxos(address: string, session?: number): Promise<Utxo[]> {
     const info = await this.getJson<BcAddressUnspent>(
       `/addrs/${encodeURIComponent(address)}?unspentOnly=true&includeScript=true&limit=2000`,
     )
@@ -250,9 +250,10 @@ export class BlockcypherProvider implements ProviderApi {
     }))
 
     // Legacy (p2pkh) signing needs each funding tx's full raw hex. Fetch each
-    // DISTINCT txid once per session (rawtxcache.ts keeps the bytes once they
-    // hash to their txid), through the throttle, to conserve the hourly
-    // budget. Segwit signing only needs the prevout amount (as in esplora.ts).
+    // DISTINCT txid once per device (rawtxcache.ts keeps the bytes once they
+    // hash to their txid, encrypted, across unlocks), through the throttle, to
+    // conserve the hourly budget. Segwit signing only needs the prevout amount
+    // (as in esplora.ts).
     if (this.chain.addressType === 'p2wpkh') return utxos
     for (const txid of [...new Set(utxos.map((u) => u.txid))]) {
       if (cachedRawTx(txid) !== undefined) continue
@@ -260,7 +261,8 @@ export class BlockcypherProvider implements ProviderApi {
       if (!tx.hex) {
         throw new Error(`blockcypher did not return raw hex for tx ${txid}`)
       }
-      if (!rememberRawTx(txid, tx.hex)) {
+      // kept on the device only for a scan that said which unlock it began in (AddressApi)
+      if (!rememberRawTx(txid, tx.hex, session === undefined ? undefined : { session, chain: this.chain.id })) {
         throw new Error(`blockcypher returned bytes that are not tx ${txid}`)
       }
     }
@@ -298,7 +300,9 @@ export class BlockcypherProvider implements ProviderApi {
     if (cached !== undefined) return cached
     const tx = await this.getJson<BcTxHex>(`/txs/${encodeURIComponent(txid)}?includeHex=true`)
     if (!tx.hex) throw new Error(`blockcypher did not return raw hex for tx ${txid}`)
-    // kept only if they hash to the txid (a legacy tx; segwit bytes never do)
+    // kept in memory only if they hash to the txid (a legacy tx; segwit bytes
+    // never do): asked on a scan's behalf (Bitcore's), it can't know which
+    // unlock asked, so the scan keeps them on the device (rawtxcache.ts)
     rememberRawTx(txid, tx.hex)
     return tx.hex
   }

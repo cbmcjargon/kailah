@@ -371,6 +371,14 @@ export async function scanAccount(
     }
   }
 
+  // Dogecoin's coins are signed with their funding transactions, which the
+  // device keeps (rawtxcache.ts): this scan's complete list of coins says
+  // which are still needed. Taken before anything is read, so a transaction
+  // kept meanwhile (another window's new coin) is never let go. The client
+  // offers it (api.ts getClient), only on such a chain: imported here, the
+  // cache would load with the first chunk, which this module is in.
+  const pruneRawTxs = client.rawTxPruner?.(session)
+
   // Tip height: needed for confirmation math. Served from a short-lived cache
   // when fresh; falls back to the last known value if the live call fails, so
   // a busy provider degrades confirmations slightly instead of killing scans.
@@ -472,7 +480,9 @@ export async function scanAccount(
     // together, DOGE (concurrency 1) keeps them serial for the budget.
     const fetchUtxos = async () => {
       try {
-        const us = await client.getAddressUtxos(a.address)
+        // this scan's unlock, not the one a read finds when it starts: a scan
+        // goes on after an erase, and must write nothing into the next wallet's store
+        const us = await client.getAddressUtxos(a.address, session)
         for (const u of us) utxos.push({ ...u, address: a.address, branch: a.branch, index: a.index })
       } catch {
         // A used address whose utxos we couldn't fetch means the spendable set is
@@ -499,6 +509,14 @@ export async function scanAccount(
       await Promise.all([fetchUtxos(), fetchTxs()])
     }
   })
+
+  // Every used address's coins listed: the device lets go of the funding
+  // transactions no coin needs any more. A scan missing any address's coins
+  // or balance lets go of nothing, and neither does one whose account is no
+  // longer the caller's.
+  if (pruneRawTxs !== undefined && !utxosIncomplete && !balanceIncomplete && (opts?.persist?.() ?? true)) {
+    pruneRawTxs(utxos.map((u) => u.txid))
+  }
 
   const rawTxs = [...rawByTxid.values()]
   const ours = new Set<string>(usedAddrs.map((a) => a.address))

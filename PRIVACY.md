@@ -1,6 +1,6 @@
 # Privacy policy
 
-Effective 2026-12-20. Applies to Kailah Wallet: the web app at
+Effective 2026-12-22. Applies to Kailah Wallet: the web app at
 https://kailah-wallet.netlify.app and https://wallet.photoprompting.org, and
 the Kailah Wallet Chrome extension.
 
@@ -23,7 +23,10 @@ Stored in your browser's local storage for this site or extension:
   They are encrypted with a key derived from your recovery phrase. On Solana
   this includes the activity the wallet has already shown you (up to 100
   entries per account), because the network's public servers drop payments
-  from their lists after a few days.
+  from their lists after a few days. On Dogecoin it includes the public
+  transactions your coins came from (up to 200 of them and 100 KB in all,
+  none over 10 KB), which the wallet needs to sign a payment, so each is
+  downloaded once rather than every time the wallet is opened.
 - **A record of the addresses you have sent to,** per network, also
   encrypted. The lookalike-address warning compares new destinations with
   it; it never leaves your device.
@@ -45,9 +48,10 @@ Stored in your browser's local storage for this site or extension:
 
 Erasing the wallet removes all of it, with one exception on the website: an
 erase made in a tab still running version 2.8.2 or earlier, open since
-before an update, leaves the record of your swaps behind, still encrypted.
-Reload such a tab before erasing. Uninstalling the extension deletes its
-storage too.
+before an update, leaves behind, still encrypted, the record of your swaps
+and the copies of the transactions your Dogecoin coins came from. Reload
+such a tab before erasing. Uninstalling the extension deletes its storage
+too.
 
 The wallet asks your browser not to keep the answers it gets about your
 addresses (balances, history, swap routes) in its own cache, which erasing
@@ -68,7 +72,10 @@ which is why the builds are reproducible and the dependencies pinned (see
   They never receive your recovery phrase, private keys or password.
   - **Bitcoin, Litecoin, Dogecoin:** mempool.space, mempool.emzy.de,
     mempool.bitaroo.net, blockstream.info, litecoinspace.org,
-    api.blockcypher.com, api.bitcore.io (BitPay, for Dogecoin and Litecoin).
+    api.blockcypher.com, api.bitcore.io (BitPay, for Dogecoin and Litecoin),
+    sochain.com (Block.io, for Dogecoin: it receives the ids of the
+    transactions your coins came from, and only when BlockCypher can't
+    provide those transactions).
   - **Base, Ethereum, Arbitrum, BNB Chain:** mainnet.base.org,
     sepolia.base.org, base-rpc.publicnode.com, ethereum-rpc.publicnode.com,
     arbitrum-one-rpc.publicnode.com, bsc-rpc.publicnode.com,

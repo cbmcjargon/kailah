@@ -137,7 +137,7 @@ const connect = new Set(/connect-src([^;]*)/.exec(csp)[1].trim().split(/\s+/).fi
   // Every fetch call site is in a module counted above, so a new one can't
   // reach a host this check doesn't know about.
   const walk = (d) => readdirSync(d).flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : /\.tsx?$/.test(f) ? [join(d, f)] : []))
-  const counted = ['src/lib/esplora.ts', 'src/lib/blockcypher.ts', 'src/lib/bitcore.ts', 'src/lib/evm.ts', 'src/lib/sol.ts', 'src/lib/tron.ts', 'src/lib/prices.ts', 'src/lib/solswap.ts', 'src/lib/xswap.ts']
+  const counted = ['src/lib/esplora.ts', 'src/lib/blockcypher.ts', 'src/lib/bitcore.ts', 'src/lib/sochain.ts', 'src/lib/evm.ts', 'src/lib/sol.ts', 'src/lib/tron.ts', 'src/lib/prices.ts', 'src/lib/solswap.ts', 'src/lib/xswap.ts']
   const sites = walk('src').filter((f) => /\bfetch\(/.test(read(f)))
   const stray = sites.filter((f) => !counted.includes(f))
   check('B3 every fetch call in src/ is in a module whose hosts B1 counts', stray.length === 0, stray.join(', ') || sites.length + ' modules')
@@ -454,7 +454,8 @@ console.log('--- E. the health check ---')
   const { TRON_CHAINS, tronAddressToHex } = await import('../src/lib/tron.ts')
   const { XSWAP_SERVERS } = await import('../src/lib/xswapcfg.ts')
   const { servicesFor, classifyAnswer, classifyNoAnswer, preflightProblem, markLagging, markHistory, markNotes, verdictOf, probeService, MIN_HISTORY_HOURS, WALLET_ORIGINS } = await import('./health-probes.mjs')
-  const services = servicesFor({ CHAINS, EVM_CHAINS, SOL_CHAINS, TRON_CHAINS, tronAddressToHex, XSWAP_SERVERS })
+  const { sochainTxid } = await import('../src/lib/sochain.ts')
+  const services = servicesFor({ CHAINS, EVM_CHAINS, SOL_CHAINS, TRON_CHAINS, tronAddressToHex, XSWAP_SERVERS, sochainTxid })
   const probed = new Set(services.map((s) => `https://${s.host}`))
   const unprobed = [...connect].filter((h) => !probed.has(h))
   const extra = [...probed].filter((h) => !connect.has(h))
@@ -1055,6 +1056,45 @@ console.log('--- E. the health check ---')
       /for \(const s of list\) out\.push\(await probe\(s\)\)/.test(runner) && !/browserAccess\(|async function probe\b/.test(runner),
     `${allOk.asked.length} + ${allOk.got.length} a swap server, ${allOkNamed.asked.length} + ${allOkNamed.got.length} with a fee name; BlockCypher ${bcSpent}; ` +
       `${allOk.line.state} | ${downTwice.line.state}: ${downTwice.line.detail} (${downTwice.got.length} permission requests) | ${slowRefused.line.state}: ${slowRefused.line.detail}`)
+  // Dogecoin's raw-transaction source (2.9.1): SoChain's answer is held to the hash, as the wallet holds it
+  const so = services.find((s) => s.host === 'sochain.com')
+  const SO = JSON.parse(read('scripts/fixtures/sochain-answers.json'))
+  const soRaw = so?.calls.find((c) => c.label === 'raw transaction')
+  const lied = structuredClone(SO.dogeFund.body)
+  lied.data.outputs[0].value = '21467.40000000' // ten times the coin
+  const soOk = soRaw && answer(soRaw, JSON.stringify(SO.dogeFund.body))
+  const soLie = soRaw && answer(soRaw, JSON.stringify(lied))
+  const soJunk = soRaw && answer(soRaw, '<html>Just a moment</html>')
+  check('E10 SoChain, Dogecoin\'s source of raw transactions, is asked for a known transaction and passes only when the bytes rebuilt from its answer hash to it: a lie about one amount fails it',
+    so?.role === 'rawtx' && so.backup === true && soRaw?.url === `https://sochain.com/api/v3/transaction/DOGE/${SO.dogeFund.txid}` &&
+      soOk?.state === 'ok' && soLie?.state === 'broken' && /isn't d1e3b968a736/.test(soLie.detail) && soJunk?.state === 'broken',
+    [soOk, soLie, soJunk].map((r) => r && `${r.state}${r.detail ? ` (${r.detail})` : ''}`).join(' | '))
+  const soCtx = {}
+  const tipRead = soRaw?.check(JSON.stringify(SO.dogeFund.body), soCtx)
+  const fundTip = SO.dogeFund.body.data.block_height + SO.dogeFund.body.data.confirmations - 1
+  const soLag = markLagging([
+    { network: 'Dogecoin', chainId: 'doge', role: 'data', name: 'bitcore', state: 'ok', detail: '', ms: 1, height: 6503111 },
+    { network: 'Dogecoin', chainId: 'doge', role: 'rawtx', name: 'sochain', state: 'ok', detail: '', ms: 1, height: 6503080 },
+  ])
+  const alone = verdictOf([
+    { network: 'Dogecoin', chainId: 'doge', role: 'data', name: 'blockcypher', state: 'down', detail: 'x', ms: 1 },
+    { network: 'Dogecoin', chainId: 'doge', role: 'data', name: 'bitcore', state: 'down', detail: 'x', ms: 1 },
+    { network: 'Dogecoin', chainId: 'doge', role: 'rawtx', name: 'sochain', state: 'ok', detail: '', ms: 1 },
+  ])
+  // the services' own records, as utxoProvider and rawTxSource build them, so `rawTx` and `backup` come from the probes
+  const dogeSvc = (name) => services.find((x) => x.chainId === 'doge' && x.name === name)
+  const asResult = (svc, state) => ({ ...svc, calls: undefined, state, detail: state === 'ok' ? '' : 'x', ms: 1 })
+  const soDown = verdictOf([asResult(dogeSvc('blockcypher'), 'ok'), asResult(dogeSvc('bitcore'), 'ok'), asResult(so, 'down')])
+  check('E10b ...asked nothing the wallet doesn\'t ask (its one call; its tip is read from that answer, block plus confirmations), its tip held to the data services\' (31 blocks behind Bitcore is lagging); a job of its own: answering, it doesn\'t hide that nothing lists Dogecoin\'s coins, and down while BlockCypher serves the same transactions, it is a note, not a failure',
+    so?.calls.length === 1 && tipRead === true && soCtx.height === fundTip && soLag[1].state === 'lagging' && /31 blocks behind bitcore/.test(soLag[1].detail) &&
+      alone.exitCode === 1 && alone.fails.some((f) => /Dogecoin: data: nothing answered/.test(f)) &&
+      soDown.exitCode === 0 && soDown.warns.some((w) => /Dogecoin: rawtx: nothing answered; blockcypher serves the same transactions meanwhile/.test(w)),
+    `${soLag[1].state} ${soLag[1].detail}; ${alone.fails.join(' | ')}; ${soDown.warns.join(' | ')}`)
+  const noneServes = verdictOf([asResult(dogeSvc('blockcypher'), 'down'), asResult(dogeSvc('bitcore'), 'ok'), asResult(so, 'down')])
+  check('E10c ...but with BlockCypher down too, nothing serves Dogecoin\'s funding transactions: a failure, never "the regular services cover it" (review of 2.9.1)',
+    dogeSvc('blockcypher')?.rawTx === true && dogeSvc('bitcore')?.rawTx === false && noneServes.exitCode === 1 && noneServes.fails.some((f) => /Dogecoin: rawtx: nothing answered\./.test(f)),
+    `${noneServes.fails.join(' | ')}; ${noneServes.warns.join(' | ')}`)
+
   const pkg = JSON.parse(read('package.json'))
   check('E7 npm run check:health runs it, and it stays out of the offline suite CI runs (it needs the network)',
     /check-health\.mjs/.test(pkg.scripts['check:health']) && !/\bhealth\b/.test(pkg.scripts['check:offline']))

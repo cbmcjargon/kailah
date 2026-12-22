@@ -13,7 +13,11 @@
 //    slowly, and a send says when coins couldn't load; confirmations count
 //    from a tip no lower than the payment's block, and quick polls advance
 //    them; a tip cached ahead of the clock is not fresh (audit 2026-12-16,
-//    r2storage-4).
+//    r2storage-4);
+//  • a complete Dogecoin scan lets go of the funding transactions on the
+//    device that no coin needs any more; an incomplete one, or a segwit
+//    chain's, of none; a scan that goes on after an erase writes nothing
+//    into the next wallet's store (2.9.1).
 const store = new Map()
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -391,6 +395,205 @@ check('tampered blob is rejected (reads empty, no throw)', addrcache.get(acct.xp
     check('S13k ...and a payment first seen in a short scan is announced by the full scan that comes due within ten minutes, once, by its own amount',
       quiet && two.toasts.length === 1 && two.toasts[0] === 25_000n && two.shown.incomplete?.history === false, `toasts ${JSON.stringify(two.toasts.map(String))}`)
   }
+}
+
+// --- Dogecoin's funding transactions on the device (2.9.1) ------------------
+// They are kept on the device (rawtxcache.ts), and room is made only by a
+// complete scan's list of coins: the scan lets go of the transactions no coin
+// needs any more. A scan missing any address's coins lets go of nothing, and a
+// segwit chain's scan never touches them.
+{
+  const raw = await import('../src/lib/rawtxcache.ts')
+  const sec = await import('../src/lib/securestore.ts')
+  const doge = deriveAccount(MNEMONIC, CHAINS.doge)
+  const d0 = doge.address(0, 0).address
+  const fakeTx = () => {
+    const b = new Uint8Array(120)
+    crypto.getRandomValues(b)
+    const hex = Buffer.from(b).toString('hex')
+    return { id: raw.txidOfRawHex(hex), hex }
+  }
+  const [held, spent] = [fakeTx(), fakeTx()]
+  const onDevice = () => {
+    const v = sec.secureGet('rawtxs')
+    return new Set(Array.isArray(v?.t) ? v.t.map((e) => e[0]) : [])
+  }
+  const reset = async () => {
+    sec.secureRemove('rawtxs')
+    raw.clearRawTxCache()
+    for (const t of [held, spent]) raw.rememberRawTx(t.id, t.hex, { session: sec.storeSession(), chain: 'doge' })
+    await raw.rawTxWritesSettled()
+  }
+  let utxosFail = false
+  const { readFileSync } = await import('node:fs')
+  const { getClient } = await import('../src/lib/api.ts')
+  const dogeClient = {
+    // the one the wallet's Dogecoin client offers (api.ts getClient)
+    rawTxPruner: getClient(CHAINS.doge).rawTxPruner,
+    getTipHeight: async () => 6_503_000,
+    getAddressStats: async (x) => (x === d0 ? { balance: { confirmed: 5_000_000_000n, unconfirmed: 0n }, txCount: 1 } : { balance: { confirmed: 0n, unconfirmed: 0n }, txCount: 0 }),
+    getAddressUtxos: async (x) => {
+      if (x !== d0) return []
+      if (utxosFail) throw new Error("Couldn't reach the network data service — it may be busy or rate-limited. Your coins are safe; try again in a few minutes.")
+      return [{ txid: held.id, vout: 0, value: 5_000_000_000n, confirmed: true, rawTxHex: held.hex }]
+    },
+    getAddressTxs: async () => [],
+  }
+  await reset()
+  const before = onDevice()
+  await scanAccount(doge, dogeClient)
+  await raw.rawTxWritesSettled()
+  const after = onDevice()
+  check('S14 a complete Dogecoin scan lets go of the funding transaction no coin needs any more (a spent coin\'s) and keeps the one its coins need',
+    before.has(spent.id) && before.has(held.id) && !after.has(spent.id) && after.has(held.id), `before ${before.size}, after ${[...after].map((t) => (t === held.id ? 'held' : 'other')).join(',')}`)
+
+  await reset()
+  utxosFail = true
+  const partial = await scanAccount(doge, dogeClient)
+  await raw.rawTxWritesSettled()
+  utxosFail = false
+  check('S14b a scan that couldn\'t list an address\'s coins lets go of nothing', partial.incomplete?.utxos === true && onDevice().has(spent.id) && onDevice().has(held.id))
+
+  await reset()
+  await scanAccount(acct, mkClient(honest)) // a Bitcoin scan: segwit, no funding transactions
+  await raw.rawTxWritesSettled()
+  const offered = Object.values(CHAINS).filter((c) => typeof getClient(c).rawTxPruner === 'function').map((c) => c.id)
+  check('S14c only Dogecoin\'s client offers the prune (a segwit chain\'s scan never touches them), and the scanner, which loads with the first chunk, doesn\'t import the cache itself',
+    offered.join() === 'doge' && onDevice().has(spent.id) && onDevice().has(held.id) && !/from '\.\/rawtxcache'/.test(readFileSync('src/lib/scanner.ts', 'utf8')), `offered on ${offered.join(', ')}`)
+
+  // The first chunk is the shell's (main and Shell, which imports the scanner
+  // for clearTipCache): the provider layer and this cache load with App. A
+  // static import of the cache from the scanner put it, and its hashing, in
+  // the first chunk (+9.8 kB, caught by the build's sizes, review of 2.9.1).
+  const { existsSync } = await import('node:fs')
+  const importsOf = (file) => {
+    const src = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+    const dir = file.slice(0, file.lastIndexOf('/'))
+    return [...src.matchAll(/(?:^|\n)\s*(?:import|export)\s+(?!type\s)(?:[\w*${}\s,]+?\s+from\s+)?['"](\.[^'"]+)['"]/g)].map((m) => {
+      const parts = []
+      for (const part of `${dir}/${m[1]}`.split('/')) part === '..' ? parts.pop() : part !== '.' && parts.push(part)
+      const base = parts.join('/')
+      return [`${base}.ts`, `${base}.tsx`, `${base}/index.ts`].find((c) => existsSync(c))
+    }).filter((f) => f !== undefined)
+  }
+  const first = new Set()
+  for (const todo = ['src/main.tsx', 'src/Shell.tsx']; todo.length > 0; ) {
+    const f = todo.pop()
+    if (!first.has(f)) (first.add(f), todo.push(...importsOf(f)))
+  }
+  const later = ['api', 'esplora', 'blockcypher', 'bitcore', 'sochain', 'rawtxcache'].map((n) => `src/lib/${n}.ts`)
+  check('S14d the first chunk (main and Shell, the scanner among them) reaches no provider and not this cache: they load with the unlocked wallet',
+    first.has('src/lib/scanner.ts') && first.size > 20 && later.every((f) => !first.has(f)), later.filter((f) => first.has(f)).join(', ') || `${first.size} modules`)
+  sec.secureRemove('rawtxs')
+}
+
+// --- a scan that goes on after an erase writes nothing into the next wallet (review of 2.9.1) ---
+// Shell's erase doesn't reload the page and nothing cancels a scan under way:
+// its addresses were worked out before the keys were zeroed, so it goes on
+// reading coins. Each read used to take the unlock it found when it started,
+// so a read after another wallet's unlock wrote the erased wallet's funding
+// transaction into that wallet's store. The scan's own unlock travels with
+// every read now (AddressApi.getAddressUtxos). Real modules, a fake network.
+{
+  const { readFileSync } = await import('node:fs')
+  const sec = await import('../src/lib/securestore.ts')
+  const raw = await import('../src/lib/rawtxcache.ts')
+  const { buildProviders, createFailoverClient } = await import('../src/lib/api.ts')
+  const { BitcoreProvider } = await import('../src/lib/bitcore.ts')
+  const { SochainProvider, sochainTxBytes } = await import('../src/lib/sochain.ts')
+  BitcoreProvider.requestGapMs = 0
+  SochainProvider.requestGapMs = 0
+  const OTHER = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
+  const SA = JSON.parse(readFileSync('scripts/fixtures/sochain-answers.json', 'utf8'))
+  const fund = (k) => {
+    const hex = Buffer.from(sochainTxBytes(SA[k].body)).toString('hex')
+    return { id: raw.txidOfRawHex(hex), hex, answer: SA[k].body }
+  }
+  const json = (v, status = 200) => new Response(JSON.stringify(v), { status })
+  const CY = 'https://api.blockcypher.com/v1/doge/main'
+  const BC = 'https://api.bitcore.io/api/DOGE/mainnet'
+  const SO = 'https://sochain.com/api/v3'
+  const realFetch = globalThis.fetch
+  /** wallet A scans; while it reads address 0's history, A is erased and wallet B unlocked */
+  const scanThroughErase = async (blockcypherServes, erase = true) => {
+    sec.lockSecureStore()
+    await sec.unlockSecureStore(MNEMONIC)
+    sec.secureRemove('rawtxs')
+    raw.clearRawTxCache()
+    const acctA = deriveAccount(MNEMONIC, CHAINS.doge)
+    const [a0, a1] = [acctA.address(0, 0).address, acctA.address(0, 1).address]
+    const [f0, f1] = [fund('dogeFund'), fund('fiveOutputs')]
+    const coinOf = new Map([[a0, f0], [a1, f1]])
+    const byId = new Map([[f0.id, f0], [f1.id, f1]])
+    let erased = false
+    const eraseAndUnlockB = async () => {
+      if (erased || !erase) return
+      erased = true
+      sec.clearSecureStore()
+      acctA.zero()
+      await sec.unlockSecureStore(OTHER)
+    }
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.startsWith(CY)) {
+        if (!blockcypherServes) throw new TypeError('Load failed') // its hour spent: a CORS-less 429
+        const p = u.slice(CY.length)
+        let m
+        if (p === '') return json({ height: 6503110 })
+        if ((m = /^\/addrs\/([^/?]+)\/balance$/.exec(p))) {
+          const used = coinOf.has(m[1])
+          return json({ balance: used ? 100000000 : 0, unconfirmed_balance: 0, final_n_tx: used ? 1 : 0 })
+        }
+        if ((m = /^\/addrs\/([^/?]+)\?unspentOnly=true/.exec(p))) {
+          const f = coinOf.get(m[1])
+          return json(f ? { txrefs: [{ tx_hash: f.id, tx_output_n: 0, value: 100000000 }] } : {})
+        }
+        if ((m = /^\/addrs\/([^/?]+)\/full\?/.exec(p))) {
+          if (m[1] === a0) await eraseAndUnlockB()
+          return json({ txs: [], hasMore: false })
+        }
+        if ((m = /^\/txs\/([0-9a-f]{64})\?includeHex=true$/.exec(p))) return byId.has(m[1]) ? json({ hash: m[1], hex: byId.get(m[1]).hex }) : json({ error: 'no' }, 404)
+        return json({ error: 'unexpected' }, 500)
+      }
+      if (u.startsWith(SO)) {
+        const m = /\/transaction\/DOGE\/([0-9a-f]{64})$/.exec(u)
+        return m && byId.has(m[1]) ? json(byId.get(m[1]).answer) : json({ status: 'fail' }, 404)
+      }
+      if (u.startsWith(BC)) {
+        const p = u.slice(BC.length)
+        if (p === '/block/tip') return json({ height: 6503110 })
+        const m = /^\/address\/([^?]+)\?(.*)$/.exec(p)
+        if (!m) return new Response('not found', { status: 404 })
+        const f = coinOf.get(m[1])
+        if (m[2] === 'limit=100') {
+          if (m[1] === a0) await eraseAndUnlockB()
+          return json([])
+        }
+        return json(f ? [{ mintTxid: f.id, mintIndex: 0, mintHeight: 6116929, spentTxid: '', spentHeight: -2, address: m[1], value: 100000000 }] : [])
+      }
+      throw new Error(`unexpected ${u}`)
+    }
+    try {
+      const scanned = await scanAccount(acctA, createFailoverClient(buildProviders(CHAINS.doge)), { persist: () => !erased })
+      await raw.rawTxWritesSettled()
+      const v = sec.secureGet('rawtxs')
+      const kept = Array.isArray(v?.t) ? v.t.map((e) => e[0]) : []
+      return { erased, coins: scanned.utxos.length, leaked: kept.filter((id) => byId.has(id)).length, onDisk: store.has('kailah.sec.rawtxs') }
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  }
+  const viaSochain = await scanThroughErase(false)
+  check('S15 a Dogecoin scan that goes on after an erase writes nothing into the next wallet\'s store: Bitcore lists the coins and SoChain serves their bytes after the other wallet\'s unlock, and they stay in memory',
+    viaSochain.erased && viaSochain.coins === 2 && viaSochain.leaked === 0 && !viaSochain.onDisk, JSON.stringify(viaSochain))
+  const viaBlockcypher = await scanThroughErase(true)
+  check('S15b ...nor when BlockCypher lists the coins and serves their bytes itself',
+    viaBlockcypher.erased && viaBlockcypher.coins === 2 && viaBlockcypher.leaked === 0 && !viaBlockcypher.onDisk, JSON.stringify(viaBlockcypher))
+  const control = await scanThroughErase(false, false)
+  check('S15c control: the same scan with no erase keeps both funding transactions on the device (the scan\'s unlock is the one they are written under)',
+    !control.erased && control.coins === 2 && control.leaked === 2 && control.onDisk, JSON.stringify(control))
+  sec.lockSecureStore()
+  await sec.unlockSecureStore(MNEMONIC)
 }
 
 console.log(failures === 0 ? '\nAll checks passed' : `\n${failures} CHECK(S) FAILED.`)

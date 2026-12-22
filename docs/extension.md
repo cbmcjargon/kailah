@@ -76,7 +76,7 @@ diff -r store-copy dist-extension  # built from the tag of the version in store-
 
 The store adds a `_metadata/` folder with its signature and an `update_url` line
 in `manifest.json`; Chrome adds a `key` line when it installs. Every other file
-should match, and on the store's 2.7.7, 2.7.9, 2.7.10, 2.7.11, 2.8.0 and 2.8.2 packages every other file did.
+should match, and on the store's 2.7.7, 2.7.9, 2.7.10, 2.7.11, 2.8.0, 2.8.2 and 2.9.0 packages every other file did.
 
 CI (`.github/workflows/ci.yml`) runs `npm run build:extension` on every push, so
 the checks above run there too.
@@ -178,6 +178,11 @@ Deliberately absent:
   would send, and on 2026-12-17 from an extension page itself: a 2.9.0
   build in a fresh Chrome profile asked both servers each of those calls
   and loaded the swap form and a quote, with no CSP or CORS message.
+  SoChain (sochain.com), added in 2.9.1 for Dogecoin's funding transactions,
+  allows any origin as well. That was measured with the requests a browser
+  would send, and on 2026-12-22 from an extension page itself: a 2.9.1
+  build in a fresh Chrome profile asked it for a public transaction, as the
+  wallet does, and read the answer, with no CSP or CORS message.
   `npm run check:health` asks each server every call a swap makes (nine,
   the fee name's record among them; eight in a build with no fee name)
   from the website's origin, asks each of

@@ -37,6 +37,10 @@ export const WALLET_ORIGINS = [
   'chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh',
 ]
 
+// A transaction that paid the test vector's Dogecoin address (spent since,
+// still the same bytes): what a raw-transaction source is asked for.
+const TEST_TX = { doge: 'd1e3b968a736cf5289af27fe510ea3b5ba086b52dbeba9f927fd0f8658b399ca' }
+
 // Public addresses with real history: the BIP39 test vector's, where it has any.
 const TEST = {
   btc: 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu',
@@ -330,6 +334,53 @@ function tronApi(chain, tronAddressToHex) {
   }
 }
 
+/**
+ * A source of raw transactions alone (SoChain): asked for a known
+ * transaction, the one call the wallet makes of it, whose bytes the wallet's
+ * own code rebuilds from the answer and hashes (`sochainTxid`). Its tip, read
+ * from the same answer (the block plus confirmations), is held to the chain's
+ * data services. A job of its own, so it can't stand in for the services that
+ * list coins; and a job of backups only, so its being down is a note while a
+ * regular service of the chain that serves the same transactions answers
+ * (`rawTx`: BlockCypher), and a failure when none does (verdictOf).
+ */
+function rawTxSource(chain, spec, sochainTxid) {
+  const id = TEST_TX[chain.id]
+  const json = (t) => {
+    try {
+      return JSON.parse(t)
+    } catch {
+      return undefined
+    }
+  }
+  return {
+    chainId: chain.id,
+    network: chain.name,
+    role: 'rawtx',
+    name: spec.name,
+    host: new URL(spec.base).host,
+    backup: true,
+    calls: [
+      {
+        label: 'raw transaction',
+        url: `${spec.base}/transaction/${chain.ticker}/${id}`,
+        check: (t, ctx) => {
+          let rebuilt
+          try {
+            rebuilt = sochainTxid(json(t))
+          } catch (e) {
+            return `can't rebuild a transaction from it (${e?.message ?? e}): ${short(t)}`
+          }
+          if (rebuilt !== id) return `the transaction rebuilt from its answer isn't ${id.slice(0, 12)}…`
+          const { block_height: h, confirmations: c } = json(t).data
+          if (Number.isSafeInteger(h) && Number.isSafeInteger(c) && h > 0 && c > 0) ctx.height = h + c - 1
+          return true
+        },
+      },
+    ],
+  }
+}
+
 function utxoProvider(chain, spec) {
   const a = TEST[chain.id]
   const host = new URL(spec.base).host
@@ -368,6 +419,8 @@ function utxoProvider(chain, spec) {
     name: spec.name,
     host,
     backup: spec.backupOnly === true,
+    // it serves raw transactions too (Bitcore has no endpoint for them)
+    rawTx: spec.kind !== 'bitcore',
     gapMs: spec.kind === 'blockcypher' ? 500 : 250,
     calls,
   }
@@ -642,9 +695,11 @@ function swapServer(server, feeName) {
 const feeNameSet = (feeName) => typeof feeName?.fee?.name === 'string' && feeName.fee.name !== ''
 
 /** Every service the wallet relies on, from its own configs. `feeName`: see feeNameSet. */
-export function servicesFor({ CHAINS, EVM_CHAINS, SOL_CHAINS, TRON_CHAINS, tronAddressToHex, XSWAP_SERVERS, feeName = null }) {
+export function servicesFor({ CHAINS, EVM_CHAINS, SOL_CHAINS, TRON_CHAINS, tronAddressToHex, XSWAP_SERVERS, feeName = null, sochainTxid }) {
   const services = []
-  for (const chain of Object.values(CHAINS)) for (const spec of chain.providers) services.push(utxoProvider(chain, spec))
+  for (const chain of Object.values(CHAINS)) {
+    for (const spec of chain.providers) services.push(spec.kind === 'sochain' ? rawTxSource(chain, spec, sochainTxid) : utxoProvider(chain, spec))
+  }
   for (const chain of Object.values(EVM_CHAINS)) {
     for (const url of chain.rpcs) services.push(evmRpc(chain, url))
     if (chain.blockscoutBase) services.push(blockscout(chain))
@@ -916,9 +971,11 @@ export async function probeService(service, { ask, get, sleep, retryMs = 1_500, 
 
 /** Marks a service that trails the others on its chain by more than that chain allows. */
 export function markLagging(results) {
+  // a raw-transaction source follows the chain its data services do
+  const group = (role) => (role === 'rawtx' ? 'data' : role)
   for (const r of results) {
     if (r.state !== 'ok' || r.height === undefined || r.chainId === null) continue
-    const peers = results.filter((p) => p.chainId === r.chainId && p.role === r.role && p.height !== undefined)
+    const peers = results.filter((p) => p.chainId === r.chainId && group(p.role) === group(r.role) && p.height !== undefined)
     const leader = peers.reduce((best, p) => (p.height > best.height ? p : best), r)
     const behind = leader.height - r.height
     if (behind > (LAG_BLOCKS[r.chainId] ?? Infinity)) {
@@ -1002,7 +1059,9 @@ function judgeFeeName(job, list, feeName, fails, warns) {
 
 /**
  * The verdict. A service that answers but can't do the job fails the check, and
- * so does a job nothing answered for. The rest is reported and passes: a busy
+ * so does a job nothing answered for, unless it is a job of backups alone that
+ * a regular service of its chain, serving the same transactions, covers while
+ * it answers. The rest is reported and passes: a busy
  * or silent service may be this machine's standing with it, not the service.
  *
  * One job is stricter: the swap network's (`allNeeded`). The wallet swaps only
@@ -1039,7 +1098,15 @@ export function verdictOf(results, feeName = null) {
   }
   for (const [job, list] of jobs) {
     if (list.every((r) => r.state === 'down')) {
-      fails.push(`${job}: nothing answered.`)
+      // A job of backups alone (Dogecoin's raw-transaction source): a regular
+      // service of the chain that serves the same transactions covers it while
+      // it answers. With none answering, nothing serves them: a send of a coin
+      // this device hasn't kept can't be built.
+      const cover = list.every((r) => r.backup === true)
+        ? results.filter((o) => o.chainId === list[0].chainId && o.rawTx === true && o.backup !== true && answering(o))
+        : []
+      if (cover.length > 0) warns.push(`${job}: nothing answered; ${cover.map((o) => o.name).join(' and ')} serves the same transactions meanwhile.`)
+      else fails.push(`${job}: nothing answered.`)
       continue
     }
     if (!list.some((r) => r.allNeeded === true)) continue

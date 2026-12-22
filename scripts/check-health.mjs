@@ -17,7 +17,8 @@
 // check-headers E9q2 counts both.
 //
 // It exits 1 if a service answers but can't do its job, or a job has nothing
-// answering at all. A service that is busy or silent, or a bot check that turns
+// answering at all (a job of backups alone, SoChain, only when BlockCypher
+// doesn't answer either). A service that is busy or silent, or a bot check that turns
 // this script away, is reported but passes: that may be this machine's standing
 // with the service. Open the wallet in a browser to be sure about those.
 //
@@ -47,6 +48,7 @@ const { CHAINS } = await import('../src/lib/networks.ts')
 const { EVM_CHAINS } = await import('../src/lib/evm.ts')
 const { SOL_CHAINS } = await import('../src/lib/sol.ts')
 const { TRON_CHAINS, tronAddressToHex } = await import('../src/lib/tron.ts')
+const { sochainTxid } = await import('../src/lib/sochain.ts')
 const { XSWAP_SERVERS, xswapFee } = await import('../src/lib/xswapcfg.ts')
 const { checkFeeName } = await import('../src/lib/xswap.ts')
 const { SWAP_BLOCK_HEADER, WALLET_ORIGINS, classifyAnswer, classifyNoAnswer, markHistory, markLagging, markNotes, probeService, servicesFor, verdictOf } =
@@ -99,7 +101,7 @@ const get = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(TIM
 const probe = (service) => probeService(service, { ask, get, sleep, retryMs: RETRY_MS, slowMs: SLOW_MS })
 
 const only = process.argv[2]?.toLowerCase()
-const all = servicesFor({ CHAINS, EVM_CHAINS, SOL_CHAINS, TRON_CHAINS, tronAddressToHex, XSWAP_SERVERS, feeName })
+const all = servicesFor({ CHAINS, EVM_CHAINS, SOL_CHAINS, TRON_CHAINS, tronAddressToHex, sochainTxid, XSWAP_SERVERS, feeName })
 const services = only === undefined ? all : all.filter((s) => `${s.network} ${s.chainId} ${s.host}`.toLowerCase().includes(only))
 if (services.length === 0) {
   console.error(`No service matches "${only}".`)

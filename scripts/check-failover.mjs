@@ -33,7 +33,11 @@
 //      transaction partial; its broadcast has a deadline.
 //   K. practice Bitcoin has a second service that serves address lookups,
 //      and background polls back off after a failed scan, while a test
-//      network's failed check reads as a calm note (review 2026-10-28).
+//      network's failed check reads as a calm note (review 2026-10-28);
+//   L. a source of raw transactions alone (SoChain, 2.9.1) is asked for
+//      nothing else, only behind the providers that failed the request or
+//      are cooling down; never raced, remembered or sent a broadcast; its
+//      429 final, and its answers never read as running on a backup.
 import { readFileSync } from 'node:fs'
 const { createFailoverClient } = await import('../src/lib/api.ts')
 
@@ -633,6 +637,99 @@ console.log('\n--- K. practice Bitcoin: a second service, and polls that back of
     /className="chain-note" role="status"/.test(testNote) && !/role="alert"/.test(testNote) && /tries again on its own/.test(testNote) && /Get coins still work/.test(testNote))
   check('K6b a real network\'s failed check is still an alert with the scan\'s own message',
     /className="chain-error" role="alert"/.test(realAlert) && /\{error\}/.test(realAlert))
+}
+
+console.log('--- L. a source of raw transactions alone (2.9.1) ---')
+// Dogecoin's funding transactions came from BlockCypher alone; SoChain now
+// serves them behind it (sochain.ts). A raw-only source (ProviderApi.rawOnly)
+// is asked for getRawTxHex and nothing else, only once the providers before
+// it failed that request or are cooling down; it is never raced at start-up,
+// never remembered, never sent a broadcast, and its answers never make the
+// chain read as running on a backup.
+{
+  /** a mock raw-only source: `raw` is the outcome of each getRawTxHex, like provider()'s stats */
+  const rawOnly = (name, log, { raw = ['ok'], flagged = true } = {}) => {
+    let n = 0
+    const no = (what) => () => {
+      log.push(`${name}:${what}`)
+      return Promise.reject(new Error(`${name} serves raw transactions only`))
+    }
+    return {
+      providerName: name,
+      rawOnly: true,
+      budgetLimited: true,
+      ...(flagged ? { backupOnly: true } : {}),
+      getRawTxHex: async () => {
+        const outcome = raw[Math.min(n++, raw.length - 1)]
+        log.push(`${name}:raw-${outcome}`)
+        if (outcome === 'ok') return `hex-${name}`
+        if (outcome === 'rl') throw Object.assign(new Error(`${name}: rate limited (HTTP 429)`), { rateLimited: true })
+        throw new TypeError('Load failed')
+      },
+      getTipHeight: no('tip'),
+      getAddressStats: no('stats'),
+      broadcast: no('push'),
+    }
+  }
+  /** a mock regular provider that serves raw transactions too (BlockCypher) */
+  const withRaw = (name, log, raw, opts) => {
+    const p = provider(name, log, { burstLimited: false, budgetLimited: true, logTip: true, ...opts })
+    let n = 0
+    p.getRawTxHex = async () => {
+      const outcome = raw[Math.min(n++, raw.length - 1)]
+      log.push(`${name}:raw-${outcome}`)
+      if (outcome === 'ok') return `hex-${name}`
+      throw new TypeError('Load failed')
+    }
+    return p
+  }
+  {
+    const log = []
+    const c = client([withRaw('BC', log, ['ok']), provider('BT', log, { logTip: true }), rawOnly('SO', log)])
+    const hex = await c.getRawTxHex('t')
+    await c.getAddressStats('a')
+    check('L1 with the regular providers answering, the raw-only source is never asked: not at start-up, not for raw transactions, not for anything else',
+      hex === 'hex-BC' && !log.some((e) => e.startsWith('SO:')), log.join(' '))
+  }
+  /** Bitcore: no raw endpoint, so it refuses in plain words, asking nothing (bitcore.ts getRawTxHex) */
+  const noRaw = (name, log, opts) => {
+    const p = provider(name, log, opts)
+    p.getRawTxHex = async () => {
+      log.push(`${name}:raw-none`)
+      throw new Error(`${name}: no raw transaction endpoint`)
+    }
+    return p
+  }
+  {
+    const log = []
+    const c = client([withRaw('BC', log, ['net', 'ok']), noRaw('BT', log, { tip: 'net' }), rawOnly('SO', log)])
+    const first = await c.getRawTxHex('t1')
+    const m = log.length
+    const second = await c.getRawTxHex('t2')
+    const readsAsBackup = c.onBackup()
+    const asked = log.slice(m).filter((e) => !e.startsWith('BT:')) // Bitcore's refusal sends nothing
+    check('L2 once the provider before it fails a raw transaction, it serves it; while that one cools down it is the first asked (Bitcore, which has no endpoint, refuses in plain words and is never cooled down for it); once it has cooled down, that one is asked first again',
+      first === 'hex-SO' && second === 'hex-SO' && asked[0] === 'SO:raw-ok' && !asked.some((e) => e.startsWith('BC:')) && log.filter((e) => e === 'BT:raw-none').length === 2, log.join(' '))
+    advance(61_000)
+    const m2 = log.length
+    const third = await c.getRawTxHex('t3')
+    check('L2b ...(after the 60 s cooldown)', third === 'hex-BC' && log.slice(m2)[0] === 'BC:raw-ok', log.slice(m2).join(' '))
+    check('L3 its answers never make the chain read as running on a backup (polls would slow to 10 minutes), and it is never the provider remembered', readsAsBackup === false && c.activeProvider() !== 'SO')
+  }
+  {
+    const log = []
+    const c = client([provider('BC', log, { burstLimited: false, budgetLimited: true, stats: ['net'], push: 'net', tip: 'net' }), rawOnly('SO', log, { flagged: false })])
+    const e = await rejects(() => c.getAddressStats('a'))
+    const p = await rejects(() => c.broadcast('00'))
+    check('L4 with every regular provider down, it is still asked for nothing but raw transactions: a lookup fails in plain words and a broadcast goes nowhere near it (a source that forgets to call itself a backup is one all the same)',
+      /Couldn't reach the network data service/.test(e?.message ?? '') && /could not reach any provider/.test(p?.message ?? '') && !log.some((x) => x.startsWith('SO:')), `${e?.message?.slice(0, 40)} | ${log.join(' ')}`)
+  }
+  {
+    const log = []
+    const c = client([withRaw('BC', log, ['net']), rawOnly('SO', log, { raw: ['rl', 'ok'] })])
+    const e = await rejects(() => c.getRawTxHex('t'))
+    check('L5 its 429 is final for the request: asked once, no pause and retry (its allowance is a day\'s)', e !== null && log.filter((x) => x === 'SO:raw-rl').length === 1 && !log.includes('SO:raw-ok'), log.join(' '))
+  }
 }
 
 Date.now = realNow

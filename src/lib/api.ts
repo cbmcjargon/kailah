@@ -4,7 +4,8 @@
 // Dogecoin (BlockCypher + Bitcore) have a genuine second provider, Litecoin
 // two backup-only ones (Bitcore, then BlockCypher; ProviderApi.backupOnly),
 // and BTC mainnet and testnet4 one each (blockstream.info, capped at 700
-// requests an hour).
+// requests an hour). Dogecoin also has a source of raw transactions alone,
+// behind BlockCypher (SoChain, sochain.ts; ProviderApi.rawOnly).
 
 import type {
   AccountUtxo,
@@ -19,7 +20,9 @@ import type {
 import { EsploraProvider } from './esplora'
 import { BlockcypherProvider } from './blockcypher'
 import { BitcoreProvider } from './bitcore'
+import { SochainProvider } from './sochain'
 import { readProviderPref, writeProviderPref } from './providerpref'
+import { rawTxPruner } from './rawtxcache'
 import { storeSession } from './securestore'
 
 // Shell.tsx clears it on erase from providerpref.ts directly (keeping the
@@ -29,22 +32,20 @@ export { clearProviderPref } from './providerpref'
 /**
  * Build the ProviderApi list for a chain from its ordered `providers` spec.
  * `kind` selects the implementation; primary is first. Bitcore has no raw
- * transaction endpoint, so it borrows the other providers' (in order) for
- * the funding txs a legacy chain signs with.
+ * transaction endpoint, so it borrows the other providers' for the funding
+ * txs a legacy chain signs with: through a FailoverClient of their own, in
+ * their order and under the same rules (Dogecoin: BlockCypher, then, once
+ * BlockCypher has failed the request or is cooling down, SoChain, a source
+ * of raw transactions alone; its 429 is final, as BlockCypher's is). They
+ * used to be tried in a plain loop, with no cooldown: every coin asked a
+ * BlockCypher that had spent its hour again.
  */
 export function buildProviders(chain: ChainConfig): ProviderApi[] {
   const providers: ProviderApi[] = []
-  const rawHexElsewhere = async (txid: string): Promise<string> => {
-    let lastErr: unknown = new Error('no provider serves raw transactions')
-    for (const p of providers) {
-      if (p instanceof BitcoreProvider) continue
-      try {
-        return await p.getRawTxHex(txid)
-      } catch (e) {
-        lastErr = e
-      }
-    }
-    throw lastErr
+  let rawClient: FailoverClient | undefined
+  const rawHexElsewhere = (txid: string): Promise<string> => {
+    rawClient ??= createFailoverClient(providers.filter((p) => !(p instanceof BitcoreProvider)))
+    return rawClient.getRawTxHex(txid)
   }
   for (const spec of chain.providers) {
     providers.push(
@@ -52,7 +53,9 @@ export function buildProviders(chain: ChainConfig): ProviderApi[] {
         ? new EsploraProvider(spec, chain)
         : spec.kind === 'blockcypher'
           ? new BlockcypherProvider(spec, chain)
-          : new BitcoreProvider(spec, chain, rawHexElsewhere),
+          : spec.kind === 'sochain'
+            ? new SochainProvider(spec, chain)
+            : new BitcoreProvider(spec, chain, rawHexElsewhere),
     )
   }
   return providers
@@ -179,7 +182,12 @@ class FailoverClientImpl implements FailoverClient {
   }
 
   private isBackup(i: number): boolean {
-    return this.providers[i]?.backupOnly === true
+    // a raw-only source is always a backup, whatever it says
+    return this.providers[i]?.backupOnly === true || this.isRawOnly(i)
+  }
+
+  private isRawOnly(i: number): boolean {
+    return this.providers[i]?.rawOnly === true
   }
 
   /** whether the last answer came from a backup (the regular providers were failing) */
@@ -231,7 +239,7 @@ class FailoverClientImpl implements FailoverClient {
    * ends, unless another provider is free first. Remembers the provider that
    * succeeds as the new active one.
    */
-  private async run<T>(label: string, op: (p: ProviderApi) => Promise<T>): Promise<T> {
+  private async run<T>(label: string, op: (p: ProviderApi) => Promise<T>, rawTx = false): Promise<T> {
     const session = storeSession()
     await this.ensureProbed()
     let lastErr: unknown
@@ -240,7 +248,8 @@ class FailoverClientImpl implements FailoverClient {
     const timedOut = new Set<number>()
     for (let attempts = 0; attempts < FailoverClientImpl.MAX_ATTEMPTS; ) {
       const now = Date.now()
-      const candidates = this.order().filter((i) => !done.has(i))
+      // a raw-only source is asked for raw transactions and nothing else
+      const candidates = this.order().filter((i) => !done.has(i) && (rawTx || !this.isRawOnly(i)))
       if (candidates.length === 0) break
       // A backup steps in only once no regular provider can serve this
       // request (each has failed it or is cooling down); one that is merely
@@ -274,7 +283,8 @@ class FailoverClientImpl implements FailoverClient {
       const provider = this.providers[i]
       try {
         const result = await op(provider)
-        this.lastFromBackup = this.isBackup(i)
+        // a raw transaction from a raw-only source says nothing of the chain's data services
+        if (!this.isRawOnly(i)) this.lastFromBackup = this.isBackup(i)
         if (!this.isBackup(i)) {
           // a backup's success is never remembered: the next request tries
           // the regular providers first again. Nor is anything written once
@@ -331,8 +341,8 @@ class FailoverClientImpl implements FailoverClient {
     return this.run('getAddressStats', (p) => p.getAddressStats(address))
   }
 
-  getAddressUtxos(address: string): Promise<Utxo[]> {
-    return this.run('getAddressUtxos', (p) => p.getAddressUtxos(address))
+  getAddressUtxos(address: string, session?: number): Promise<Utxo[]> {
+    return this.run('getAddressUtxos', (p) => p.getAddressUtxos(address, session))
   }
 
   getAddressTxs(address: string): Promise<RawTxInfo[]> {
@@ -340,7 +350,7 @@ class FailoverClientImpl implements FailoverClient {
   }
 
   getRawTxHex(txid: string): Promise<string> {
-    return this.run('getRawTxHex', (p) => p.getRawTxHex(txid))
+    return this.run('getRawTxHex', (p) => p.getRawTxHex(txid), true)
   }
 
   getTxOutspends(txid: string): Promise<{ spent: boolean; txid: string | null; confirmed: boolean }[]> {
@@ -382,6 +392,7 @@ class FailoverClientImpl implements FailoverClient {
   async broadcast(txHex: string): Promise<string> {
     let lastNetworkErr: unknown
     for (const i of this.order()) {
+      if (this.isRawOnly(i)) continue
       const provider = this.providers[i]
       try {
         const txid = await provider.broadcast(txHex)
@@ -464,6 +475,9 @@ export function getClient(chain: ChainConfig): FailoverClient {
   const existing = clients.get(chain.id)
   if (existing) return existing
   const client = createFailoverClient(buildProviders(chain), chain.id)
+  // a chain signed with its funding transactions keeps them on the device;
+  // a complete scan of its coins says which it still needs (rawtxcache.ts)
+  if (chain.addressType === 'p2pkh') client.rawTxPruner = (session) => rawTxPruner(chain.id, session)
   clients.set(chain.id, client)
   return client
 }

@@ -1,6 +1,6 @@
 # Kailah Wallet — maintenance notes
 
-Self-custody browser wallet, v2.9.0: four engines — UTXO (BTC/DOGE/LTC),
+Self-custody browser wallet, v2.9.1: four engines — UTXO (BTC/DOGE/LTC),
 EVM (USDC+ETH on Base/Ethereum/Arbitrum + BNB on BSC, no explorer API there),
 Solana (SOL + SPL USDC + Jupiter swaps + native staking via hand-built
 stake-program instructions in solstake.ts), TRON (TRX + USDT-TRC20 + Stake 2.0 via tron.ts/tronstake.ts — the node builds raw txs and the wallet DECODES the protobuf bytes
@@ -84,7 +84,10 @@ not feature building, unless the user asks for something new.
   and a browser's permission check for both sites and the extension
   (scripts/health-probes.mjs; check-headers E tests how it reads answers). Exit
   1 means a service answers but can't do its job, or a job has nothing
-  answering. Busy, silent or bot-checked services are notes: that can be this
+  answering, except a job of backups alone (Dogecoin's raw-transaction
+  source, SoChain), which is a note while BlockCypher, serving the same
+  transactions, answers, and fails when it doesn't (check-headers E10b,
+  E10c). Busy, silent or bot-checked services are notes: that can be this
   machine. It spends ten of BlockCypher's ~100/hr (each of its two services
   gets two calls, then its first call again from each of the three places
   for the permission check). The swap network's two servers (2026-12-08)
@@ -311,11 +314,13 @@ not feature building, unless the user asks for something new.
   gap scans on every poll previously burned the ~100/hr budget and produced
   CORS-less 429s that browsers report as "Load failed".
 - Rate limits are handled in ONE place, the FailoverClient (api.ts). A
-  provider that pushes back (a visible 429 from any but BlockCypher, whose
-  429 means its hour is spent; or, from a burst-limited esplora host, a
-  network error right after a success) is paused for every request and
-  retried after 1.5/4/8 s; BlockCypher (budgetLimited) is never spent to
-  dodge the active provider's pause; a provider that never answered is down
+  provider that pushes back (a visible 429 from a provider without a
+  budget: a budgetLimited one's 429, BlockCypher's or blockstream.info's
+  spent hour or SoChain's spent day, is final for the request; or, from a
+  burst-limited esplora host, a network error right after a success) is
+  paused for every request and retried after 1.5/4/8 s; a budgetLimited
+  provider (BlockCypher, blockstream.info, SoChain) is never spent to dodge
+  the active provider's pause; a provider that never answered is down
   for 60 s. The start-up probe starts on the first provider IN CONFIGURED
   ORDER that answers, never on the fastest. After a failed scan, background
   polls of that account back off 1→2→4→8→10 min (lib/pollbackoff.ts; a
@@ -335,12 +340,28 @@ not feature building, unless the user asks for something new.
   queue (one per-IP budget, ~100/hr). A full LTC scan through it costs ~70
   requests for the test wallet, so browser-test a failover with Dogecoin's
   BlockCypher blocked. `check-providers.mjs ltc` runs only the Litecoin
-  section; `check-providers.mjs bitcore` only Bitcore's (no BlockCypher).
+  section; `check-providers.mjs bitcore` only Bitcore's and `sochain` only
+  SoChain's (no BlockCypher).
 - Bitcore (bitcore.ts, BitPay's api.bitcore.io, keyless, 2026-10-27) is
   Dogecoin's second regular provider and Litecoin's first backup. It has no
-  raw-tx endpoint: Dogecoin's legacy funding txs still come from BlockCypher
-  through rawtxcache.ts, kept only when they hash to their txid (one request
-  per tx per session); never weaken that check, it is what stops a lying
+  raw-tx endpoint: Dogecoin's legacy funding txs come from BlockCypher, then
+  (2.9.1) SoChain (sochain.ts, keyless, 2,500 a day per IP), a raw-only backup
+  (ProviderApi.rawOnly: asked for nothing else, only once BlockCypher failed
+  the request or is cooling down, through a FailoverClient of its own in
+  api.ts buildProviders) whose transaction answer is rebuilt into the legacy
+  bytes, all through rawtxcache.ts, kept only when they hash to their txid (one request
+  per tx per DEVICE since 2.9.1: verified copies are kept encrypted in
+  kailah.sec.rawtxs, hashed again when read back, and written only by the
+  scan that asked, under its own unlock: the scan's storeSession() travels
+  with every getAddressUtxos (AddressApi), a provider never takes it itself,
+  and a source asked on Bitcore's behalf keeps them in memory only (a scan
+  goes on after an erase; reads that took the unlock they found wrote the
+  erased wallet's coins into the next wallet's store, reviews of 2.9.1,
+  check-scanner S15). Bounded, and a write never evicts: room is made only by a complete
+  Dogecoin scan (the client's rawTxPruner, getClient; the scanner loads with
+  the first chunk, so it never imports the cache: check-scanner S14d), which
+  lets go of what no coin needs any more; making room by age cost 191
+  fetches for one new coin. check-bitcore I, check-scanner S14); never weaken that check, it is what stops a lying
   provider from inflating a coin's value into a huge fee. Balances come from
   its unspent coins, never /balance (which counts a coin a pending send
   spends). Its input order isn't the tx's; Speed up uses the verified raw

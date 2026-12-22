@@ -36,12 +36,12 @@
 // There is no raw-transaction endpoint. Dogecoin's legacy inputs need each
 // funding tx's bytes (txbuild verifies them against the txid), so on a p2pkh
 // chain they come from `rawHex` (BlockCypher) through rawtxcache.ts:
-// verified, cached for the session, at most one request each. getRawTxHex
-// serves only what that cache holds; otherwise the FailoverClient asks the
-// next provider.
+// verified, kept on the device (encrypted), at most one request each per
+// device. getRawTxHex serves only what that cache holds; otherwise the
+// FailoverClient asks the next provider.
 //
 // Bitcore publishes no budget (no rate-limit headers), so requests queue
-// behind one 250 ms gate per host, history is capped per address, and deeply
+// behind one 330 ms gate per host, history is capped per address, and deeply
 // confirmed transactions are kept for the session.
 
 import type {
@@ -270,7 +270,7 @@ export class BitcoreProvider implements ProviderApi {
     return { balance: bitcoreBalance(await this.unspent(address)), txCount: 1 }
   }
 
-  async getAddressUtxos(address: string): Promise<Utxo[]> {
+  async getAddressUtxos(address: string, session?: number): Promise<Utxo[]> {
     const utxos: Utxo[] = []
     for (const c of await this.unspent(address)) {
       const mint = heightOf(c.mintHeight)
@@ -287,8 +287,8 @@ export class BitcoreProvider implements ProviderApi {
     // Segwit signing needs only the prevout amount.
     if (this.chain.addressType === 'p2wpkh') return utxos
 
-    // Legacy signing needs each funding tx's bytes: cached, or fetched from
-    // the other provider and kept once they hash to their txid.
+    // Legacy signing needs each funding tx's bytes: kept on this device, or
+    // fetched from another source and kept once they hash to their txid.
     for (const txid of [...new Set(utxos.map((u) => u.txid))]) {
       if (cachedRawTx(txid) !== undefined) continue
       if (this.rawHex === undefined) throw new Error('bitcore: no source for raw transactions')
@@ -300,7 +300,8 @@ export class BitcoreProvider implements ProviderApi {
         // cool Bitcore down for the other provider's outage or rate limit.
         throw new Error('bitcore: the raw transaction for a coin is unavailable right now')
       }
-      if (!rememberRawTx(txid, hex)) {
+      // kept on the device only for a scan that said which unlock it began in (AddressApi)
+      if (!rememberRawTx(txid, hex, session === undefined ? undefined : { session, chain: this.chain.id })) {
         throw new Error(`bitcore: the raw bytes served for ${txid} are not that transaction`)
       }
     }

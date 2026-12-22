@@ -1,12 +1,12 @@
 // Live, read-only smoke test for the v2 provider layer:
-//   src/lib/esplora.ts, src/lib/blockcypher.ts, src/lib/bitcore.ts, src/lib/api.ts,
-//   src/lib/prices.ts
+//   src/lib/esplora.ts, src/lib/blockcypher.ts, src/lib/bitcore.ts, src/lib/sochain.ts,
+//   src/lib/api.ts, src/lib/prices.ts
 //
 // Hits each real backend ONCE per method against a known-history address and
 // asserts the normalized shapes (RawTxInfo, Balance, FeeOption, tip height) plus
 // FailoverClient behavior and fetchPriceHistory. NEVER broadcasts.
 //
-// Run from the repo root: npx tsx scripts/check-providers.mjs [btc|btc-testnet|ltc|doge|bitcore|failover|prices]
+// Run from the repo root: npx tsx scripts/check-providers.mjs [btc|btc-testnet|ltc|doge|bitcore|sochain|failover|prices]
 // (one name runs only that section: BlockCypher's hourly budget and
 // mempool.space's IP blocks make a full run something to do sparingly).
 
@@ -141,6 +141,7 @@ async function main() {
   if (want('ltc')) await ltcSection()
   if (want('doge')) await dogeSection()
   if (want('bitcore')) await bitcoreSection()
+  if (want('sochain')) await sochainSection()
   if (want('failover')) await failoverSection()
   if (want('prices')) await pricesSection()
 
@@ -150,6 +151,56 @@ async function main() {
     process.exit(1)
   }
   console.log('All provider checks passed')
+}
+
+async function sochainSection() {
+  // SoChain: Dogecoin's funding transactions alone, behind BlockCypher
+  // (2.9.1). The bytes are rebuilt from its answer and kept only if they hash
+  // to the txid. Asked here for the test address's funding transaction (the
+  // offline fixture's), and the newest block's coinbase and last transaction,
+  // from SoChain's own view of the chain (its tip is held to Bitcore's);
+  // nothing from BlockCypher. An unconfirmed answer is in the offline
+  // fixtures (check-bitcore J1).
+  const { SochainProvider } = await import('../src/lib/sochain.ts')
+  const { txidOfRawHex, clearRawTxCache } = await import('../src/lib/rawtxcache.ts')
+  const chain = CHAINS.doge
+  const spec = chain.providers.find((p) => p.kind === 'sochain')
+  const label = 'doge/sochain'
+  console.log(`\n=== ${label} ===`)
+  const p = new SochainProvider(spec, chain)
+  await tryProvider(label, async () => {
+    const FUND = 'd1e3b968a736cf5289af27fe510ea3b5ba086b52dbeba9f927fd0f8658b399ca'
+    const hex = await p.getRawTxHex(FUND)
+    check(`${label}: the test address's funding transaction, rebuilt, hashes to its txid`, txidOfRawHex(hex) === FUND, `${hex.length / 2} bytes`)
+    const tip = await fetch(`${spec.base.replace('/api/v3', '')}/api/v3/network_info/DOGE`, { cache: 'no-store' }).then((r) => r.json())
+    const height = tip?.data?.block_count
+    check(`${label}: its tip is a large int`, Number.isInteger(height) && height > 5_000_000, `tip=${height}`)
+    const { BitcoreProvider } = await import('../src/lib/bitcore.ts')
+    const bt = new BitcoreProvider(chain.providers.find((q) => q.kind === 'bitcore'), chain)
+    const btTip = await bt.getTipHeight()
+    check(`${label}: within 10 blocks of Bitcore`, Math.abs(btTip - height) <= 10, `bitcore ${btTip} vs sochain ${height}`)
+    const block = await fetch(`https://sochain.com/api/v3/block/DOGE/${height}`, { cache: 'no-store' }).then((r) => r.json())
+    const ids = (block?.data?.txs ?? []).map((t) => (typeof t === 'string' ? t : t?.hash)).filter((t) => typeof t === 'string')
+    if (ids.length === 0) {
+      console.log(`SKIP  ${label}: the newest block's transactions weren't listed`)
+    } else {
+      clearRawTxCache()
+      const coinbase = await p.getRawTxHex(ids[0])
+      check(`${label}: the newest block's coinbase, rebuilt, hashes to its txid`, txidOfRawHex(coinbase) === ids[0], ids[0].slice(0, 12))
+      const last = ids.at(-1)
+      if (last !== ids[0]) {
+        const any = await p.getRawTxHex(last)
+        check(`${label}: and its last transaction`, txidOfRawHex(any) === last, `${last.slice(0, 12)}, ${any.length / 2} bytes`)
+      }
+    }
+    let unknown = null
+    try {
+      await p.getRawTxHex('00'.repeat(31) + '01')
+    } catch (e) {
+      unknown = e
+    }
+    check(`${label}: a txid it doesn't know is an explicit not-found`, unknown?.notFound === true, unknown?.message)
+  })
 }
 
 async function bitcoreSection() {

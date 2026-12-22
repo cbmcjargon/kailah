@@ -1,5 +1,6 @@
 // Encrypted-at-rest store for the wallet's scan caches (address map, state
-// snapshots). Everything in them is public on-chain data, but together they
+// snapshots, Dogecoin's verified funding transactions) and its records.
+// Everything in the caches is public on-chain data, but together they
 // reveal the wallet's full address set, balances and history to anyone who can
 // read the device while it is LOCKED — and a forged snapshot could put an
 // attacker's receive address on screen. So: AES-256-GCM under a key derived
@@ -30,7 +31,7 @@ import { mnemonicToSeedSync } from '@scure/bip39'
 import { base64 } from '@scure/base'
 
 const PREFIX = 'kailah.sec.'
-const KNOWN_NAMES = ['addrmap', 'statecache', 'pending', 'hwaccounts', 'netprefs', 'sentto', 'solhistory', 'contacts', 'xswaps'] as const
+const KNOWN_NAMES = ['addrmap', 'statecache', 'pending', 'hwaccounts', 'netprefs', 'sentto', 'solhistory', 'contacts', 'xswaps', 'rawtxs'] as const
 export type SecureName = (typeof KNOWN_NAMES)[number]
 
 let aesKey: CryptoKey | null = null
