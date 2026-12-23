@@ -48,6 +48,11 @@ export default function ChainCard({
   // instead (App keeps the last complete balance when it has one): the
   // figure may be low, and is never "nothing here" (bug audit 2026-10-27, BM4)
   const partialBalance = acct?.incomplete?.balance === true
+  // every balance was read, but not every address's history: the list below is
+  // short, and said nothing of it (review 2026-12-23)
+  const partialHistory = !partialBalance && acct?.incomplete?.history === true
+  // nor does a list none of whose rows loaded say there is no activity
+  const noRowsRead = acct?.incomplete?.history === true && acct.txs.length === 0
   const isEmpty = balance !== null && !partialBalance && balance.confirmed === 0n && balance.unconfirmed === 0n
   const showUsd = chain.priceSymbol !== undefined && price !== undefined && balance !== null
   const showSparkline = chain.priceSymbol !== undefined && priceHistory.length >= 2
@@ -171,6 +176,13 @@ export default function ChainCard({
         </div>
       )}
 
+      {partialHistory && error === null && !loading && (
+        <p className="zero-state" role="status">
+          Some activity couldn&rsquo;t load. Refresh to try again; your balance isn&rsquo;t
+          affected.
+        </p>
+      )}
+
       <div className="chain-address">
         <span className="chain-address-label text-tertiary">Receive</span>
         <span className="mono text-secondary" title={receiveAddr}>
@@ -215,7 +227,7 @@ export default function ChainCard({
         </button>
       </div>
 
-      {acct !== null && (
+      {acct !== null && !noRowsRead && (
         <div className="chain-activity">
           <span className="chain-activity-label">Activity</span>
           <HistoryList chain={chain} txs={acct.txs} price={price} onSelect={onSelectTx} />

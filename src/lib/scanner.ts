@@ -14,6 +14,7 @@ import type {
   AccountState,
   AccountUtxo,
   Balance,
+  BeforeRequest,
   FailoverClient,
   RawTxInfo,
   TxSummary,
@@ -96,13 +97,18 @@ function tipFresh(at: unknown): boolean {
   return age >= 0 && age < TIP_FRESH_MS
 }
 
-async function resolveTipHeight(chain: string, client: FailoverClient, session: number): Promise<number> {
+async function resolveTipHeight(
+  chain: string,
+  client: FailoverClient,
+  session: number,
+  checkWanted: BeforeRequest,
+): Promise<number> {
   const cached = readTipCache()[chain]
   if (cached && typeof cached.h === 'number' && tipFresh(cached.at)) {
     return cached.h
   }
   try {
-    const h = await client.getTipHeight()
+    const h = await client.getTipHeight(checkWanted)
     // not after a lock or erase: an erased wallet's cache must not come back
     if (storeSession() === session) writeTipCache(chain, h)
     return h
@@ -205,6 +211,18 @@ export async function runPool<T>(
 }
 
 /**
+ * How scanAccount ends once its caller no longer wants the result
+ * (opts.wanted). Nothing failed: there is no error to show and no failure to
+ * wait out.
+ */
+export class ScanStopped extends Error {
+  constructor() {
+    super('scan stopped: its result is no longer wanted')
+    this.name = 'ScanStopped'
+  }
+}
+
+/**
  * Gap-limit scan of one branch. Returns per-index stats for every address it
  * touched. Seeds from the cache: never stops before passing `seedCeiling`, and
  * treats a cached-used index that fails to load as used (so a transient outage
@@ -218,6 +236,8 @@ async function scanBranch(
   seedCeiling: number,
   knownUsed: Set<number>,
   concurrency: number,
+  /** throws ScanStopped once the scan is no longer wanted */
+  checkWanted: BeforeRequest,
 ): Promise<{ stats: Map<number, AddrStats>; balanceIncomplete: boolean }> {
   const statsByIndex = new Map<number, AddrStats>()
   let balanceIncomplete = false
@@ -226,6 +246,9 @@ async function scanBranch(
   let consecutiveUnused = 0
 
   while (index <= MAX_INDEX) {
+    // outside the per-address catch below, which reads a failed lookup of a
+    // known address as "used, balance unknown" and goes on
+    checkWanted()
     const batch: number[] = []
     for (let k = 0; k < batchSize && index + k <= MAX_INDEX; k++) batch.push(index + k)
 
@@ -233,13 +256,16 @@ async function scanBranch(
       batch.map(async (i) => {
         try {
           const address = account.address(branch, i).address
-          const stats = await client.getAddressStats(address)
+          const stats = await client.getAddressStats(address, checkWanted)
           return { i, stats, ok: true as const }
         } catch (err) {
           return { i, err, ok: false as const }
         }
       }),
     )
+    // a lookup the stop cut short is no failure, nor is one that failed
+    // while the scan was being left
+    if (results.some((r) => !r.ok)) checkWanted()
 
     // Process in index order so the consecutive-unused counter is exact.
     for (const r of results) {
@@ -291,9 +317,16 @@ async function quickUnchanged(
   account: WatchAccountKeys,
   client: FailoverClient,
   prev: AccountState,
+  checkWanted: BeforeRequest,
 ): Promise<boolean> {
   try {
     const cache = addrcache.get(account.xpubs.xpub)
+    // Used already in the state being checked, which the saved map can be
+    // ahead of: a scan stopped after its walk, or another window's, has saved
+    // an address this state still offers as fresh. Held to the map, the check
+    // called that unchanged, and the used address stayed on Receive (review
+    // 2026-12-23).
+    const known = new Set(prev.addresses.filter((a) => a.used).map((a) => `${a.branch}/${a.index}`))
     const probes: { branch: Branch; index: number }[] = [
       ...cache.receive.map((i) => ({ branch: 0 as Branch, index: i })),
       ...cache.change.map((i) => ({ branch: 1 as Branch, index: i })),
@@ -308,11 +341,11 @@ async function quickUnchanged(
     // many used addresses was taking seconds serially.
     const probeConcurrency = account.chain === 'doge' ? 1 : ESPLORA_CONCURRENCY
     await runPool(probes, probeConcurrency, async (p) => {
-      const s = await client.getAddressStats(account.address(p.branch, p.index).address)
+      checkWanted()
+      const s = await client.getAddressStats(account.address(p.branch, p.index).address, checkWanted)
       confirmed += s.balance.confirmed
       unconfirmed += s.balance.unconfirmed
-      const known = (p.branch === 0 ? cache.receive : cache.change).includes(p.index)
-      if (!known && isUsed(s)) frontierMoved = true
+      if (!known.has(`${p.branch}/${p.index}`) && isUsed(s)) frontierMoved = true
     })
     return (
       !frontierMoved &&
@@ -321,7 +354,8 @@ async function quickUnchanged(
     )
   } catch {
     // Any probe failure → report "changed" so the caller runs the full scan,
-    // which has proper error handling and partial-failure flags.
+    // which has proper error handling and partial-failure flags (and which
+    // ends at once when it was a stop: scanAccount's checkWanted).
     return false
   }
 }
@@ -342,6 +376,14 @@ function atTip(state: AccountState, tip: number): AccountState {
  *
  * With opts.quickCheckAgainst, a cheap change-detection pass runs first and,
  * when nothing changed, the previous state is returned as-is (same object).
+ *
+ * With opts.wanted, the scan asks before every request whether anyone still
+ * wants its result: before each address, and through the FailoverClient before
+ * a lookup's next try, its next page and its next funding transaction. Once
+ * nobody does, it sends nothing more and ends with ScanStopped. The requests
+ * already out, or waiting their turn in a provider's own queue (up to eight in
+ * all), are let finish. A scan none of whose requests are left to send returns
+ * its state: that work is done.
  */
 export async function scanAccount(
   account: WatchAccountKeys,
@@ -350,21 +392,37 @@ export async function scanAccount(
     quickCheckAgainst?: AccountState
     /** whether the account is still the caller's when the scan ends (a removed Ledger account isn't): its address map is kept only then */
     persist?: () => boolean
+    /** whether the result is still wanted: asked before every request; left out, nothing stops the scan */
+    wanted?: () => boolean
   },
 ): Promise<AccountState> {
   // the unlock this scan belongs to, before anything is awaited
   const session = storeSession()
+  // A restore starts in practice mode, and switching to real networks at once
+  // left the practice scan running: 753 requests for the public test wallet,
+  // to blockstream.info, whose hourly limit real Bitcoin's backup shares
+  // (2026-12-22).
+  // Once no, no for good: the two branches are walked side by side, and one
+  // that asked again after the user came back would have gone on alone.
+  let stopped = false
+  const checkWanted: BeforeRequest = () => {
+    if (!stopped && (opts?.wanted?.() ?? true)) return
+    stopped = true
+    throw new ScanStopped()
+  }
   const prev = opts?.quickCheckAgainst
-  if (prev !== undefined && (await quickUnchanged(account, client, prev))) {
+  if (prev !== undefined && (await quickUnchanged(account, client, prev, checkWanted))) {
     // Nothing moved, but blocks did: advance the confirmations from the tip
     // (cached for 10 minutes), or a payment that just confirmed showed
     // "1 conf" until the balance next changed (bug audit 2026-10-27, BM10).
     // Only while a payment still shows its count goes the tip out live: the
     // cache ages out at the 600 s poll cadence, so asking every time cost
     // Dogecoin one BlockCypher request per poll (review 2026-10-28).
+    // Left meanwhile, the check is done and its answer stands: no tip is
+    // asked for, and the last one known does.
     const shallow = prev.txs.some((t) => t.height !== null && t.confirmations < SHALLOW_CONFIRMATIONS)
     try {
-      const tip = shallow ? await resolveTipHeight(account.chain, client, session) : cachedTip(account.chain)
+      const tip = shallow ? await resolveTipHeight(account.chain, client, session, checkWanted) : cachedTip(account.chain)
       return tip === null ? prev : atTip(prev, tip)
     } catch {
       return prev
@@ -379,10 +437,11 @@ export async function scanAccount(
   // cache would load with the first chunk, which this module is in.
   const pruneRawTxs = client.rawTxPruner?.(session)
 
+  checkWanted()
   // Tip height: needed for confirmation math. Served from a short-lived cache
   // when fresh; falls back to the last known value if the live call fails, so
   // a busy provider degrades confirmations slightly instead of killing scans.
-  const tipHeight = await resolveTipHeight(account.chain, client, session)
+  const tipHeight = await resolveTipHeight(account.chain, client, session, checkWanted)
 
   const cache = addrcache.get(account.xpubs.xpub)
 
@@ -402,16 +461,21 @@ export async function scanAccount(
   // requests, still polite); DOGE keeps them strictly sequential for the
   // BlockCypher budget.
   const scanReceive = () =>
-    scanBranch(account, client, 0, cache.highestReceive, new Set(cache.receive), concurrency)
+    scanBranch(account, client, 0, cache.highestReceive, new Set(cache.receive), concurrency, checkWanted)
   const scanChange = () =>
-    scanBranch(account, client, 1, cache.highestChange, new Set(cache.change), concurrency)
+    scanBranch(account, client, 1, cache.highestChange, new Set(cache.change), concurrency, checkWanted)
   let receiveScan: Awaited<ReturnType<typeof scanReceive>>
   let changeScan: Awaited<ReturnType<typeof scanChange>>
   if (concurrency === 1) {
     receiveScan = await scanReceive()
     changeScan = await scanChange()
   } else {
-    ;[receiveScan, changeScan] = await Promise.all([scanReceive(), scanChange()])
+    ;[receiveScan, changeScan] = await Promise.all([scanReceive(), scanChange()]).catch((e: unknown) => {
+      // One branch failed, so the scan has: the other went on by itself, up to
+      // 92 requests for a result nobody reads (review 2026-12-23).
+      stopped = true
+      throw e
+    })
   }
   const receiveStats = receiveScan.stats
   const changeStats = changeScan.stats
@@ -476,15 +540,18 @@ export async function scanAccount(
   let utxosIncomplete = false
   let historyIncomplete = false
   await runPool(usedAddrs, concurrency, async (a) => {
+    checkWanted()
     // The two per-address reads are independent; esplora chains fetch them
     // together, DOGE (concurrency 1) keeps them serial for the budget.
     const fetchUtxos = async () => {
       try {
-        // this scan's unlock, not the one a read finds when it starts: a scan
-        // goes on after an erase, and must write nothing into the next wallet's store
-        const us = await client.getAddressUtxos(a.address, session)
+        // this scan's unlock, not the one a read finds when it starts: a form's
+        // own scan, and a request already out, go on after an erase, and must
+        // write nothing into the next wallet's store
+        const us = await client.getAddressUtxos(a.address, session, checkWanted)
         for (const u of us) utxos.push({ ...u, address: a.address, branch: a.branch, index: a.index })
       } catch {
+        checkWanted() // cut short by the stop, not missing
         // A used address whose utxos we couldn't fetch means the spendable set is
         // short — flag it so a MAX sweep can warn instead of underspending.
         utxosIncomplete = true
@@ -492,9 +559,10 @@ export async function scanAccount(
     }
     const fetchTxs = async () => {
       try {
-        const txs = await client.getAddressTxs(a.address)
+        const txs = await client.getAddressTxs(a.address, checkWanted)
         for (const t of txs) if (!rawByTxid.has(t.txid)) rawByTxid.set(t.txid, t)
       } catch {
+        checkWanted()
         // History is non-critical; a missing address's txs only trims the list.
         // Said so: the received-coin alert reads a send of the account's own
         // missing from the list as one that left the network (final review
@@ -504,6 +572,7 @@ export async function scanAccount(
     }
     if (concurrency === 1) {
       await fetchUtxos()
+      checkWanted()
       await fetchTxs()
     } else {
       await Promise.all([fetchUtxos(), fetchTxs()])

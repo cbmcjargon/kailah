@@ -24,6 +24,7 @@
 
 import type {
   Balance,
+  BeforeRequest,
   ChainConfig,
   ChainId,
   FeeOption,
@@ -232,7 +233,7 @@ export class BlockcypherProvider implements ProviderApi {
     }
   }
 
-  async getAddressUtxos(address: string, session?: number): Promise<Utxo[]> {
+  async getAddressUtxos(address: string, session?: number, before?: BeforeRequest): Promise<Utxo[]> {
     const info = await this.getJson<BcAddressUnspent>(
       `/addrs/${encodeURIComponent(address)}?unspentOnly=true&includeScript=true&limit=2000`,
     )
@@ -257,6 +258,7 @@ export class BlockcypherProvider implements ProviderApi {
     if (this.chain.addressType === 'p2wpkh') return utxos
     for (const txid of [...new Set(utxos.map((u) => u.txid))]) {
       if (cachedRawTx(txid) !== undefined) continue
+      before?.()
       const tx = await this.getJson<BcTxHex>(`/txs/${encodeURIComponent(txid)}?includeHex=true`)
       if (!tx.hex) {
         throw new Error(`blockcypher did not return raw hex for tx ${txid}`)
@@ -270,13 +272,14 @@ export class BlockcypherProvider implements ProviderApi {
     return utxos
   }
 
-  async getAddressTxs(address: string): Promise<RawTxInfo[]> {
+  async getAddressTxs(address: string, before?: BeforeRequest): Promise<RawTxInfo[]> {
     const enc = encodeURIComponent(address)
     const collected = new Map<string, RawTxInfo>()
-    let before: number | undefined
+    let below: number | undefined
 
     for (let page = 0; page < MAX_TX_PAGES; page += 1) {
-      const q = before !== undefined ? `&before=${before}` : ''
+      if (page > 0) before?.()
+      const q = below !== undefined ? `&before=${below}` : ''
       const info = await this.getJson<BcAddressFull>(`/addrs/${enc}/full?limit=50&txlimit=${TX_IO_LIMIT}${q}`)
       const txs = info.txs ?? []
       for (const t of txs) {
@@ -289,7 +292,7 @@ export class BlockcypherProvider implements ProviderApi {
         .map((t) => t.block_height)
         .filter((h): h is number => typeof h === 'number' && h > 0)
       if (heights.length === 0) break
-      before = Math.min(...heights)
+      below = Math.min(...heights)
     }
 
     return [...collected.values()]

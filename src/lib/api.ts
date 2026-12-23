@@ -3,12 +3,15 @@
 // last-good one is remembered and tried first next time. BTC mainnet and
 // Dogecoin (BlockCypher + Bitcore) have a genuine second provider, Litecoin
 // two backup-only ones (Bitcore, then BlockCypher; ProviderApi.backupOnly),
-// and BTC mainnet and testnet4 one each (blockstream.info, capped at 700
-// requests an hour). Dogecoin also has a source of raw transactions alone,
-// behind BlockCypher (SoChain, sochain.ts; ProviderApi.rawOnly).
+// and BTC mainnet and testnet4 one each (blockstream.info, about 700 requests
+// an hour for both, of which testnet4 is sent at most its share:
+// ProviderApi.hourlyAllowance). Dogecoin also has a source of raw
+// transactions alone, behind BlockCypher (SoChain, sochain.ts;
+// ProviderApi.rawOnly).
 
 import type {
   AccountUtxo,
+  BeforeRequest,
   ChainConfig,
   ChainId,
   FailoverClient,
@@ -30,6 +33,58 @@ import { storeSession } from './securestore'
 export { clearProviderPref } from './providerpref'
 
 /**
+ * When each request went out to a provider with an hourly allowance
+ * (ProviderApi.hourlyAllowance), by the device's clock. Kept per provider,
+ * not per client, so two clients over one provider (Bitcore's borrowed raw
+ * transactions) spend one allowance; in memory, so a reload, or another
+ * window of the wallet, starts its own count.
+ */
+const sentAt = new WeakMap<ProviderApi, number[]>()
+const HOUR_MS = 3_600_000
+
+/**
+ * The requests sent to `p` in the hour before `now`. One dated ahead of the
+ * clock went out while the clock ran fast, or before it was set back, and
+ * counts no more. So a clock change can free an allowance early (the
+ * service's own cap still answers for itself). Set back by less than a
+ * request's age, the clock holds that request by as much longer: under an
+ * hour more.
+ */
+function sentThisHour(p: ProviderApi, now: number): number[] {
+  const recent = (sentAt.get(p) ?? []).filter((t) => t <= now && now - t < HOUR_MS)
+  sentAt.set(p, recent)
+  return recent
+}
+
+/** Whether `p` has had its hourly allowance (never, for a provider without one). */
+function allowanceSpent(p: ProviderApi, now: number): boolean {
+  return p.hourlyAllowance !== undefined && sentThisHour(p, now).length >= p.hourlyAllowance
+}
+
+/** Count one request about to go out to `p`, if it has an allowance. */
+function countSent(p: ProviderApi, now: number): void {
+  if (p.hourlyAllowance !== undefined) sentThisHour(p, now).push(now)
+}
+
+/** A read that wasn't sent, or not to its end: the provider has had its hourly allowance. */
+class AllowanceSpent extends Error {
+  constructor(p: ProviderApi) {
+    super(`${p.providerName}: its hourly allowance is used up`)
+    this.name = 'AllowanceSpent'
+  }
+}
+
+/** What a read asks of run(), beside its provider call. */
+interface ReadOptions {
+  /** the caller's own question, asked before every request: it throws once nobody wants the answer */
+  before?: BeforeRequest
+  /** a raw transaction: a raw-only source may answer it */
+  rawTx?: boolean
+  /** counted against an hourly allowance and never refused for it: the double-pay guard's question */
+  always?: boolean
+}
+
+/**
  * Build the ProviderApi list for a chain from its ordered `providers` spec.
  * `kind` selects the implementation; primary is first. Bitcore has no raw
  * transaction endpoint, so it borrows the other providers' for the funding
@@ -43,9 +98,9 @@ export { clearProviderPref } from './providerpref'
 export function buildProviders(chain: ChainConfig): ProviderApi[] {
   const providers: ProviderApi[] = []
   let rawClient: FailoverClient | undefined
-  const rawHexElsewhere = (txid: string): Promise<string> => {
+  const rawHexElsewhere = (txid: string, before?: BeforeRequest): Promise<string> => {
     rawClient ??= createFailoverClient(providers.filter((p) => !(p instanceof BitcoreProvider)))
-    return rawClient.getRawTxHex(txid)
+    return rawClient.getRawTxHex(txid, before)
   }
   for (const spec of chain.providers) {
     providers.push(
@@ -239,18 +294,33 @@ class FailoverClientImpl implements FailoverClient {
    * ends, unless another provider is free first. Remembers the provider that
    * succeeds as the new active one.
    */
-  private async run<T>(label: string, op: (p: ProviderApi) => Promise<T>, rawTx = false): Promise<T> {
+  private async run<T>(
+    label: string,
+    op: (p: ProviderApi, before: BeforeRequest) => Promise<T>,
+    { before, rawTx = false, always = false }: ReadOptions = {},
+  ): Promise<T> {
     const session = storeSession()
     await this.ensureProbed()
     let lastErr: unknown
+    let allowanceOut = false // a provider was passed over, or cut short, for its hourly allowance
     const giveUpAt = Date.now() + this.maxWaitMs
     const done = new Set<number>() // answered with an error, or down: not retried in this request
     const timedOut = new Set<number>()
     for (let attempts = 0; attempts < FailoverClientImpl.MAX_ATTEMPTS; ) {
+      // Nobody waits for the answer any more: nothing more goes out for it,
+      // to no provider and after no pause. Eight lookups of a stopped scan
+      // went on asking a refusing mempool.space 40 times over 30 s (review
+      // 2026-12-23).
+      before?.()
       const now = Date.now()
       // a raw-only source is asked for raw transactions and nothing else
       const candidates = this.order().filter((i) => !done.has(i) && (rawTx || !this.isRawOnly(i)))
       if (candidates.length === 0) break
+      // With the backup's allowance spent, a host that failed within the last
+      // minute isn't asked again for every lookup: a scan of 70 used addresses
+      // waited out its 10 s deadline for over three minutes. Once its cooldown
+      // ends it is asked first, as ever.
+      if (allowanceOut && candidates.every((c) => (this.downUntil[c] ?? 0) > now)) break
       // A backup steps in only once no regular provider can serve this
       // request (each has failed it or is cooling down); one that is merely
       // paused for a rate limit is waited for instead.
@@ -279,10 +349,33 @@ class FailoverClientImpl implements FailoverClient {
         await new Promise((r) => setTimeout(r, wake - now))
         continue
       }
-      attempts++
       const provider = this.providers[i]
+      // A provider that has had its hourly allowance from this page load is
+      // passed over: final for this read, and nothing goes out to it. One
+      // restore of the public test wallet's practice account sent
+      // blockstream.info 753 requests in 25 s while mempool.space was down
+      // (2026-12-22), past its 700 or so an hour, which real Bitcoin's backup
+      // shares.
+      if (!always && allowanceSpent(provider, now)) {
+        lastErr = new AllowanceSpent(provider)
+        allowanceOut = true
+        done.add(i)
+        continue
+      }
+      attempts++
+      countSent(provider, now)
+      // the same three steps for each request this lookup makes after its first
+      const beforeNext = (): void => {
+        before?.()
+        const at = Date.now()
+        if (!always && allowanceSpent(provider, at)) {
+          allowanceOut = true
+          throw new AllowanceSpent(provider)
+        }
+        countSent(provider, at)
+      }
       try {
-        const result = await op(provider)
+        const result = await op(provider, beforeNext)
         // a raw transaction from a raw-only source says nothing of the chain's data services
         if (!this.isRawOnly(i)) this.lastFromBackup = this.isBackup(i)
         if (!this.isBackup(i)) {
@@ -322,6 +415,16 @@ class FailoverClientImpl implements FailoverClient {
         done.add(i)
       }
     }
+    // a lookup nobody waits for any more has been stopped, it has not failed
+    before?.()
+    // The wallet's own limit, not the service's: "in a few minutes" would be
+    // wrong, since the count falls as the hour goes by.
+    if (allowanceOut) {
+      throw new Error(
+        `Couldn't reach the network data service, and its backup has had all the requests this wallet sends it ` +
+          `in an hour. Your coins are safe; try again later (it can take up to an hour).`,
+      )
+    }
     // Network-level failures ("Load failed" / "Failed to fetch" / timeouts)
     // are also what a CORS-less rate-limit response looks like from a browser —
     // BlockCypher's 429s carry no CORS headers. Say something a human can act on.
@@ -337,20 +440,20 @@ class FailoverClientImpl implements FailoverClient {
     )
   }
 
-  getAddressStats(address: string) {
-    return this.run('getAddressStats', (p) => p.getAddressStats(address))
+  getAddressStats(address: string, before?: BeforeRequest) {
+    return this.run('getAddressStats', (p, next) => p.getAddressStats(address, next), { before })
   }
 
-  getAddressUtxos(address: string, session?: number): Promise<Utxo[]> {
-    return this.run('getAddressUtxos', (p) => p.getAddressUtxos(address, session))
+  getAddressUtxos(address: string, session?: number, before?: BeforeRequest): Promise<Utxo[]> {
+    return this.run('getAddressUtxos', (p, next) => p.getAddressUtxos(address, session, next), { before })
   }
 
-  getAddressTxs(address: string): Promise<RawTxInfo[]> {
-    return this.run('getAddressTxs', (p) => p.getAddressTxs(address))
+  getAddressTxs(address: string, before?: BeforeRequest): Promise<RawTxInfo[]> {
+    return this.run('getAddressTxs', (p, next) => p.getAddressTxs(address, next), { before })
   }
 
-  getRawTxHex(txid: string): Promise<string> {
-    return this.run('getRawTxHex', (p) => p.getRawTxHex(txid), true)
+  getRawTxHex(txid: string, before?: BeforeRequest): Promise<string> {
+    return this.run('getRawTxHex', (p) => p.getRawTxHex(txid), { rawTx: true, before })
   }
 
   getTxOutspends(txid: string): Promise<{ spent: boolean; txid: string | null; confirmed: boolean }[]> {
@@ -367,16 +470,18 @@ class FailoverClientImpl implements FailoverClient {
     })
   }
 
-  getTipHeight(): Promise<number> {
-    return this.run('getTipHeight', (p) => p.getTipHeight())
+  getTipHeight(before?: BeforeRequest): Promise<number> {
+    return this.run('getTipHeight', (p) => p.getTipHeight(), { before })
   }
 
   txSeen(txid: string): Promise<boolean> {
-    return this.run('txSeen', (p) => p.txSeen(txid))
+    // never refused for an allowance: unanswered, a retry can't learn that
+    // the first try went through after all (review 2026-12-23)
+    return this.run('txSeen', (p) => p.txSeen(txid), { always: true })
   }
 
-  getFeeOptions(): Promise<FeeOption[]> {
-    return this.run('getFeeOptions', (p) => p.getFeeOptions())
+  getFeeOptions(before?: BeforeRequest): Promise<FeeOption[]> {
+    return this.run('getFeeOptions', (p, next) => p.getFeeOptions(next), { before })
   }
 
   /**
@@ -395,6 +500,9 @@ class FailoverClientImpl implements FailoverClient {
       if (this.isRawOnly(i)) continue
       const provider = this.providers[i]
       try {
+        // counted against an hourly allowance, never refused for it: a send
+        // is the user's own, and rare
+        countSent(provider, Date.now())
         const txid = await provider.broadcast(txHex)
         if (!this.isBackup(i)) this.activeIndex = i
         return txid

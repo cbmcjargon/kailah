@@ -46,6 +46,7 @@
 
 import type {
   Balance,
+  BeforeRequest,
   ChainConfig,
   ChainId,
   FeeOption,
@@ -184,15 +185,16 @@ export class BitcoreProvider implements ProviderApi {
   private readonly base: string
   private readonly host: string
   private readonly chain: ChainConfig
-  private readonly rawHex: ((txid: string) => Promise<string>) | undefined
+  private readonly rawHex: ((txid: string, before?: BeforeRequest) => Promise<string>) | undefined
   /** deeply confirmed transactions, which no longer change */
   private readonly settled = new Map<string, RawTxInfo>()
 
   /**
    * `rawHex` fetches a legacy funding transaction's bytes from another
-   * provider (Bitcore has no endpoint for them); a p2pkh chain needs it.
+   * provider (Bitcore has no endpoint for them); a p2pkh chain needs it. It
+   * is given the lookup's question, to ask before each request of its own.
    */
-  constructor(spec: ProviderSpec, chain: ChainConfig, rawHex?: (txid: string) => Promise<string>) {
+  constructor(spec: ProviderSpec, chain: ChainConfig, rawHex?: (txid: string, before?: BeforeRequest) => Promise<string>) {
     this.chain = chain
     this.base = spec.base
     this.host = new URL(spec.base).host
@@ -262,15 +264,16 @@ export class BitcoreProvider implements ProviderApi {
   // -------------------------------------------------------------------------
   // AddressApi
 
-  async getAddressStats(address: string): Promise<{ balance: Balance; txCount: number }> {
+  async getAddressStats(address: string, before?: BeforeRequest): Promise<{ balance: Balance; txCount: number }> {
     // The scanner needs only used / unused (txCount > 0) and the balance.
     // An address that never had a coin costs one request; a used one, two.
     const any = await this.coins(address, '?limit=1')
     if (any.length === 0) return { balance: { confirmed: 0n, unconfirmed: 0n }, txCount: 0 }
+    before?.()
     return { balance: bitcoreBalance(await this.unspent(address)), txCount: 1 }
   }
 
-  async getAddressUtxos(address: string, session?: number): Promise<Utxo[]> {
+  async getAddressUtxos(address: string, session?: number, before?: BeforeRequest): Promise<Utxo[]> {
     const utxos: Utxo[] = []
     for (const c of await this.unspent(address)) {
       const mint = heightOf(c.mintHeight)
@@ -292,9 +295,10 @@ export class BitcoreProvider implements ProviderApi {
     for (const txid of [...new Set(utxos.map((u) => u.txid))]) {
       if (cachedRawTx(txid) !== undefined) continue
       if (this.rawHex === undefined) throw new Error('bitcore: no source for raw transactions')
+      before?.() // outside the try, whose catch reads every failure as the other source's
       let hex: string
       try {
-        hex = await this.rawHex(txid)
+        hex = await this.rawHex(txid, before)
       } catch {
         // Not Bitcore's failure: a plain error, so the FailoverClient doesn't
         // cool Bitcore down for the other provider's outage or rate limit.
@@ -309,7 +313,7 @@ export class BitcoreProvider implements ProviderApi {
     return utxos
   }
 
-  async getAddressTxs(address: string): Promise<RawTxInfo[]> {
+  async getAddressTxs(address: string, before?: BeforeRequest): Promise<RawTxInfo[]> {
     const ranked: { txid: string; at: number }[] = []
     for (const c of await this.coins(address, `?limit=${HISTORY_COINS}`)) {
       ranked.push({ txid: txidOf(c.mintTxid), at: heightOf(c.mintHeight) })
@@ -333,6 +337,7 @@ export class BitcoreProvider implements ProviderApi {
         out.push(known)
         continue
       }
+      before?.()
       // One transaction Bitcore can't describe (an amount past 2^53, a txid
       // its coin list names but /populated doesn't know) is left out, not the
       // address's whole history (bug audit 2026-10-27, BL6). A rate limit or
@@ -371,7 +376,7 @@ export class BitcoreProvider implements ProviderApi {
     return h
   }
 
-  async getFeeOptions(): Promise<FeeOption[]> {
+  async getFeeOptions(before?: BeforeRequest): Promise<FeeOption[]> {
     // Dogecoin: the chain config's flat rate, as with BlockCypher.
     const fixed = this.chain.fixedFeeRate
     if (fixed !== undefined) return [{ label: 'Standard', eta: '~1 min', rate: fixed }]
@@ -386,7 +391,9 @@ export class BitcoreProvider implements ProviderApi {
       return toRate(Math.round(r.feerate * 1e8) / 1000)
     }
     const fast = await rate(2)
+    before?.()
     const normal = await rate(6)
+    before?.()
     const slow = await rate(12)
     return [
       { label: 'Fast', eta: '~10 min', rate: fast },

@@ -111,12 +111,16 @@ const COINGECKO_ID: Record<string, string> = {
   BNB: 'binancecoin',
 }
 
-/** Wallet symbol -> Coinbase Exchange product id (fallback source; BNB has CoinGecko only). */
+/**
+ * Wallet symbol -> Coinbase Exchange product id (fallback source). BNB and
+ * USDC have CoinGecko alone: Coinbase Exchange quotes USDC in no USD product
+ * (its product list of 2026-12-22 has USDC against AUD, BRL, CAD, EUR, GBP,
+ * INR and SGD only), so the USDC-USD fallback answered 404 every time.
+ */
 const COINBASE_PRODUCT: Record<string, string> = {
   BTC: 'BTC-USD',
   DOGE: 'DOGE-USD',
   LTC: 'LTC-USD',
-  USDC: 'USDC-USD',
   ETH: 'ETH-USD',
   SOL: 'SOL-USD',
 }
@@ -137,7 +141,8 @@ interface CoinGeckoMarketChart {
 /**
  * ~7 days of daily-ish USD price points for one symbol, oldest-first.
  * CoinGecko is primary; on any failure a Coinbase 6-hour-candle series is
- * tried. Result is downsampled to <= 48 points for a compact sparkline. Never
+ * tried, for a coin COINBASE_PRODUCT names. Result is downsampled to <= 48
+ * points for a compact sparkline. Never
  * throws — returns [] if both sources fail (and does not cache the empty
  * result, so the next call retries). Successful results are cached 10 minutes.
  */

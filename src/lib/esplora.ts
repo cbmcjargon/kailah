@@ -21,6 +21,7 @@
 
 import type {
   Balance,
+  BeforeRequest,
   ChainConfig,
   FeeOption,
   ProviderApi,
@@ -112,10 +113,12 @@ export class EsploraProvider implements ProviderApi {
   readonly xpub: XpubApi | undefined = undefined
   // mempool.space and friends shed scan bursts with brief, CORS-less 429s.
   readonly burstLimited = true
-  // From the spec: blockstream.info caps each IP at 700 requests an hour, so
-  // both Bitcoin networks use it only as a backup, and its 429 is never retried.
+  // From the spec: blockstream.info caps each IP at about 700 requests an
+  // hour, so both Bitcoin networks use it only as a backup, its 429 is never
+  // retried, and practice Bitcoin sends it at most its share (api.ts).
   readonly backupOnly: boolean
   readonly budgetLimited: boolean
+  readonly hourlyAllowance: number | undefined
 
   private readonly base: string
   private readonly spec: ProviderSpec
@@ -130,6 +133,7 @@ export class EsploraProvider implements ProviderApi {
     this.providerName = spec.name
     this.backupOnly = spec.backupOnly === true
     this.budgetLimited = spec.budgetLimited === true
+    this.hourlyAllowance = spec.hourlyAllowance
   }
 
   // -------------------------------------------------------------------------
@@ -231,7 +235,7 @@ export class EsploraProvider implements ProviderApi {
     }))
   }
 
-  async getAddressTxs(address: string): Promise<RawTxInfo[]> {
+  async getAddressTxs(address: string, before?: BeforeRequest): Promise<RawTxInfo[]> {
     const enc = encodeURIComponent(address)
     const firstPageFull = this.spec.pageSize ?? CHAIN_PAGE_SIZE
     const raw: EsploraTx[] = []
@@ -250,6 +254,7 @@ export class EsploraProvider implements ProviderApi {
       // nothing to page from.
       const lastConfirmed = [...raw].reverse().find((t) => t.status?.block_height != null)
       if (lastConfirmed === undefined) break
+      before?.()
       page = await this.getJson<EsploraTx[]>(`/address/${enc}/txs/chain/${lastConfirmed.txid}`)
       if (page.length === 0) break
       raw.push(...page)
@@ -299,7 +304,7 @@ export class EsploraProvider implements ProviderApi {
     return height
   }
 
-  async getFeeOptions(): Promise<FeeOption[]> {
+  async getFeeOptions(before?: BeforeRequest): Promise<FeeOption[]> {
     // Probe the mempool-style endpoint first (mempool.space, litecoinspace, and
     // testnet variants all run the mempool codebase); on a 404-style HTTP error
     // fall back to genuine-esplora /fee-estimates. The winner is memoized so we
@@ -313,6 +318,7 @@ export class EsploraProvider implements ProviderApi {
       return opts
     } catch (err) {
       if (err instanceof TypeError) throw err // network failure -> let failover run
+      before?.()
       const opts = await this.feeFromEstimates()
       this.feeStyle = 'estimates'
       return opts

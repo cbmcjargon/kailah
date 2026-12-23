@@ -49,7 +49,8 @@ scan's own list of coins replaced the clock.
 
 A second, multi-agent review (five reviewers, each finding verified by one
 that tried to refute it) confirmed one more way the first bug happened: a
-scan goes on after an erase, and each coin read it started after the next
+scan went on after an erase (since 2.9.2 only a form's own does), and each
+coin read it started after the next
 wallet's unlock took that unlock. The scan's own unlock now travels with
 every coin read (`AddressApi.getAddressUtxos`), and a provider never takes it
 itself (check-scanner S15). It also had the health check fail, not excuse,

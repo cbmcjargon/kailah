@@ -871,7 +871,7 @@ function XSwapScreen({
           // send form's words for it (bug audit 2026-10-27, BM5).
           const message =
             state.incomplete?.utxos === true && /^Insufficient funds/.test(errMessage(e))
-              ? "Couldn't load every coin in the wallet just now — a network data service is busy or rate-limited — so this swap can't be built yet. Your coins are safe; try again in a few minutes."
+              ? "Couldn't load every coin in the wallet just now — a network data service is busy or at its hourly limit — so this swap can't be built yet. Your coins are safe; try again in a few minutes. It can take up to an hour."
               : errMessage(e)
           if (aliveRef.current) setStep({ kind: 'prepare-error', message })
         }

@@ -468,6 +468,28 @@ export function realNetworkActivity(
 }
 
 /**
+ * The real networks known to hold something, by the balances the wallet has
+ * now, whether or not they are being read again: hiding one takes a second
+ * tap. Read as "no answer yet" while a refresh was under way, a funded one
+ * was hidden by the first tap, and a scan stopped with its mode stays
+ * "loading" until the user comes back (review 2026-12-23). The pick below
+ * still waits for every answer.
+ */
+export function knownFunded(states: Parameters<typeof realNetworkActivity>[0]): RealNetworkId[] {
+  const settled = <T extends object>(slots: T): T =>
+    Object.fromEntries(
+      Object.entries(slots).map(([id, s]) => [id, s === undefined ? s : { ...s, loading: false, historyPending: false }]),
+    ) as T
+  const activity = realNetworkActivity({
+    utxo: settled(states.utxo),
+    evm: settled(states.evm),
+    sol: settled(states.sol),
+    tron: settled(states.tron),
+  })
+  return REAL_NETWORKS.filter((id) => activity[id] === 'funded')
+}
+
+/**
  * An undecided wallet's pick once every network has answered: the defaults,
  * every network with funds or history, and every one that couldn't tell.
  * Null while any network is still pending.

@@ -104,6 +104,8 @@ export interface ProviderSpec {
   backupOnly?: boolean
   /** esplora only: an hourly per-IP cap, so a 429 means the hour is spent (ProviderApi.budgetLimited) */
   budgetLimited?: boolean
+  /** esplora only: the most requests one page load sends it in an hour (ProviderApi.hourlyAllowance) */
+  hourlyAllowance?: number
 }
 
 export interface DerivedKey {
@@ -185,7 +187,8 @@ export interface ChainClient {
 //   automatic failover; exposes the ProviderApi union plus `capabilities()`
 //
 // scanner.ts
-//   scanAccount(account: AccountKeys, client: FailoverClient): Promise<AccountState>
+//   scanAccount(account: WatchAccountKeys, client: FailoverClient,
+//     opts?: { quickCheckAgainst, persist, wanted }): Promise<AccountState>
 //     — uses XpubApi when available, else per-address gap scan (gap 20)
 //
 // history.ts
@@ -324,24 +327,36 @@ export interface AccountState {
   snapshot?: true
 }
 
+/**
+ * Asked before a request goes out; it throws when the lookup must end there
+ * instead. A scan passes its own to the FailoverClient, one that throws for
+ * good once nobody wants the result, and the client asks it before every
+ * request, after a pause too. The client passes one on to the provider, which
+ * asks it before each request a lookup makes after its first (a further page
+ * of a history, a coin's funding transaction): that one also counts the
+ * request against the provider's hourlyAllowance, and throws once it is spent.
+ * A provider lets what it throws through and sends nothing after it.
+ */
+export type BeforeRequest = () => void
+
 /** Per-address provider surface (every provider implements this). */
 export interface AddressApi {
-  getAddressStats(address: string): Promise<{ balance: Balance; txCount: number }>
+  getAddressStats(address: string, before?: BeforeRequest): Promise<{ balance: Balance; txCount: number }>
   /**
    * The address's spendable coins; on a chain signed with funding
    * transactions (Dogecoin), each with its verified bytes. `session` is the
    * storeSession() of the scan that asks, taken when it began: only then are
    * the bytes kept on the device, and only while the store is still in that
-   * unlock (rawtxcache.ts). A provider never takes the session itself: a scan
-   * goes on after an erase, and a read it starts after another wallet's unlock
-   * would write the erased wallet's coins into that wallet's store (review of
-   * 2.9.1, 2026-12-18).
+   * unlock (rawtxcache.ts). A provider never takes the session itself: a
+   * form's own scan goes on after an erase, and a read it starts after another
+   * wallet's unlock would write the erased wallet's coins into that wallet's
+   * store (review of 2.9.1, 2026-12-18).
    */
-  getAddressUtxos(address: string, session?: number): Promise<Utxo[]>
-  getAddressTxs(address: string): Promise<RawTxInfo[]>
-  getRawTxHex(txid: string): Promise<string>
-  getTipHeight(): Promise<number>
-  getFeeOptions(): Promise<FeeOption[]>
+  getAddressUtxos(address: string, session?: number, before?: BeforeRequest): Promise<Utxo[]>
+  getAddressTxs(address: string, before?: BeforeRequest): Promise<RawTxInfo[]>
+  getRawTxHex(txid: string, before?: BeforeRequest): Promise<string>
+  getTipHeight(before?: BeforeRequest): Promise<number>
+  getFeeOptions(before?: BeforeRequest): Promise<FeeOption[]>
   broadcast(txHex: string): Promise<string>
   /**
    * Whether the backend knows this txid at all (mempool or confirmed): true,
@@ -399,6 +414,19 @@ export interface ProviderApi extends AddressApi {
    * failover never spends one to dodge the active provider's brief pause.
    */
   budgetLimited?: boolean
+  /**
+   * The most requests the FailoverClient sends this provider in an hour, from
+   * one page load (a reload or another window starts its own count). Every
+   * request counts, a history's further pages included. Once that many have
+   * gone out, a read passes it over (final for that read) and nothing more is
+   * sent to it. Two things count and are never refused: a broadcast, and the
+   * double-pay guard's question whether an earlier send went out (txSeen).
+   * Only practice Bitcoin's backup has one (blockstream.info, networks.ts):
+   * its real twin shares that service's hour, and a real payment is never
+   * refused by the wallet's own count. The start-up probe asks only regular
+   * providers, and none has one (check-failover M).
+   */
+  hourlyAllowance?: number
   /**
    * Serves getRawTxHex alone (SoChain for Dogecoin, sochain.ts): the
    * FailoverClient asks it for nothing else, and, as a backup, only once the

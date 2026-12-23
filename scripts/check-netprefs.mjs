@@ -9,11 +9,16 @@
 //   B. visibility: undecided shows everything, practice mirrors real, and
 //      practice never comes up empty;
 //   C. the per-engine activity classifiers: a balance of any asset is
-//      "funded", a failed or partial scan is "unknown", never "unused";
+//      "funded", a failed or partial scan is "unknown", never "unused"; and
+//      a network known to hold something is known to while it is being read
+//      again, so hiding it takes its second tap (review 2026-12-23);
 //   D. decideShown: waits for every network, keeps defaults + anything that
 //      isn't provably unused (an engine that failed to load counts as unknown);
 //      and what the pick says (autoPickNote): with nothing found on any of
-//      the nine, to check the recovery phrase (audit 2026-12-16);
+//      the nine, to check the recovery phrase (audit 2026-12-16); never in
+//      the render real mode arrives in, by what the last visit found, nor
+//      while a background check is under way or by a render its answer has
+//      overtaken (review 2026-12-23);
 //   E. wiring: every scan/poll loop in App.tsx goes through the filter, each
 //      engine chunk is requested only when engineShown says so, and the
 //      chooser's code never value-imports an engine (that would undo the
@@ -53,6 +58,12 @@ globalThis.localStorage = {
 const { webcrypto } = await import('node:crypto')
 if (!globalThis.crypto) globalThis.crypto = webcrypto
 const { readFile } = await import('node:fs/promises')
+/** a source file without its comments, so that one added beside a line a check reads fails nothing */
+const withoutComments = (src) =>
+  src
+    .replace(/\{\/\*[\s\S]*?\*\/\}/g, '')
+    .replace(/^[ \t]*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/[ \t]*)\n/gm, '')
+    .replace(/[ \t]+(?:\/\/[^\n]*|\/\*[^\n]*?\*\/[ \t]*)$/gm, '')
 
 const { unlockSecureStore, lockSecureStore, clearSecureStore, secureSet } = await import('../src/lib/securestore.ts')
 const np = await import('../src/lib/netprefs.ts')
@@ -241,6 +252,43 @@ console.log('--- C. activity ---')
     same(act, { btc: 'unused', doge: 'unknown', ltc: 'funded', base: 'unused', ethereum: 'used', arbitrum: 'unused', bnb: 'funded', sol: 'unused', tron: 'unused' }),
     JSON.stringify(act),
   )
+
+  // Hiding a network that holds something takes a second tap. Read as "no
+  // answer yet" while a refresh was under way (or a scan stopped with its mode,
+  // whose slot stays loading), a funded one went at the first (review
+  // 2026-12-23).
+  const busy = { loading: true }
+  const reading = { historyPending: true }
+  const again = {
+    utxo: { btc: u(acct(1n, 0n, 1), busy), doge: u(acct(2n, 0n, 1), busy), ltc: u(acct(0n, 3n, 1), busy) },
+    evm: { base: e({ token: 1n, ...busy }), ethereum: e({ gas: 1n, ...reading }), arbitrum: e({ others: [{ balance: 1n }], ...busy }), bnb: e({ gas: 5n, ...busy, ...reading }) },
+    sol: { sol: s({ balance: 1n, ...reading }) },
+    tron: { tron: t({ staked: 1n, ...busy }) },
+  }
+  const now = np.realNetworkActivity(again)
+  check('C24 every one of the nine that holds something is known to while it is being read again, balance or history...',
+    same(np.knownFunded(again), np.REAL_NETWORKS), np.knownFunded(again).join())
+  check('C24b ...while the automatic pick still waits for them all: the same states are "no answer yet" to it',
+    np.REAL_NETWORKS.every((id) => now[id] === 'pending') && np.decideShown(now) === null, JSON.stringify(now))
+  const nothing = {
+    utxo: { btc: u(null, busy), doge: u(acct(0n, 0n, 4), busy), ltc: u(null, { error: 'x' }) },
+    evm: { base: e({ token: null, gas: null, ...busy }), ethereum: e({ txs: [{}] }), arbitrum: e({ lookupFailed: true }), bnb: undefined },
+    sol: { sol: s({ balance: null, ...busy }) },
+    tron: {},
+  }
+  check('C24c ...and one not read yet, empty, used but empty, or that failed is not claimed to hold anything', same(np.knownFunded(nothing), []), np.knownFunded(nothing).join())
+  const failed = { error: 'x' }
+  const before = {
+    utxo: { btc: u(acct(1n, 0n, 1), failed), doge: u(acct(2n, 0n, 1), failed), ltc: u(acct(0n, 0n, 1), failed) },
+    evm: { base: e({ token: 1n, ...failed }), ethereum: e({ ...failed }), arbitrum: e({ token: 3n, ...failed }), bnb: e({ ...failed }) },
+    sol: { sol: s({ balance: 4n, ...failed }) },
+    tron: { tron: t({ ...failed }) },
+  }
+  check('C24e a network whose last refresh failed is still known to hold what was read before it', same(np.knownFunded(before), ['btc', 'doge', 'base', 'arbitrum', 'sol']), np.knownFunded(before).join())
+  const [appSrc, settings] = await Promise.all(['App.tsx', 'components/SettingsModal.tsx'].map((f) => readFile(new URL(`../src/${f}`, import.meta.url), 'utf8')))
+  check('C24d Settings asks for the second tap by that list',
+    /const fundedNetworks = knownFunded\(\{ utxo: chainStates, evm: evmStates, sol: solStates, tron: tronStates \}\)/.test(appSrc) && /fundedNetworks=\{fundedNetworks\}/.test(appSrc) &&
+      /if \(fundedNetworks\.includes\(id\) && armedHide !== id\) \{/.test(settings))
 }
 
 // ===========================================================================
@@ -278,6 +326,17 @@ console.log('--- D. decideShown ---')
   check('D7c the wallet\'s automatic pick says what autoPickNote says, from the same activity it decided on, and only when this window made the pick (decideNetworks: another window\'s choice is taken up silently)',
     /const shown = decideShown\(activity\)/.test(app) && /const note = outcome\.picked \? autoPickNote\(activity, outcome\.prefs\.shown\) : null\n\s*if \(note !== null\) pushToast\('Networks', note\)/.test(app) &&
       !/now hidden and not checked/.test(app))
+  const code = withoutComments(app)
+  check('D7d ...and not in the render real mode arrives in: the scans just started show as loading only in the next one, and until then the states are the last visit\'s (one with 5 LTC found since hid Litecoin)',
+    /const pickModeRef = useRef<NetMode \| null>\(null\)\n\s+useEffect\(\(\) => \{\n\s+const arrived = pickModeRef\.current !== mode\n\s+pickModeRef\.current = mode\n\s+if \(mode !== 'real' \|\| netPrefs !== null \|\| pickedRef\.current \|\| arrived\) return\n/.test(code))
+  check('D7e ...nor while a background check of Bitcoin, Dogecoin or Litecoin is under way, which shows as no loading: made by the answer before, the pick hid Litecoin while its scan was reading 5 LTC that had just arrived, and stopped that scan',
+    /\|\| arrived\) return\n\s+if \(chainsForMode\('real'\)\.some\(\(c\) => scanInFlightRef\.current\[c\.id\] === true\)\) return\n/.test(code) &&
+      /\n\s+scanInFlightRef\.current\[key\] = true\n\s+const seq = /.test(code))
+  // what makes React run the pick again: the list its effect ends with
+  const pickedFrom = [...code.matchAll(/if \(chainStatesRef\.current !== chainStates\) return\n[\s\S]*?\n  \}, \[([^\]]*)\]\)/g)].map((m) => m[1].split(',').map((s) => s.trim()))
+  check('D7f ...nor by a render that check\'s answer has overtaken: written at once, it is in the next render, and with the page 40 ms behind the pick still went by the one before ("Received 3 LTC", and Litecoin hidden). Each newer state runs it again, so it is never put off for good',
+    /=== true\)\) return\n\s+if \(chainStatesRef\.current !== chainStates\) return\n\s+const activity = realNetworkActivity\(\n\s+\{ utxo: chainStates, /.test(code) && pickedFrom.length === 1 && ['mode', 'netPrefs', 'chainStates', 'evmStates', 'solStates', 'tronStates'].every((s) => pickedFrom[0].includes(s)) &&
+      /const putSlot = useCallback\(\(key: string, slot: ChainUiState\) => \{\n\s+chainStatesRef\.current = \{ \.\.\.chainStatesRef\.current, \[key\]: slot \}\n\s+setChainStates\(/.test(code) && /\n  chainStatesRef\.current = chainStates\n/.test(code))
 }
 
 // ===========================================================================
@@ -650,10 +709,16 @@ console.log('--- J. a balance shown before its history is read (review 2026-10-3
   }
   check('J4b locking forgets refreshes under way', /accountRefreshAtRef\.current = \{\}/.test(app))
   check('J3b a history with rows missing counts as a failed lookup', /othersRes\.status === 'rejected' \|\| txsRes\.value\.partial === true/.test(app))
-  for (const card of ['EvmCard', 'SolCard', 'TronCard']) {
-    const src = await readFile(new URL(`../src/components/${card}.tsx`, import.meta.url), 'utf8')
-    check(`J5 ${card} says when activity couldn't load, and that the balance is current`,
-      /lookupFailed === true && !loading/.test(src) && /Some activity couldn&rsquo;t load just now/.test(src) && /balance above\s+is current/.test(src))
+  // The figure named is the one that is always read whole. The stake, USDC or
+  // USDT may be what failed, and is then missing from the card with no other
+  // word, so "your balance isn't affected" was untrue there. And never that the
+  // balance is current: failed background checks say nothing, and the note stood
+  // for hours over one that wasn't (reviews 2026-12-23).
+  for (const [card, figure] of [['EvmCard', 'The balance above'], ['SolCard', 'The SOL balance above'], ['TronCard', 'The TRX balance above']]) {
+    const src = withoutComments(await readFile(new URL(`../src/components/${card}.tsx`, import.meta.url), 'utf8'))
+    const note = src.match(/\{lookupFailed === true && !loading && \(\s*<p className="zero-state" role="status">([\s\S]*?)<\/p>/)?.[1].replace(/\s+/g, ' ').trim()
+    check(`J5 ${card} says when activity couldn't load, and that "${figure}" isn't affected: that figure alone, and never that it is current`,
+      note === `Some activity couldn&rsquo;t load just now; the wallet will try again. ${figure} isn&rsquo;t affected.` && src.split('lookupFailed === true').length === 2)
   }
 }
 

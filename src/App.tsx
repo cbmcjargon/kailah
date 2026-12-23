@@ -27,8 +27,15 @@ import type {
 import { CHAINS, chainsForMode } from './lib/networks'
 import { deriveAccount } from './lib/keys'
 import { expectCredit, newAlertBook, receivedAmount, utxoAlertBaseline, utxoReceived, type UtxoScan } from './lib/alerts'
-import { scanAccount } from './lib/scanner'
-import { afterScanFailure, partialRescanDue, pollDue, pollMayStart, type PollBackoff } from './lib/pollbackoff'
+import { ScanStopped, scanAccount } from './lib/scanner'
+import {
+  afterScanFailure,
+  partialRescanDue,
+  pollDue,
+  pollMayStart,
+  scanStillWanted,
+  type PollBackoff,
+} from './lib/pollbackoff'
 import {
   forgetStateSnapshot,
   loadStateSnapshot,
@@ -71,6 +78,7 @@ import {
   decideShown,
   engineShown,
   isNetworkShown,
+  knownFunded,
   loadNetworkPrefs,
   networksForMode,
   onNetworkPrefsChange,
@@ -96,6 +104,7 @@ import {
   storageSet,
   yyyymmdd,
   type ChainStates,
+  type ChainUiState,
 } from './components/ui'
 
 // Ledger import: the device protocols are their own chunk, fetched when it opens.
@@ -397,6 +406,9 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   const scanInFlightRef = useRef<Partial<Record<string, boolean>>>({})
   // when each slot last had a full scan: a partial one heals on a slow cadence
   const fullScanAtRef = useRef<Partial<Record<string, number>>>({})
+  // a full refresh the user asked for that its mode's end, or hiding its
+  // network, stopped or dropped: the slot's next scan makes it (takeFullAsked)
+  const fullAskedRef = useRef<Partial<Record<string, boolean>>>({})
   // Set when a manual refresh piggybacks on an in-flight silent scan, so that
   // scan's failure is surfaced instead of staying quiet.
   const escalatedRef = useRef<Partial<Record<string, boolean>>>({})
@@ -404,11 +416,18 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   const pollBackoffRef = useRef<Partial<Record<string, PollBackoff>>>({})
   // when each EVM, Solana or TRON refresh under way started (pollMayStart)
   const accountRefreshAtRef = useRef<Partial<Record<string, number>>>({})
+  // The wallet has locked or been erased: this session refreshes nothing any
+  // more. A send whose answer came after the lock still asked for a refresh,
+  // and up to 46 requests went out for a wallet nobody had open (review
+  // 2026-12-23).
+  const endedRef = useRef(false)
 
   // Orphans every in-flight scan by advancing (never resetting) the per-chain
   // sequence numbers — a reset would let a pre-lock response reuse a fresh
-  // session's sequence number and land after re-unlock.
+  // session's sequence number and land after re-unlock. It also ends the
+  // session for every refresh (endedRef), so only a lock or an erase calls it.
   const orphanBalanceFetches = useCallback(() => {
+    endedRef.current = true
     // every UTXO slot: the seed chains plus any hardware account ever scanned
     for (const id of new Set([...Object.keys(CHAINS), ...Object.keys(balanceSeqRef.current)])) {
       balanceSeqRef.current[id] = (balanceSeqRef.current[id] ?? 0) + 1
@@ -448,8 +467,25 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
     [],
   )
 
+  // What a slot shows, in the ref too, at once: a refresh queued behind a
+  // scan starts as that scan settles, before React renders, and measured from
+  // the state before it, it scanned Dogecoin in full a second time or put the
+  // old activity back over the new (review 2026-12-23).
+  const putSlot = useCallback((key: string, slot: ChainUiState) => {
+    chainStatesRef.current = { ...chainStatesRef.current, [key]: slot }
+    setChainStates((s) => ({ ...s, [key]: slot }))
+  }, [])
+
+  /** Whether the slot's next scan owes the user a full one; asking settles it. */
+  const takeFullAsked = useCallback((key: string): boolean => {
+    const asked = fullAskedRef.current[key] === true
+    delete fullAskedRef.current[key]
+    return asked
+  }, [])
+
   const refreshSlot = useCallback(
     (key: string, opts?: { silent?: boolean; quick?: boolean }) => {
+      if (endedRef.current) return
       const slot = resolveSlot(key)
       if (slot === null) return
       const { chain, account, label } = slot
@@ -501,19 +537,36 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
       // scan until the balance moves, missing coins or history and all: it
       // gets a full scan again every PARTIAL_RESCAN_MS, not every poll
       // (pollbackoff.ts partialRescanDue; DOGE stays quick, for BlockCypher's
-      // budget).
+      // budget). Practice Bitcoin stays quick while its backup answers: a full
+      // scan that the wallet's own hourly allowance cuts short is a partial
+      // one, and one every ten minutes spent that allowance for good (review
+      // 2026-12-23).
       const snapshotOnly = baseline?.snapshot === true
       const budgetChain = chain.providers[0]?.kind === 'blockcypher'
+      const onBackup = () => getClient(chain).onBackup()
+      const stayQuick = budgetChain || (!chain.mainnet && onBackup())
       const partialDue = partialRescanDue(baseline, fullScanAtRef.current[key], Date.now())
       const prevAccount =
-        opts?.quick === true && baseline !== undefined && (budgetChain || (!snapshotOnly && !partialDue))
+        opts?.quick === true && baseline !== undefined && (stayQuick || (!snapshotOnly && !partialDue))
           ? baseline
           : undefined
+      const fullScanBefore = fullScanAtRef.current[key]
       if (prevAccount === undefined) fullScanAtRef.current[key] = Date.now()
+      const inMode = () => chainsForMode(modeRef.current).some((c) => c.id === chain.id)
+      // a Ledger account always shows: the chooser governs the seed's networks
+      const shown = () => !(key in CHAINS) || isNetworkShown(netPrefsRef.current, key)
       // a slot removed meanwhile (a Ledger account) keeps no address map (BM29)
       scanAccount(account, getClient(chain), {
         ...(prevAccount !== undefined && { quickCheckAgainst: prevAccount }),
         persist: isCurrent,
+        // a scan nobody waits for any more stops asking (pollbackoff.ts)
+        wanted: () =>
+          scanStillWanted({
+            current: isCurrent(),
+            shown: shown(),
+            inMode: inMode(),
+            scarce: budgetChain || (chain.mainnet && onBackup()),
+          }),
       })
         .then((state) => {
           if (!isCurrent()) return
@@ -528,16 +581,16 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           if (state.incomplete?.balance === true) {
             const kept = chainStatesRef.current[key]?.account
             const keepLast = kept != null && kept.incomplete?.balance !== true
-            setChainStates((s) => ({
-              ...s,
-              [key]: keepLast
+            putSlot(
+              key,
+              keepLast
                 ? {
                     account: kept,
                     loading: false,
                     error: "Couldn't read every address just now — showing the last complete balance.",
                   }
                 : { account: state, loading: false, error: null },
-            }))
+            )
             return
           }
           // the growth, less what the account's own sends that left the network
@@ -557,13 +610,24 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           }
           escalatedRef.current[key] = false
           saveStateSnapshot(key, state)
-          setChainStates((s) => ({
-            ...s,
-            [key]: { account: state, loading: false, error: null },
-          }))
+          putSlot(key, { account: state, loading: false, error: null })
         })
         .catch((e: unknown) => {
           if (!isCurrent()) return
+          if (e instanceof ScanStopped) {
+            // Its mode was left, or its network hidden: nothing failed and no
+            // card shows this slot, so no error and no wait before the next
+            // poll. Its slot stays "loading", which is so: coming back scans it
+            // again, and an undecided wallet's pick (netprefs.ts) must read it
+            // as no answer yet, never go by the snapshot it may still hold.
+            // Nor does it count as the slot's last full scan, and one the user
+            // asked for is still owed.
+            escalatedRef.current[key] = false
+            if (fullScanBefore === undefined) delete fullScanAtRef.current[key]
+            else fullScanAtRef.current[key] = fullScanBefore
+            if (opts?.silent !== true && opts?.quick !== true) fullAskedRef.current[key] = true
+            return
+          }
           pollBackoffRef.current[key] = afterScanFailure(pollBackoffRef.current[key], Date.now())
           const escalated = escalatedRef.current[key] === true
           escalatedRef.current[key] = false
@@ -588,17 +652,18 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
             scanInFlightRef.current[key] = false
             // A refresh arrived mid-scan: honor it now, as asked (a tap is a
             // real full scan, so it always produces fresh data) — unless the
-            // network has been hidden meanwhile.
+            // network has been hidden meanwhile, or its mode left: then the
+            // scan that coming back starts makes it.
             const queued = pendingManualScanRef.current[key]
             if (queued !== undefined) {
               delete pendingManualScanRef.current[key]
-              const shown = !(key in CHAINS) || shownIn([CHAINS[key as ChainId]], netPrefsRef.current).length > 0
-              if (shown) refreshSlotRef.current?.(key, queued.quick ? { quick: true } : undefined)
+              if (!queued.quick) fullAskedRef.current[key] = true
+              if (inMode() && shown()) refreshSlotRef.current?.(key, takeFullAsked(key) ? undefined : { quick: true })
             }
           }
         })
     },
-    [pushToast, resolveSlot],
+    [pushToast, resolveSlot, putSlot, takeFullAsked],
   )
   refreshSlotRef.current = refreshSlot
 
@@ -617,7 +682,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
     (chain: EvmChainConfig, opts?: { silent?: boolean; quick?: boolean }) => {
       const lib = evmRef.current
       const key = evmKeyRef.current
-      if (lib === null || key === null) return
+      if (endedRef.current || lib === null || key === null) return
       if (opts?.silent === true && !pollMayStart(accountRefreshAtRef.current[chain.id], Date.now())) return
       accountRefreshAtRef.current[chain.id] = Date.now()
       const seq = (evmSeqRef.current[chain.id] ?? 0) + 1
@@ -700,7 +765,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
       const lib = solRef.current
       // the key for THIS chain's mode, whatever mode the UI shows right now
       const key = chain.mainnet ? solKeysRef.current?.real : solKeysRef.current?.practice
-      if (lib === null || key === undefined) return
+      if (endedRef.current || lib === null || key === undefined) return
       if (opts?.silent === true && !pollMayStart(accountRefreshAtRef.current[chain.id], Date.now())) return
       accountRefreshAtRef.current[chain.id] = Date.now()
       const seq = (solSeqRef.current[chain.id] ?? 0) + 1
@@ -799,7 +864,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
     (chain: TronChainConfig, opts?: { silent?: boolean; quick?: boolean }) => {
       const lib = tronRef.current
       const key = chain.mainnet ? tronKeysRef.current?.real : tronKeysRef.current?.practice
-      if (lib === null || key === undefined) return
+      if (endedRef.current || lib === null || key === undefined) return
       if (opts?.silent === true && !pollMayStart(accountRefreshAtRef.current[chain.id], Date.now())) return
       accountRefreshAtRef.current[chain.id] = Date.now()
       const seq = (tronSeqRef.current[chain.id] ?? 0) + 1
@@ -905,31 +970,33 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   // and the follow-up scan runs in quick mode (a handful of requests,
   // critical for DOGE's hourly BlockCypher budget; the scanner escalates to a
   // full walk on its own when the quick pass detects a change).
-  const startChain = useCallback(
-    (chain: ChainConfig) => {
-      const account = accountsRef.current[chain.id]
-      let hasSnapshot = chainStatesRef.current[chain.id]?.account != null
+  // A Ledger account's first scan goes the same way, its snapshot kept by
+  // slot and held to its own public keys.
+  const startSlot = useCallback(
+    (key: string, account: WatchAccountKeys) => {
+      let hasSnapshot = chainStatesRef.current[key]?.account != null
       if (!hasSnapshot) {
-        const snap = loadStateSnapshot(chain.id)
+        const snap = loadStateSnapshot(key)
         // Only hydrate a snapshot whose every address re-derives from this
         // wallet's keys — a tampered or foreign-wallet snapshot is discarded.
         if (snap !== null && snapshotMatchesAccount(snap, account)) {
           hasSnapshot = true
-          // Write the ref synchronously too: refreshChain reads its quick-mode
-          // baseline through the ref in this same tick, before React re-renders.
-          chainStatesRef.current = {
-            ...chainStatesRef.current,
-            [chain.id]: { account: snap, loading: false, error: null },
-          }
-          setChainStates((s) => ({
-            ...s,
-            [chain.id]: { account: snap, loading: false, error: null },
-          }))
+          // (putSlot's ref write: refreshSlot reads its quick-mode baseline
+          // through the ref in this same tick, before React re-renders)
+          putSlot(key, { account: snap, loading: false, error: null })
         }
       }
-      refreshChain(chain, hasSnapshot ? { quick: true } : undefined)
+      // Behind a scan still under way a quick one is enough: it is measured
+      // from what that scan finds, and runs in full if it finds nothing. A
+      // full one the user asked for before leaving is still made.
+      const quick = !takeFullAsked(key) && (hasSnapshot || scanInFlightRef.current[key] === true)
+      refreshSlot(key, quick ? { quick: true } : undefined)
     },
-    [refreshChain],
+    [refreshSlot, putSlot, takeFullAsked],
+  )
+  const startChain = useCallback(
+    (chain: ChainConfig) => startSlot(chain.id, accountsRef.current[chain.id]),
+    [startSlot],
   )
 
   // scan the shown UTXO networks on unlock and on mode change. Hidden ones
@@ -957,7 +1024,8 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   }, [mode, tron.lib, tronKey, refreshTron])
 
   // ---- networks shown: a new choice ---------------------------------------
-  // Hiding just stops scanning and polling (in-flight scans settle unseen).
+  // Hiding stops scanning and polling: a UTXO scan under way stops too
+  // (refreshSlot's `wanted`), a refresh of another engine settles unseen.
   // Showing starts a normal refresh of whatever appeared in the current mode —
   // in practice mode that is the test twin, if any. An engine not loaded yet
   // loads now (its `wanted` flips on this render) and its effect above runs
@@ -998,9 +1066,24 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   // Never hides funds the user already holds. The pick is stored only while
   // storage holds no choice at all (decideNetworks): one another window made
   // meanwhile stands, and is taken up here instead.
+  // Nor is it made in the render real mode arrives in: the scans the effects
+  // above have just started show as loading only in the next one, and until
+  // then the states are the last visit's. One with 5 LTC found since hid
+  // Litecoin (review 2026-12-23).
+  // Nor while a background check of a UTXO network is under way: that one
+  // never shows as loading, and may have just seen coins arrive. Picked by the
+  // answer before, Litecoin was hidden, which stopped the very scan that was
+  // reading them, and nothing said so (review 2026-12-23). Nor by a render that
+  // check's answer has overtaken: it is written at once (putSlot), and on a slow
+  // phone this effect can still be the one before's; the next render brings it.
   const pickedRef = useRef(false)
+  const pickModeRef = useRef<NetMode | null>(null)
   useEffect(() => {
-    if (mode !== 'real' || netPrefs !== null || pickedRef.current) return
+    const arrived = pickModeRef.current !== mode
+    pickModeRef.current = mode
+    if (mode !== 'real' || netPrefs !== null || pickedRef.current || arrived) return
+    if (chainsForMode('real').some((c) => scanInFlightRef.current[c.id] === true)) return
+    if (chainStatesRef.current !== chainStates) return
     const activity = realNetworkActivity(
       { utxo: chainStates, evm: evmStates, sol: solStates, tron: tronStates },
       { evm: evm.failed, sol: sol.failed, tron: tron.failed },
@@ -1033,23 +1116,11 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   // Hardware accounts get their own effect: adding or removing one must not
   // re-poll every other chain (DOGE's BlockCypher budget).
   useEffect(() => {
-    // This mode's chains only: same snapshot-then-quick rule,
-    // their snapshots keyed by slot, validated against their own public keys.
+    // This mode's chains only
     for (const hw of hwAccounts) {
-      if (!chainsForMode(mode).some((c) => c.id === hw.chain)) continue
-      const key = hardwareSlotKey(hw.record)
-      let hasSnapshot = chainStatesRef.current[key]?.account != null
-      if (!hasSnapshot) {
-        const snap = loadStateSnapshot(key)
-        if (snap !== null && snapshotMatchesAccount(snap, hw)) {
-          hasSnapshot = true
-          chainStatesRef.current = { ...chainStatesRef.current, [key]: { account: snap, loading: false, error: null } }
-          setChainStates((s) => ({ ...s, [key]: { account: snap, loading: false, error: null } }))
-        }
-      }
-      refreshHw(hw, hasSnapshot ? { quick: true } : undefined)
+      if (chainsForMode(mode).some((c) => c.id === hw.chain)) startSlot(hardwareSlotKey(hw.record), hw)
     }
-  }, [mode, hwAccounts, refreshHw])
+  }, [mode, hwAccounts, startSlot])
 
   // background polling while unlocked, so received coins surface as alerts.
   // BlockCypher (DOGE) polls slower to stay far inside its free-tier limits,
@@ -1293,6 +1364,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
       // account spun until lock (bug audit 2026-10-27, BM29)
       delete scanInFlightRef.current[key]
       delete pendingManualScanRef.current[key]
+      delete fullAskedRef.current[key]
       delete escalatedRef.current[key]
       delete lastTotalsRef.current[key]
       setChainStates((s) => {
@@ -1408,13 +1480,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   const hiddenCount = networksForMode(mode).filter((id) => !isNetworkShown(netPrefs, id)).length
   const shownNetworks = networksForMode(mode).filter((id) => isNetworkShown(netPrefs, id))
   // real networks known to hold something — hiding one of these takes a second tap
-  const realActivity = realNetworkActivity({
-    utxo: chainStates,
-    evm: evmStates,
-    sol: solStates,
-    tron: tronStates,
-  })
-  const fundedNetworks = REAL_NETWORKS.filter((id) => realActivity[id] === 'funded')
+  const fundedNetworks = knownFunded({ utxo: chainStates, evm: evmStates, sol: solStates, tron: tronStates })
 
   return (
     <>

@@ -131,7 +131,7 @@ export default function EvmCard({
       {lookupFailed === true && !loading && (
         <p className="zero-state" role="status">
           Some activity couldn&rsquo;t load just now; the wallet will try again. The balance above
-          is current.
+          isn&rsquo;t affected.
         </p>
       )}
 

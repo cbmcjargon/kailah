@@ -997,6 +997,20 @@ console.log('--- G. every card\'s sparkline has a price-history source (audit 20
   check('G3 SOL\'s history is asked of CoinGecko by the id the Solana config names ("solana"), and comes from Coinbase\'s SOL-USD candles when CoinGecko fails',
     urls[0] === gecko(SOL_CHAINS.sol.coingeckoId) && urls[1]?.startsWith('https://api.exchange.coinbase.com/products/SOL-USD/candles') === true && solBackup.length > 1,
     `${urls.join(' ')} → ${solBackup.length} points`)
+  // Coinbase Exchange quotes USDC in no USD product: USDC-USD answered 404 in
+  // every release walk (2.9.0 and 2.9.1), and its product list of 2026-12-22
+  // has USDC against seven other currencies only.
+  geckoDown = true
+  const beforeUsdc = urls.length
+  const usdcBackup = await prices.fetchPriceHistory('USDC')
+  const usdcAsked = urls.slice(beforeUsdc)
+  geckoDown = false
+  check('G3b USDC\'s history has no Coinbase fallback (Coinbase Exchange has no USDC-USD product): with CoinGecko failing it asks nothing more and draws no line, cached nowhere, so G4\'s next call asks CoinGecko again',
+    usdcAsked.length === 1 && usdcAsked[0] === gecko('usd-coin') && usdcBackup.length === 0 && !urls.some((u) => u.includes('USDC-USD')),
+    usdcAsked.join(' '))
+  const priceSrc = readFileSync(new URL('../src/lib/prices.ts', import.meta.url), 'utf8')
+  check('G3c the coins with that second source are Bitcoin, Dogecoin, Litecoin, ETH and SOL (Coinbase Exchange quotes BNB in dollars too, which isn\'t used)',
+    /const COINBASE_PRODUCT: Record<string, string> = \{\n  BTC: 'BTC-USD',\n  DOGE: 'DOGE-USD',\n  LTC: 'LTC-USD',\n  ETH: 'ETH-USD',\n  SOL: 'SOL-USD',\n\}\n/.test(priceSrc))
   const points = {}
   for (const s of symbols) points[s] = (await prices.fetchPriceHistory(s)).length
   check('G4 every symbol a card draws a sparkline for gets a 7-day history, BNB (from CoinGecko\'s "binancecoin") and SOL included: both had no source, so their cards drew none (audit 2026-12-16, engines-7)',

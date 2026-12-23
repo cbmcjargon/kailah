@@ -229,7 +229,7 @@ export default function SendModal({
           // behind. Refuse rather than underspend.
           if (sendMax && state.incomplete?.utxos === true) {
             throw new Error(
-              "Couldn't load every coin in the wallet just now, so a MAX send could leave some behind. Try again in a moment.",
+              "Couldn't load every coin in the wallet just now, so a MAX send could leave some behind. Try again in a few minutes; it can take up to an hour.",
             )
           }
           if (isHardwareAccount(account)) {
@@ -267,7 +267,7 @@ export default function SendModal({
           // enough funds" isn't true. Say what is (bug audit 2026-10-27, BM5).
           const message =
             state.incomplete?.utxos === true && /^Insufficient funds/.test(errMessage(e))
-              ? "Couldn't load every coin in the wallet just now — a network data service is busy or rate-limited — so this send can't be built yet. Your coins are safe; try again in a few minutes."
+              ? "Couldn't load every coin in the wallet just now — a network data service is busy or at its hourly limit — so this send can't be built yet. Your coins are safe; try again in a few minutes. It can take up to an hour."
               : errMessage(e)
           if (aliveRef.current) setStep({ kind: 'prepare-error', message })
         }

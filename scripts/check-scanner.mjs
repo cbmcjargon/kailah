@@ -17,7 +17,14 @@
 //  • a complete Dogecoin scan lets go of the funding transactions on the
 //    device that no coin needs any more; an incomplete one, or a segwit
 //    chain's, of none; a scan that goes on after an erase writes nothing
-//    into the next wallet's store (2.9.1).
+//    into the next wallet's store (2.9.1);
+//  • a restore on practice Bitcoin's backup sends it no more than its hourly
+//    allowance; once that is used up, a second scan within the hour sends it
+//    nothing (2026-12-22);
+//  • a scan nobody wants any more (its mode left, its network hidden, the
+//    wallet locked or erased, its Ledger account removed) stops asking, and
+//    reads as no failure and no answer; and after a lock no refresh starts
+//    (2.9.2).
 const store = new Map()
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -29,7 +36,7 @@ const { CHAINS } = await import('../src/lib/networks.ts')
 const { scanAccount } = await import('../src/lib/scanner.ts')
 const { unlockSecureStore } = await import('../src/lib/securestore.ts')
 const { snapshotMatchesAccount } = await import('../src/lib/statecache.ts')
-const { lockSecureStore } = await import('../src/lib/securestore.ts')
+const { lockSecureStore, securePersisted } = await import('../src/lib/securestore.ts')
 const addrcache = await import('../src/lib/addrcache.ts')
 
 const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
@@ -85,7 +92,7 @@ check("another wallet's snapshot rejected", !snapshotMatchesAccount(base, derive
 // The caches persist as AES-GCM ciphertext under a seed-derived key: lock
 // drops the key and the mirror; unlock with the same seed restores the data;
 // unlock with another seed (or tampering) yields nothing.
-await new Promise((r) => setTimeout(r, 50)) // let the background persist land
+await securePersisted('addrmap') // the background persist has landed (a fixed 50 ms was too short on a busy machine)
 const blob = store.get('kailah.sec.addrmap')
 check('cache persisted as an opaque blob (no JSON, no xpub in the clear)',
   typeof blob === 'string' && blob.includes('.') && !/[{}"]/.test(blob) && !blob.includes(acct.xpubs.xpub.slice(0, 12)), String(blob).slice(0, 40))
@@ -175,11 +182,16 @@ check('tampered blob is rejected (reads empty, no throw)', addrcache.get(acct.xp
     !partialRescanDue(undefined, undefined, T0)
   check('S4b ...and a real scan that missed coins, or history (review of round 2, 2026-12-16), is scanned in full again every 10 minutes, not left until the balance moves; never a snapshot, and Dogecoin stays quick (review 2026-10-28)',
     rule && /const partialDue = partialRescanDue\(baseline, fullScanAtRef\.current\[key\], Date\.now\(\)\)/.test(app) &&
-      /\(budgetChain \|\| \(!snapshotOnly && !partialDue\)\)/.test(app) && /if \(prevAccount === undefined\) fullScanAtRef\.current\[key\] = Date\.now\(\)/.test(app))
+      /\(stayQuick \|\| \(!snapshotOnly && !partialDue\)\)/.test(app) && /if \(prevAccount === undefined\) fullScanAtRef\.current\[key\] = Date\.now\(\)/.test(app))
+  check('S4c so does practice Bitcoin while its backup answers: a full scan its hourly allowance cuts short is a partial one, and one every 10 minutes spent that allowance for good (review 2026-12-23)',
+    /const budgetChain = chain\.providers\[0\]\?\.kind === 'blockcypher'\n\s+const onBackup = \(\) => getClient\(chain\)\.onBackup\(\)\n\s+const stayQuick = budgetChain \|\| \(!chain\.mainnet && onBackup\(\)\)\n/.test(app))
   check('S5 a partial scan keeps the last complete balance on screen, with a note (BM4)', /const keepLast = kept != null && kept\.incomplete\?\.balance !== true/.test(app) && /showing the last complete balance/.test(app))
   check('S6 a rescan queued mid-scan runs as asked (quick stays quick) and not for a network hidden since (BL11)',
-    /pendingManualScanRef\.current\[key\] = \{ quick: opts\?\.quick === true/.test(app) && /if \(shown\) refreshSlotRef\.current\?\.\(key, queued\.quick \? \{ quick: true \} : undefined\)/.test(app))
-  check('S7 a chain whose backup is answering polls on the slow, 10-minute cadence (BL7)', /getClient\(chain\)\.onBackup\(\)/.test(app) && /poll\('slow'\), 600_000/.test(app))
+    /pendingManualScanRef\.current\[key\] = \{ quick: opts\?\.quick === true && \(queued === undefined \|\| queued\.quick\) \}/.test(app) &&
+      /if \(!queued\.quick\) fullAskedRef\.current\[key\] = true\n\s+if \(inMode\(\) && shown\(\)\) refreshSlotRef\.current\?\.\(key, takeFullAsked\(key\) \? undefined : \{ quick: true \}\)\n/.test(app))
+  check('S7 a chain whose backup is answering polls on the slow, 10-minute cadence (BL7)',
+    /const slowChain = \(chain: ChainConfig\) =>\n\s+chain\.providers\[0\]\?\.kind === 'blockcypher' \|\| getClient\(chain\)\.onBackup\(\)\n/.test(app) &&
+      (app.match(/slowChain\(chain\) === \(cadence === 'slow'\)/g) ?? []).length === 2 && /poll\('slow'\), 600_000/.test(app))
   const card = read('components/ChainCard.tsx')
   check('S8 a possibly-low balance is marked and never reads "Nothing here yet" (BM4)', /const isEmpty = balance !== null && !partialBalance/.test(card) && /balance may be higher/.test(card))
   const send = read('components/SendModal.tsx')
@@ -488,9 +500,10 @@ check('tampered blob is rejected (reads empty, no throw)', addrcache.get(acct.xp
 }
 
 // --- a scan that goes on after an erase writes nothing into the next wallet (review of 2.9.1) ---
-// Shell's erase doesn't reload the page and nothing cancels a scan under way:
-// its addresses were worked out before the keys were zeroed, so it goes on
-// reading coins. Each read used to take the unlock it found when it started,
+// Shell's erase doesn't reload the page. Until 2.9.2 nothing stopped a scan
+// under way; the dashboard's now stops (S17 on), and a form's own scan still
+// goes on: its addresses were worked out before the keys were zeroed, so it
+// goes on reading coins. Each read used to take the unlock it found when it started,
 // so a read after another wallet's unlock wrote the erased wallet's funding
 // transaction into that wallet's store. The scan's own unlock travels with
 // every read now (AddressApi.getAddressUtxos). Real modules, a fake network.
@@ -594,6 +607,489 @@ check('tampered blob is rejected (reads empty, no throw)', addrcache.get(acct.xp
     !control.erased && control.coins === 2 && control.leaked === 2 && control.onDisk, JSON.stringify(control))
   sec.lockSecureStore()
   await sec.unlockSecureStore(MNEMONIC)
+}
+
+// --- a restore on a backup stops at its hourly allowance (2026-12-22) ---------
+// With mempool.space down, a restore of the public test wallet's practice
+// account (209 used addresses) sent blockstream.info, the backup, 753
+// requests in 25 s, past the 700 or so an hour it gives an IP: the scan runs
+// eight lookups at a time and nothing bounded what one scan may spend there.
+// The real scanner and providers, on an account where every address has
+// history; then on one whose walk fits the allowance and whose coins don't.
+{
+  const { createFailoverClient, buildProviders } = await import('../src/lib/api.ts')
+  const acctT = deriveAccount(MNEMONIC, CHAINS['btc-testnet'])
+  const realFetch = globalThis.fetch
+  const sent = []
+  const stats = (used) => ({
+    chain_stats: { funded_txo_sum: used ? 3000 : 0, spent_txo_sum: used ? 2000 : 0, tx_count: used ? 2 : 0 },
+    mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0, tx_count: 0 },
+  })
+  const place = new Map()
+  for (let b = 0; b <= 1; b++) for (let i = 0; i <= 160; i++) place.set(acctT.address(b, i).address, i)
+  let usedUpTo = Number.POSITIVE_INFINITY
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (!u.startsWith('https://blockstream.info/testnet4/api/')) throw new TypeError('Load failed')
+    sent.push(u)
+    if (u.endsWith('/blocks/tip/height')) return new Response('120000', { status: 200 })
+    const m = /\/address\/([^/]+)$/.exec(u)
+    if (m !== null) return new Response(JSON.stringify(stats((place.get(m[1]) ?? 0) <= usedUpTo)), { status: 200 })
+    return new Response('[]', { status: 200 })
+  }
+  try {
+    const client = createFailoverClient(buildProviders(CHAINS['btc-testnet']))
+    const outcome = async () => {
+      try {
+        await scanAccount(acctT, client)
+        return null
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e)
+      }
+    }
+    const first = await outcome()
+    const firstSent = sent.length
+    const second = await outcome()
+    const OWN = /^Couldn't reach the network data service, and its backup has had all the requests this wallet sends it in an hour\. /
+    check('S16 a restore with more to look up than the backup\'s hourly allowance, mempool.space down: blockstream.info is sent 400 requests, testnet4\'s allowance, and the card gets the message that says so, as it is (the 2026-12-22 walk sent it 753)',
+      firstSent === 400 && OWN.test(first ?? ''), `${firstSent} sent; ${first?.slice(0, 90)}`)
+    check('S16b a second scan within the hour sends it nothing and fails the same way',
+      sent.length === firstSent && OWN.test(second ?? ''), `${sent.length - firstSent} more sent; ${second?.slice(0, 50)}`)
+    // 91 used addresses on each branch: the walk is 224 lookups (28 batches of
+    // four a branch), so the coins and histories of 182 addresses run past 400
+    usedUpTo = 90
+    sent.length = 0
+    store.delete('kailah.tipcache.v1')
+    const fresh = createFailoverClient(buildProviders(CHAINS['btc-testnet']))
+    const cut = await scanAccount(acctT, fresh)
+    check('S16c one whose addresses were all read before the allowance ran out has its whole balance, and says that coins and history are missing',
+      sent.length === 400 && cut.balance.confirmed === 182_000n && cut.incomplete?.balance === false && cut.incomplete.utxos === true && cut.incomplete.history === true,
+      `${sent.length} sent; ${cut.balance.confirmed}, ${JSON.stringify(cut.incomplete)}`)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
+
+// --- a scan stops once nobody wants it (2.9.2) ---------------------------------
+// A restore starts in practice mode. Switching to real networks at once left
+// the practice scan running to its end: 753 requests for the public test
+// wallet, to blockstream.info, whose hourly limit real Bitcoin's backup
+// shares. A lock ended a seed account's gap walk (a wiped account derives no
+// further address), but not one reading coins and history, nor a Ledger
+// account's: 111 and 204 requests more for an account with 56 used addresses,
+// for a result that is thrown away.
+{
+  const { ScanStopped } = await import('../src/lib/scanner.ts')
+  const { scanStillWanted } = await import('../src/lib/pollbackoff.ts')
+  const { utxoActivity } = await import('../src/lib/netprefs.ts')
+  const { secureGet, secureRemove } = await import('../src/lib/securestore.ts')
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  const doge = deriveAccount(MNEMONIC, CHAINS.doge)
+  const places = new Map()
+  for (const who of [acct, doge]) for (let b = 0; b <= 1; b++) for (let i = 0; i <= 160; i++) places.set(who.address(b, i).address, [b, i])
+  // a data service that counts what is sent it; onSend(n, sent) runs as the nth request leaves
+  const service = (usedFn, onSend = () => {}) => {
+    const sent = { tip: 0, stats: 0, utxos: 0, txs: 0 }
+    const total = () => sent.tip + sent.stats + sent.utxos + sent.txs
+    const send = async (kind, answer) => {
+      sent[kind]++
+      onSend(total(), sent)
+      await sleep(1)
+      return answer
+    }
+    return {
+      sent,
+      total,
+      client: {
+        getTipHeight: () => send('tip', 900_000),
+        getAddressStats: (x) => {
+          const used = usedFn(...(places.get(x) ?? [0, 9999]))
+          return send('stats', { balance: { confirmed: used ? 1000n : 0n, unconfirmed: 0n }, txCount: used ? 1 : 0 })
+        },
+        getAddressUtxos: () => send('utxos', []),
+        getAddressTxs: () => send('txs', []),
+      },
+    }
+  }
+  const end = (p) => p.then((state) => ({ state }), (e) => ({ stopped: e instanceof ScanStopped, message: String(e?.message) }))
+  // a scan that is wanted until onSend says otherwise, and what was sent by its end and a while after
+  const until = async (who, usedFn, stopWhen, opts = {}) => {
+    let on = true
+    const s = service(usedFn, (n, sent) => { if (stopWhen(n, sent)) on = false })
+    const r = await end(scanAccount(who, s.client, { ...opts, wanted: () => on }))
+    const atEnd = s.total()
+    await sleep(40)
+    return { ...r, sent: s.sent, total: s.total(), late: s.total() - atEnd }
+  }
+  const deep = (_b, i) => i <= 100
+  const small = (b, i) => (b === 0 ? i < 24 : i < 4)
+  const mapped = () => Object.keys(secureGet('addrmap') ?? {}).includes(acct.xpubs.xpub)
+
+  secureRemove('addrmap')
+  const cold = await until(acct, deep, (n) => n === 40)
+  check('S17 a first scan stops once its result isn\'t wanted: the lookups already out (up to eight) finish, nothing more is sent, and it ends as ScanStopped with no address map kept',
+    cold.stopped === true && cold.total >= 40 && cold.total <= 48 && cold.late === 0 && cold.sent.utxos === 0 && !mapped(), `${cold.total} sent of ${2 * 121}+; ${cold.message}`)
+
+  const plain = service(small)
+  const plainState = await scanAccount(acct, plain.client)
+  secureRemove('addrmap')
+  const same = service(small)
+  const sameState = await scanAccount(acct, same.client, { wanted: () => true })
+  const json = (v) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? `${x}n` : x))
+  check('S17b control: one that stays wanted sends the same requests and gives the same state as one that is never asked',
+    json(plainState) === json(sameState) && json(plain.sent) === json(same.sent) && plain.total() > 100, `${plain.total()} and ${same.total()} sent`)
+
+  // the address map is warm now: a failed lookup of a known address is read as "used, balance unknown" and passed over
+  const off = service(small)
+  const warmOff = await end(scanAccount(acct, off.client, { wanted: () => false }))
+  const warm = await until(acct, small, (n) => n === 10)
+  check('S17c a rescan of known addresses stops too, rather than passing over every one it no longer asks about: unwanted from the start it sends nothing',
+    mapped() && warmOff.stopped === true && off.total() === 0 && warm.stopped === true && warm.total <= 17 && warm.late === 0, `${off.total()} and ${warm.total} sent`)
+
+  const tips = store.get('kailah.tipcache.v1')
+  store.delete('kailah.tipcache.v1') // no cached height: the full scan's first request would be the tip
+  const quick = await until(acct, small, (n) => n === 5, { quickCheckAgainst: plainState })
+  store.set('kailah.tipcache.v1', tips)
+  check('S17d a background poll\'s quick check stops, and doesn\'t turn into the full scan a failed one would, not even its first request',
+    quick.stopped === true && quick.total <= 8 && quick.sent.tip === 0 && quick.late === 0, `${quick.total} sent, ${quick.sent.tip} for the tip`)
+
+  const coins = await until(acct, small, (_n, sent) => sent.utxos === 5)
+  check('S17e so does one that has its addresses and is reading their coins and history',
+    coins.stopped === true && coins.sent.utxos <= 8 && coins.sent.txs <= 8 && coins.late === 0, `${coins.sent.utxos} coin lists, ${coins.sent.txs} histories of 28 each`)
+
+  const seq = await until(doge, deep, (n) => n === 7)
+  const seqCoins = await until(doge, small, (_n, sent) => sent.utxos === 1)
+  check('S17f Dogecoin\'s, one request at a time, sends nothing after the one under way',
+    seq.stopped === true && seq.total === 7 && seq.late === 0 && seqCoins.stopped === true && seqCoins.sent.utxos === 1 && seqCoins.sent.txs === 0, `${seq.total} sent; then ${seqCoins.sent.utxos} coin list, ${seqCoins.sent.txs} histories`)
+
+  {
+    // the most requests a scan has out at once
+    const outAtOnce = async (who, opts) => {
+      const s = service(small)
+      let [out, most] = [0, 0]
+      const counted = Object.fromEntries(Object.entries(s.client).map(([name, fn]) => [name, async (...args) => {
+        most = Math.max(most, ++out)
+        try { return await fn(...args) } finally { out-- }
+      }]))
+      const state = await scanAccount(who, counted, opts)
+      return { state, most, stats: s.sent.stats }
+    }
+    const dogeFull = await outAtOnce(doge, {})
+    const dogeQuick = await outAtOnce(doge, { quickCheckAgainst: dogeFull.state })
+    const btcQuick = await outAtOnce(acct, { quickCheckAgainst: plainState })
+    check('S17m ...and has one request out at a time, a full scan\'s and a background check\'s (BlockCypher\'s queue and its hourly budget); Bitcoin\'s check has several',
+      dogeFull.most === 1 && dogeQuick.most === 1 && dogeQuick.state === dogeFull.state && dogeQuick.stats === 30 && btcQuick.most > 1, `${dogeFull.most}, ${dogeQuick.most} and ${btcQuick.most} out at once; ${dogeQuick.stats} looked up`)
+  }
+
+  secureRemove('addrmap')
+  let asked = 0
+  const flip = service(deep)
+  const flipped = await end(scanAccount(acct, flip.client, { wanted: () => ++asked !== 6 }))
+  const flipAt = flip.total()
+  await sleep(120)
+  check('S17g a "no" is final: a user who comes back at once gets a new scan, and neither branch of the old one goes on alone',
+    flipped.stopped === true && flip.total() === flipAt && flipAt <= 24, `${flip.total()} sent`)
+
+  secureRemove('addrmap')
+  const T = plain.total()
+  const last = await until(acct, small, (n) => n === T)
+  check('S17h a scan already reading its last address finishes, and its state is the whole one',
+    last.state !== undefined && json(last.state) === json(plainState) && last.total === T, last.message ?? `${last.total} sent`)
+
+  {
+    // every lookup takes the question with it, for the client and the
+    // providers to ask before a further try, page or funding transaction
+    const asks = { getTipHeight: [], getAddressStats: [], getAddressUtxos: [], getAddressTxs: [] }
+    const s = service(small)
+    const carrying = Object.fromEntries(Object.entries(s.client).map(([name, fn]) => [name, (...args) => (asks[name].push(args.at(-1)), fn(...args))]))
+    let on = true
+    const shallow = { ...plainState, txs: [{ txid: 'aa'.repeat(32), height: 899_999, confirmations: 1 }] }
+    store.delete('kailah.tipcache.v1')
+    await scanAccount(acct, carrying, { wanted: () => on })
+    store.delete('kailah.tipcache.v1')
+    await scanAccount(acct, carrying, { wanted: () => on, quickCheckAgainst: shallow })
+    on = false
+    const threw = (ask) => { try { ask(); return false } catch (e) { return e instanceof ScanStopped } }
+    const counts = Object.values(asks).map((x) => x.length)
+    check('S17i every lookup of a full scan and of a quick check carries the scan\'s question with it, the tip\'s included',
+      asks.getTipHeight.length === 2 && counts.every((n) => n > 1) && Object.values(asks).flat().every((ask) => typeof ask === 'function' && threw(ask)), counts.join(' '))
+  }
+  {
+    // The address on Receive took a payment and spent it again (the same
+    // phrase on another device), so the balance hasn't moved. A stopped scan
+    // had saved it as used; the check that ran on coming back went by what was
+    // saved, called the state unchanged, and Receive went on offering a used
+    // address (review 2026-12-23).
+    secureRemove('addrmap')
+    const before = await scanAccount(acct, service(small).client)
+    const later = (b, i) => small(b, i) || (b === 0 && i === 24)
+    const spentAgain = (client) => ({
+      ...client,
+      getAddressStats: async (x) => {
+        const r = await client.getAddressStats(x)
+        return places.get(x)?.join('/') === '0/24' ? { ...r, balance: { confirmed: 0n, unconfirmed: 0n } } : r
+      },
+    })
+    let on = true
+    const left = service(later, (_n, sent) => { if (sent.utxos === 1) on = false })
+    const stopped = await end(scanAccount(acct, spentAgain(left.client), { wanted: () => on }))
+    const saved = addrcache.get(acct.xpubs.xpub).receive.includes(24)
+    const next = await scanAccount(acct, spentAgain(service(later).client), { quickCheckAgainst: before })
+    check('S17j an address a stopped scan saved as used is new to the state on screen: the next quick check finds it and scans in full, and Receive moves on',
+      before.nextReceive.index === 24 && stopped.stopped === true && saved && next.nextReceive.index === 25, `offered ${before.nextReceive.index}, then ${next.nextReceive.index}`)
+    const same2 = await scanAccount(acct, spentAgain(service(later).client), { quickCheckAgainst: next })
+    check('S17k control: once the state has it, a quick check that finds nothing new hands the same state back', same2 === next)
+  }
+  {
+    // The quick check takes the used addresses from the state it is given, and
+    // an unlock gives it the copy the wallet stored: one stored without them
+    // would turn every unlock into a full scan.
+    const { saveStateSnapshot, loadStateSnapshot } = await import('../src/lib/statecache.ts')
+    secureRemove('addrmap')
+    const first = service(small)
+    const whole = await scanAccount(acct, first.client)
+    saveStateSnapshot('btc', whole)
+    const stored = loadStateSnapshot('btc')
+    const again = service(small)
+    const unlocked = await scanAccount(acct, again.client, { quickCheckAgainst: stored })
+    check('S17n an unlock\'s check goes by the copy as it was stored: with nothing changed it asks for the used addresses, the two next ones and at most the tip',
+      stored?.snapshot === true && again.sent.stats === 30 && again.total() <= 31 && unlocked.balance.confirmed === whole.balance.confirmed, `${again.total()} sent, a full scan ${first.total()}`)
+    const paid = (client) => ({
+      ...client,
+      getAddressStats: async (x) => {
+        const r = await client.getAddressStats(x)
+        return places.get(x)?.join('/') === '0/3' ? { ...r, balance: { ...r.balance, unconfirmed: 7_000n } } : r
+      },
+    })
+    const seen = await scanAccount(acct, paid(service(small).client), { quickCheckAgainst: whole })
+    check('S17o ...and it sees a payment that is still unconfirmed, to an address already used',
+      seen.balance.unconfirmed === 7_000n && seen.balance.confirmed === whole.balance.confirmed, `${seen.balance.confirmed} + ${seen.balance.unconfirmed} unconfirmed`)
+  }
+  {
+    // one address of a batch fails at once, and the user leaves while the
+    // others are still out: the scan was left, it didn't fail (the card would
+    // have shown an error, and the next poll waited, on coming back)
+    let on = true
+    const s = service(deep)
+    const oneFails = {
+      ...s.client,
+      getAddressStats: async (x) => {
+        if (places.get(x)?.join('/') === '0/2') throw new Error('not this one')
+        const r = await s.client.getAddressStats(x)
+        await sleep(10)
+        return r
+      },
+    }
+    secureRemove('addrmap')
+    setTimeout(() => (on = false), 6)
+    const left = await end(scanAccount(acct, oneFails, { wanted: () => on }))
+    const failed = await end(scanAccount(acct, oneFails, { wanted: () => true }))
+    check('S17l one that had an address fail before it was left has stopped, not failed; control: one still wanted fails, naming the address',
+      left.stopped === true && failed.stopped === false && /branch 0 could not reach any provider for index 2: not this one/.test(failed.message), `${left.message} | ${failed.message}`)
+  }
+
+  // the same through the real client and provider, on the practice network
+  {
+    const { createFailoverClient, buildProviders } = await import('../src/lib/api.ts')
+    const acctT = deriveAccount(MNEMONIC, CHAINS['btc-testnet'])
+    const at = new Map()
+    for (let b = 0; b <= 1; b++) for (let i = 0; i <= 160; i++) at.set(acctT.address(b, i).address, [b, i])
+    const MEM = 'https://mempool.space/testnet4/api'
+    const realFetch = globalThis.fetch
+    const answers = (usedFn) => (u) => {
+      if (u.endsWith('/blocks/tip/height')) return new Response('120000', { status: 200 })
+      const m = /\/address\/([^/]+)$/.exec(u)
+      if (m === null) return new Response('[]', { status: 200 })
+      const used = usedFn(...(at.get(m[1]) ?? [0, 9999]))
+      const st = { funded_txo_sum: used ? 3000 : 0, spent_txo_sum: used ? 2000 : 0, tx_count: used ? 2 : 0 }
+      return new Response(JSON.stringify({ chain_stats: st, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0, tx_count: 0 } }), { status: 200 })
+    }
+    /** a practice scan with mempool.space scripted (its backup unreachable): what was sent by its end, and in the quarter second after */
+    const practice = async (answer, opts = {}) => {
+      const sent = []
+      const q = { on: true }
+      globalThis.fetch = async (url) => {
+        const u = String(url)
+        sent.push(u)
+        const a = answer(u, sent.length, q)
+        await sleep(1)
+        if (a === null || !u.startsWith(`${MEM}/`)) throw new TypeError('Load failed')
+        return a
+      }
+      try {
+        // the pauses for a rate limit are 1.5, 4 and 8 s in the wallet
+        const client = createFailoverClient(buildProviders(CHAINS['btc-testnet']), undefined, { backoffMs: [20, 40, 80], maxWaitMs: 2_000 })
+        const r = await end(scanAccount(acctT, client, { wanted: () => q.on, ...opts }))
+        const atEnd = sent.length
+        await sleep(250)
+        return { ...r, sent: sent.length, late: sent.length - atEnd, backup: sent.filter((u) => u.includes('blockstream')).length, tips: sent.filter((u) => u.endsWith('/height')).length }
+      } finally {
+        globalThis.fetch = realFetch
+      }
+    }
+    const everything = answers(() => true)
+    const noTip = () => store.delete('kailah.tipcache.v1')
+
+    noTip()
+    const left = await practice((u, n, q) => { if (n === 30) q.on = false; return everything(u) })
+    check('S18 a practice restore of a deep account, left for real networks after 30 requests: mempool.space gets at most eight more, and the backup none',
+      left.stopped === true && left.sent <= 38 && left.late === 0 && left.backup === 0, `${left.sent} sent; ${left.message}`)
+    noTip()
+    const atTip = await practice((u, _n, q) => ((q.on = false), everything(u)))
+    noTip()
+    const atDeadTip = await practice((_u, _n, q) => ((q.on = false), null))
+    check('S18b left while its first request, the tip, is out: that is the only one, answered or not',
+      atTip.stopped === true && atTip.sent === 1 && atDeadTip.stopped === true && atDeadTip.sent === 1, `${atTip.sent} and ${atDeadTip.sent} sent; ${atDeadTip.message}`)
+    noTip()
+    const refusing = await practice((u, n, q) => {
+      if (n === 30) q.on = false
+      return n >= 30 ? new Response('Too Many Requests', { status: 429 }) : everything(u)
+    })
+    check('S18c left while the service refuses: the lookups already out aren\'t tried again (each was, up to eight times over 30 s)',
+      refusing.stopped === true && refusing.sent <= 38 && refusing.late === 0 && refusing.backup === 0, `${refusing.sent} sent, ${refusing.late} after its end`)
+    noTip()
+    const oneFails = await practice((u) => (u.endsWith(`/address/${acctT.address(0, 5).address}`) ? new Response('oops', { status: 500 }) : answers((b, i) => b === 1 && i <= 100)(u)), { wanted: undefined })
+    check('S18d a scan one of whose branches fails has failed: the other, walked beside it, doesn\'t go on alone (it sent up to 92 requests more, for a result nobody reads), and the failure is what is reported',
+      oneFails.stopped === false && /Couldn't reach the network data service/.test(oneFails.message) && oneFails.late <= 4 && oneFails.sent < 40, `${oneFails.sent} sent, ${oneFails.late} after its end; ${oneFails.message?.slice(0, 50)}`)
+    noTip()
+    const few = answers((b, i) => (b === 0 ? i < 6 : i < 2))
+    const whole = (await practice(few)).state
+    const shallow = { ...whole, txs: [{ txid: 'aa'.repeat(32), height: 119_999, confirmations: 1 }], tipHeight: 119_999 }
+    noTip()
+    const polled = await practice(few, { quickCheckAgainst: shallow })
+    noTip()
+    const polledLeft = await practice((u, n, q) => { if (n === 10) q.on = false; return few(u) }, { quickCheckAgainst: shallow }) // 6 + 2 used addresses and the two fresh ones
+    check('S18e a background check left after its last lookup is done: it asks for no tip, and its state stands',
+      polled.tips === 1 && polled.sent === 11 && polled.state?.txs[0].confirmations === 2 && polledLeft.sent === 10 && polledLeft.tips === 0 && polledLeft.state?.txs[0].confirmations === 1,
+      `${polled.sent} sent, ${polled.tips} for the tip; left: ${polledLeft.sent}, ${polledLeft.tips}; ${polledLeft.message ?? ''}`)
+    // Left while its last coin lists, or its last histories, are out and then
+    // fail: it has stopped. Read as missing, they made a finished state with
+    // pieces missing, which the card would then show.
+    const total = 1 + 28 + 24 + 16 // the tip, both walks, coins and history of eight addresses
+    const lastFail = async (kind) => {
+      noTip()
+      return practice((u, n, q) => {
+        if (n === total) q.on = false
+        return n > total - 8 && new RegExp(`/address/[^/]+/${kind}$`).test(u) ? null : few(u)
+      })
+    }
+    const [coinsFail, rowsFail] = [await lastFail('utxo'), await lastFail('txs')]
+    noTip()
+    const all = await practice(few)
+    check('S18f left while its last coin lists or histories are failing, it has stopped: never a finished state with pieces missing',
+      all.sent === total && all.state !== undefined && coinsFail.stopped === true && rowsFail.stopped === true,
+      `${all.sent} sent when wanted; coins: ${coinsFail.message ?? JSON.stringify(coinsFail.state?.incomplete)}; histories: ${rowsFail.message ?? JSON.stringify(rowsFail.state?.incomplete)}`)
+  }
+
+  const every = [false, true].flatMap((current) => [false, true].flatMap((shown) => [false, true].flatMap((inMode) => [false, true].map((scarce) => ({ current, shown, inMode, scarce })))))
+  const kept = every.filter((q) => scanStillWanted(q)).map((q) => `${q.inMode ? 'mode' : ''}${q.scarce ? '+scarce' : ''}`)
+  check('S19 the rule: wanted while its mode is shown, and, where requests are scarce, after a mode change too; never once its network is hidden, nor after a lock, an erase or its Ledger account\'s removal',
+    kept.sort().join() === '+scarce,mode,mode+scarce' && every.filter((q) => scanStillWanted(q)).every((q) => q.current && q.shown), kept.join())
+
+  // the dashboard's side, from the source
+  const { readFileSync } = await import('node:fs')
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
+  const between = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)))
+  const caught = between('if (e instanceof ScanStopped) {', 'pollBackoffRef.current[key] = afterScanFailure(')
+  check('S19b the dashboard asks by that rule: the slot\'s newest scan, its network shown now (a Ledger account always is), the mode shown now, and requests scarce for Dogecoin, or for a real chain a backup is answering',
+    /wanted: \(\) =>\n\s+scanStillWanted\(\{\n\s+current: isCurrent\(\),\n\s+shown: shown\(\),\n\s+inMode: inMode\(\),\n\s+scarce: budgetChain \|\| \(chain\.mainnet && onBackup\(\)\),\n\s+\}\)/.test(app) &&
+      /const inMode = \(\) => chainsForMode\(modeRef\.current\)\.some\(\(c\) => c\.id === chain\.id\)/.test(app) &&
+      /const shown = \(\) => !\(key in CHAINS\) \|\| isNetworkShown\(netPrefsRef\.current, key\)/.test(app))
+  check('S19b2 ...where the newest is the one whose number is still the slot\'s own, on all four engines: a lock only raises the numbers, so one that went by "at least" would never end',
+    (app.match(/const isCurrent = \(\) => \w+SeqRef\.current\[(?:key|chain\.id)\] === seq\n/g) ?? []).length === 4 && (app.match(/const isCurrent = /g) ?? []).length === 4)
+  check('S19c a stopped scan is no failure: no error, no wait before the next poll, not the slot\'s last full scan, and a tap that waited to see why a scan failed waits no more',
+    /escalatedRef\.current\[key\] = false\n/.test(caught) && /if \(!isCurrent\(\)\) return\n\s+if \(e instanceof ScanStopped\) \{/.test(app) && /\n\s+return\n\s+\}\n\s+$/.test(caught) &&
+      !/setChainStates|putSlot|pushToast|errMessage/.test(caught) &&
+      /const fullScanBefore = fullScanAtRef\.current\[key\]\n\s+if \(prevAccount === undefined\)/.test(app) &&
+      /if \(fullScanBefore === undefined\) delete fullScanAtRef\.current\[key\]\n\s+else fullScanAtRef\.current\[key\] = fullScanBefore/.test(caught))
+  const old = { ...plainState, balance: { confirmed: 0n, unconfirmed: 0n }, addresses: plainState.addresses.filter((x) => !x.used), txs: [], snapshot: true }
+  check('S19d a stopped first scan\'s slot stays "loading", which an undecided wallet\'s pick reads as no answer yet; not loading, it would go by the old snapshot and hide the network',
+    utxoActivity({ account: old, loading: true, error: null }) === 'pending' && utxoActivity({ account: null, loading: true, error: null }) === 'pending' &&
+      utxoActivity({ account: old, loading: false, error: null }) === 'unused')
+  const start = between('const startSlot = useCallback(', 'const startChain = useCallback(')
+  check('S19e a full refresh the user asked for that the stop cut short, or that was queued behind it, isn\'t lost: the scan that coming back starts makes it; behind a scan still under way coming back asks for a quick one',
+    /if \(opts\?\.silent !== true && opts\?\.quick !== true\) fullAskedRef\.current\[key\] = true/.test(caught) &&
+      /const asked = fullAskedRef\.current\[key\] === true\n\s+delete fullAskedRef\.current\[key\]\n\s+return asked/.test(app) &&
+      /const quick = !takeFullAsked\(key\) && \(hasSnapshot \|\| scanInFlightRef\.current\[key\] === true\)\n\s+refreshSlot\(key, quick \? \{ quick: true \} : undefined\)/.test(start) &&
+      /\(chain: ChainConfig\) => startSlot\(chain\.id, accountsRef\.current\[chain\.id\]\)/.test(app) && /startSlot\(hardwareSlotKey\(hw\.record\), hw\)/.test(app))
+  check('S19f a refresh queued behind a scan is measured from what that scan found: the slot is written where refreshSlot reads its baseline at once, not at the next render (from the state before, Dogecoin was scanned in full twice)',
+    /const putSlot = useCallback\(\(key: string, slot: ChainUiState\) => \{\n\s+chainStatesRef\.current = \{ \.\.\.chainStatesRef\.current, \[key\]: slot \}\n\s+setChainStates\(\(s\) => \(\{ \.\.\.s, \[key\]: slot \}\)\)/.test(app) &&
+      /putSlot\(key, \{ account: state, loading: false, error: null \}\)/.test(app) && /putSlot\(key, \{ account: snap, loading: false, error: null \}\)/.test(start) &&
+      !/setChainStates\([^\n]*\n?[^\n]*\n?[^\n]*account: (?:state|snap|kept)/.test(app))
+  const orphan = between('const orphanBalanceFetches = useCallback(', 'const resolveSlot = useCallback(')
+  const wipe = between('const wipe = useCallback(', 'useImperativeHandle(sessionRef')
+  const refreshers = ['refreshSlot', 'refreshEvm', 'refreshSol', 'refreshTron'].filter((f) => /if \(endedRef\.current(?:\)| \|\|)[^\n]*return\n/.test(between(`const ${f} = useCallback(`, 'SeqRef.current[')))
+  check('S19g a lock or an erase orphans every scan under way (wipe, which both call first), and from then on no refresh starts, for any network: a send\'s answer that came after the lock had sent up to 46 requests more',
+    /\n\s+orphanBalanceFetches\(\)\n/.test(wipe) && /endedRef\.current = true\n/.test(orphan) && /new Set\(\[\.\.\.Object\.keys\(CHAINS\), \.\.\.Object\.keys\(balanceSeqRef\.current\)\]\)/.test(orphan) &&
+      /balanceSeqRef\.current\[id\] = \(balanceSeqRef\.current\[id\] \?\? 0\) \+ 1/.test(orphan) && refreshers.length === 4 &&
+      (app.match(/endedRef\.current = /g) ?? []).length === 1, `${refreshers.join(', ')}`)
+  const taken = between('const applyNetPrefs = useCallback(', 'onNetworkPrefsChange(')
+  check('S19i a scan asks the moment it starts, so its answers are in place by then: the mode is in its ref as the page renders, a new choice of networks before those it adds start, and nothing but a lock or an erase ends the session (without any one of the three, cards stayed loading with nothing asked)',
+    /\n  const modeRef = useRef\(mode\)\n  modeRef\.current = mode\n/.test(app) && (app.match(/modeRef\.current = /g) ?? []).length === 1 &&
+      taken.indexOf('netPrefsRef.current = prefs\n') > 0 && taken.indexOf('netPrefsRef.current = prefs\n') < taken.indexOf('startChain(chain)') &&
+      (app.match(/\borphanBalanceFetches\(\)/g) ?? []).length === 1 && /\n    orphanBalanceFetches\(\)\n    lastTotalsRef\.current = \{\}\n  \}, \[orphanBalanceFetches\]\)\n  useImperativeHandle\(sessionRef, \(\) => \(\{ wipe \}\), \[wipe\]\)/.test(app))
+  const settled = between('.finally(() => {\n          // Only release', 'refreshSlotRef.current = refreshSlot')
+  check('S19j what the rest of a slot\'s life rests on: a poll is given the state it is checked against, a stored copy is looked up by its slot (a Ledger account has its own) and shown only when its addresses are the account\'s own, a mode change scans (that mode\'s Ledger accounts too, whose scans leaving it stopped, and no other\'s), a settled scan frees its slot whatever mode is shown and leaves the card alone, and one the user asked for shows why it failed',
+    /scanAccount\(account, getClient\(chain\), \{\n\s+\.\.\.\(prevAccount !== undefined && \{ quickCheckAgainst: prevAccount \}\),\n/.test(app) &&
+      /const snap = loadStateSnapshot\(key\)\n[\s\S]*?if \(snap !== null && snapshotMatchesAccount\(snap, account\)\) \{/.test(start) &&
+      /startChain\(chain\)\n  \}, \[mode, accounts, startChain\]\)/.test(app) &&
+      /for \(const hw of hwAccounts\) \{\n\s+if \(chainsForMode\(mode\)\.some\(\(c\) => c\.id === hw\.chain\)\) startSlot\(hardwareSlotKey\(hw\.record\), hw\)\n    \}\n  \}, \[mode, hwAccounts, startSlot\]\)/.test(app) &&
+      /if \(isCurrent\(\)\) \{\n\s+scanInFlightRef\.current\[key\] = false\n/.test(settled) && !/setChainStates|putSlot\(|loading/.test(settled) &&
+      (app.match(/\n  refreshSlotRef\.current = refreshSlot\n/g) ?? []).length === 1 &&
+      /\[key\]: \{ \.\.\.\(s\[key\] \?\? EMPTY_SLOT\), loading: false, error: errMessage\(e\) \},/.test(app))
+  const removed = between('const applyHwRecords = useCallback(', 'onHardwareRecordsChange(')
+  check('S19h ...and a Ledger account\'s removal orphans its own, with nothing of it left for the same account added again',
+    /balanceSeqRef\.current\[key\] = \(balanceSeqRef\.current\[key\] \?\? 0\) \+ 1/.test(removed) &&
+      ['scanInFlightRef', 'pendingManualScanRef', 'fullAskedRef', 'escalatedRef', 'lastTotalsRef'].every((r) => removed.includes(`delete ${r}.current[key]`)))
+}
+
+// --- a card whose history came back short says so (2.9.2) ---------------------
+// The other three cards have said it since the lookups that fail were told
+// apart; Bitcoin's, Dogecoin's and Litecoin's showed a short list, or "No
+// activity yet." when none of it loaded, and said nothing (review 2026-12-23).
+{
+  const { createElement } = await import('react')
+  const { renderToStaticMarkup } = await import('react-dom/server')
+  const { default: ChainCard } = await import('../src/components/ChainCard.tsx')
+  const { saveStateSnapshot, loadStateSnapshot } = await import('../src/lib/statecache.ts')
+  const noop = () => {}
+  const ADDR = acct.address(0, 1).address
+  const row = { txid: 'ab'.repeat(32), direction: 'in', amount: 1_000n, fee: null, time: 1_760_000_000, height: 900_000, confirmations: 10, pending: false, bumpable: false, counterparty: null }
+  const scanned = ({ incomplete, txs = [] }) => ({
+    balance: { confirmed: 1_000n, unconfirmed: 0n }, addresses: [], utxos: [], rawTxs: [], tipHeight: 900_010, txs,
+    nextReceive: { address: ADDR, branch: 0, index: 1, used: false }, nextChange: { address: ADDR, branch: 1, index: 0, used: false },
+    incomplete: { balance: false, utxos: false, history: false, ...incomplete },
+  })
+  const card = (account, slot = {}, chain = CHAINS.btc) =>
+    renderToStaticMarkup(createElement(ChainCard, {
+      chain, account: acct, state: { account, loading: false, error: null, ...slot }, price: undefined, priceHistory: [],
+      onRefresh: noop, onReceive: noop, onSend: noop, onBuy: noop, onSelectTx: noop,
+    })).replace(/<[^>]+>/g, ' ').replace(/&#x27;|&rsquo;/g, '’').replace(/\s+/g, ' ')
+  const text = ({ incomplete, txs, ...slot }) => card(scanned({ incomplete, txs }), slot)
+  const NOTE = 'Some activity couldn’t load. Refresh to try again; your balance isn’t affected.'
+  const short = text({ incomplete: { history: true }, txs: [row] })
+  const none = text({ incomplete: { history: true } })
+  const whole = text({ txs: [row] })
+  const empty = text({})
+  const low = text({ incomplete: { history: true, balance: true } })
+  check('S20 a Bitcoin, Dogecoin or Litecoin card whose history came back short says so, in a line beside the rows that loaded; with nothing loaded it doesn\'t say "No activity yet."; and it doesn\'t show beside a balance that may be low',
+    short.includes('Received') && whole.includes('Received') && !none.includes('Received') && short.includes(NOTE) && none.includes(NOTE) && !none.includes('No activity yet.') && !whole.includes('Some activity') && !empty.includes('Some activity') && empty.includes('No activity yet.') &&
+      !low.includes('Some activity') && low.includes('the balance may be higher') && !low.includes('No activity yet.'))
+  check('S20b ...and not while it is being read again, nor beside an error, which says more',
+    !text({ incomplete: { history: true }, txs: [row], loading: true }).includes('Some activity') && !text({ incomplete: { history: true }, txs: [row], error: 'x' }).includes('Some activity'))
+  check('S20c ...on a practice card as on a real one', card(scanned({ incomplete: { history: true }, txs: [row] }), {}, CHAINS['btc-testnet']).includes(NOTE))
+  // Dogecoin's checks stay quick, and practice Bitcoin's while its backup
+  // answers, so the copy an unlock starts from can stay on screen for the whole
+  // session. Stored without the mark, a short list came back as a whole one, or
+  // as "No activity yet." under a balance (review 2026-12-23).
+  const stored = (o) => {
+    saveStateSnapshot('btc', scanned(o))
+    return loadStateSnapshot('btc')
+  }
+  const [keptShort, keptNone, keptWhole] = [stored({ incomplete: { history: true }, txs: [row] }), stored({ incomplete: { history: true } }), stored({ txs: [row] })]
+  check('S20d the copy stored for the next unlock remembers that its list was short, and the card goes on saying so; a whole one says nothing',
+    keptShort.incomplete.history === true && card(keptShort).includes(NOTE) && card(keptShort).includes('Received') && card(keptNone).includes(NOTE) && !card(keptNone).includes('No activity yet.') &&
+      keptWhole.incomplete.history === undefined && !card(keptWhole).includes('Some activity') && [keptShort, keptNone, keptWhole].every((k) => k.snapshot === true && k.incomplete.utxos === true && k.incomplete.balance === false))
 }
 
 console.log(failures === 0 ? '\nAll checks passed' : `\n${failures} CHECK(S) FAILED.`)

@@ -47,6 +47,31 @@ export function pollMayStart(startedAt: number | undefined, now: number): boolea
   return startedAt === undefined || now - startedAt >= REFRESH_MAX_MS
 }
 
+/**
+ * Whether a UTXO scan under way is still worth finishing (scanAccount's
+ * `wanted`). Not once its result will be thrown away (not `current`): after a
+ * lock, an erase, or its Ledger account's removal (a lock left a scan that was
+ * reading coins and history, or a Ledger account's, running to its end). Nor
+ * once its network has been hidden (not `shown`), which Settings says is not
+ * checked at all. Nor once the user has left its mode: a restore starts in
+ * practice mode, and switching to real networks left the practice scan
+ * running, up to hundreds of requests beside the real one's (2026-12-22).
+ * Coming back to the mode, or showing the network again, scans it again.
+ *
+ * A mode change alone doesn't stop one where requests are `scarce`:
+ * Dogecoin's, and a real Bitcoin or Litecoin scan that a backup is answering.
+ * What it has asked already counts against an hourly limit, and a finished
+ * scan makes the next one a quick one, where a stopped one is asked all over.
+ */
+export function scanStillWanted(scan: {
+  current: boolean
+  shown: boolean
+  inMode: boolean
+  scarce: boolean
+}): boolean {
+  return scan.current && scan.shown && (scan.inMode || scan.scarce)
+}
+
 /** A scan that missed some coins or some history is scanned in full again this often, not on every poll. */
 export const PARTIAL_RESCAN_MS = 10 * 60 * 1000
 

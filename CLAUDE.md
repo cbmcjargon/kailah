@@ -1,6 +1,6 @@
 # Kailah Wallet — maintenance notes
 
-Self-custody browser wallet, v2.9.1: four engines — UTXO (BTC/DOGE/LTC),
+Self-custody browser wallet, v2.9.2: four engines — UTXO (BTC/DOGE/LTC),
 EVM (USDC+ETH on Base/Ethereum/Arbitrum + BNB on BSC, no explorer API there),
 Solana (SOL + SPL USDC + Jupiter swaps + native staking via hand-built
 stake-program instructions in solstake.ts), TRON (TRX + USDT-TRC20 + Stake 2.0 via tron.ts/tronstake.ts — the node builds raw txs and the wallet DECODES the protobuf bytes
@@ -326,12 +326,84 @@ not feature building, unless the user asks for something new.
   polls of that account back off 1→2→4→8→10 min (lib/pollbackoff.ts; a
   refresh, unlock or mode change never waits): a failed full gap walk used to
   be resent every 60 s. Testnet4's backup is blockstream.info, backupOnly
-  and budgetLimited like Litecoin's (700 requests an hour per IP; one
-  restore of the test wallet takes ~200): mempool.emzy.de's testnet4 404s
-  address lookups, so it is no backup. check-failover proves all of it. Don't add retries inside a provider: a second
+  and budgetLimited like Litecoin's (about 700 requests an hour per IP; one
+  restore of the test wallet took ~200 in October and 753 by 2026-12-22,
+  its practice account then holding 209 used addresses):
+  mempool.emzy.de's testnet4 404s address lookups, so it is no backup.
+  check-failover proves all of it. Don't add retries inside a provider: a second
   layer multiplies requests, and mempool.space and mempool.emzy.de block a
   whole IP for a while after heavy bursts (2026-10-25). Keep live testnet
-  scans and burst tests rare.
+  scans and burst tests rare: a restore of the test wallet in a browser
+  scans its practice account, ~750 requests if it stays in practice mode,
+  and check:live's account suite scans it twice (up to about 1,500).
+- Practice Bitcoin's backup has an hourly allowance of the wallet's own
+  (2.9.2; ProviderApi.hourlyAllowance, 400 in networks.ts): blockstream.info's
+  700 or so an hour are the IP's, both Bitcoin networks together, and one
+  practice scan could spend them all in 25 s. The FailoverClient counts every
+  request it sends that provider, a history's further pages included, in
+  memory and per provider: from one page load, so a reload or another window
+  starts its own count, and two clients over one provider spend one allowance.
+  Once it is spent, a read passes the provider over as final, sends it nothing
+  and says so in words of its own ("...has had all the requests this wallet
+  sends it in an hour...", in the send form; the practice card keeps its calm
+  note), and a regular host that failed within the last minute isn't asked
+  again for every lookup. A broadcast and txSeen (the double-pay guard's
+  question) are counted and never refused. A clock set back past a request
+  frees it early; set back by less than its age, it holds it that much longer.
+  REAL Bitcoin's entry for the same service has none and must get none: the
+  wallet's own count refused payments the service would have served (review
+  2026-12-23). While its backup answers, practice Bitcoin stays in quick mode,
+  as Dogecoin always does (App's stayQuick): a list the allowance cut short,
+  scanned in full again every ten minutes, spent it for good. That list stays
+  short, and the card says so, until mempool.space returns, or until a refresh
+  or a change of balance has it read again, which the allowance can cut short
+  again, and shorter. The copy stored for the next unlock keeps the mark
+  (statecache.ts `short`): without it the list came back as a whole one, for
+  the session on Dogecoin and here, whose checks stay quick (check-scanner
+  S20d). Only a backup may carry an allowance, since the start-up probe counts
+  nothing (check-failover M, check-scanner S4c, S16).
+- A UTXO scan stops once nobody wants its result (2.9.2): scanAccount's
+  `wanted`, which App answers by scanStillWanted (pollbackoff.ts): no once a
+  newer scan has the slot, a lock, an erase or its Ledger account's removal
+  has ended it, its network has been hidden, or its mode has been left.
+  Before, a restore that switched to real networks at once left the practice
+  scan running to its end beside the real one (753 requests, 2026-12-22), and
+  a lock left one that was reading coins and history, or a Ledger account's,
+  running to its end (a wiped seed account only derives no further address). A
+  mode change alone doesn't stop one where requests are scarce, Dogecoin's or
+  a real one that a backup is answering: most of those services count by the
+  hour, so what it has asked is spent either way, and a finished scan makes
+  the next one quick. The question goes with every lookup (types.ts
+  BeforeRequest) and is asked before EVERY request: by the scanner before each
+  address, by FailoverClient.run before each try, after a pause too, and by
+  the providers before each further page or funding transaction, which the
+  client those come through asks again before each of its own tries. Asked
+  between addresses alone, eight lookups went on asking a refusing service for
+  30 s after the stop (review 2026-12-23). So a provider method that makes a
+  second request asks `before` first, outside any catch of its own
+  (check-failover N). The requests already out, or already waiting their turn
+  in BlockCypher's, Bitcore's or SoChain's queue, up to eight an account,
+  finish. A no is final (both
+  branches are walked at once, and one must not go on alone; when one fails,
+  the other stops as well). It ends with ScanStopped, which is no failure: no
+  error, no backoff, not the slot's last full scan, and a full refresh the
+  user had asked for is made by the slot's next scan (fullAskedRef). Its slot
+  stays `loading`: an undecided wallet's pick (netprefs) must read it as
+  pending, never go by the old snapshot it may hold, while hiding a network
+  goes by the balances it has (knownFunded). A slot is written through
+  putSlot, which updates chainStatesRef at once: a refresh queued behind a
+  scan starts before React renders. The forms' own scans (Send, Speed up,
+  Swap) pass no `wanted`, so nothing stops them (a lock's wiped keys end one
+  still looking for addresses). The EVM, Solana and TRON refreshes
+  aren't covered: one under way at a lock finishes, but no refresh of any
+  network starts after it (endedRef). A background check of a UTXO chain never
+  shows as loading, so an undecided wallet's pick also waits while one is under
+  way, and for the render its answer is in (chainStatesRef): made by the answer
+  before, it hid Litecoin while its check was reading coins that had just
+  arrived, and hiding it stopped that check (check-scanner S17 to S20,
+  check-netprefs C24, D7d to D7f). Those of the EVM networks, Solana and TRON
+  aren't waited for: a SOL payment being read then is announced and its network
+  hidden, as in 2.9.1.
 - Litecoin's backups are backupOnly (ProviderApi.backupOnly), Bitcore first,
   then BlockCypher: used only while litecoinspace.org has failed or is
   cooling down, never raced at startup, never remembered, never used for a
@@ -354,10 +426,10 @@ not feature building, unless the user asks for something new.
   kailah.sec.rawtxs, hashed again when read back, and written only by the
   scan that asked, under its own unlock: the scan's storeSession() travels
   with every getAddressUtxos (AddressApi), a provider never takes it itself,
-  and a source asked on Bitcore's behalf keeps them in memory only (a scan
-  goes on after an erase; reads that took the unlock they found wrote the
-  erased wallet's coins into the next wallet's store, reviews of 2.9.1,
-  check-scanner S15). Bounded, and a write never evicts: room is made only by a complete
+  and a source asked on Bitcore's behalf keeps them in memory only (a form's
+  own scan goes on after an erase, and so do requests already out; reads that
+  took the unlock they found wrote the erased wallet's coins into the next
+  wallet's store, reviews of 2.9.1, check-scanner S15). Bounded, and a write never evicts: room is made only by a complete
   Dogecoin scan (the client's rawTxPruner, getClient; the scanner loads with
   the first chunk, so it never imports the cache: check-scanner S14d), which
   lets go of what no coin needs any more; making room by age cost 191
@@ -385,6 +457,8 @@ not feature building, unless the user asks for something new.
   Explorer reads have a 20 s deadline (evm.ts explorerGet). A failed lookup, or
   an EVM list with rows missing (`partial`), or a TRON or Solana list with one
   of its two lists missing (`partial`, audit 2026-12-16), is lookupFailed: the card says so
+  (naming only the figure that is always read whole: the stake, USDC or USDT may
+  be what failed, and is then missing, or as last read; check-netprefs J5)
   and the next poll reads it again, as it does a read a poll replaced before it
   finished (`unread`). A background poll leaves a refresh under way alone
   (pollbackoff.ts pollMayStart, up to 3 minutes); a refresh the user asks for
@@ -488,7 +562,8 @@ not feature building, unless the user asks for something new.
   history came back short announces nothing and is no baseline, unless
   there is none yet (utxoAlertBaseline), and gets a full scan within ten
   minutes, as one that missed coins does (pollbackoff.ts partialRescanDue;
-  Dogecoin stays quick; check-scanner S13i to S13k). The portfolio total names the shown networks it leaves
+  Dogecoin stays quick, and so does practice Bitcoin on its backup;
+  check-scanner S13i to S13k, S4c). The portfolio total names the shown networks it leaves
   out ("Total so far · N networks not counted", and still "· shown
   networks" while some are hidden) instead of summing one that didn't load
   as zero, and its legend names Solana's and TRON's parts by network, since

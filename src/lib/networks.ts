@@ -27,11 +27,16 @@ export const CHAINS: Record<ChainId, ChainConfig> = {
     providers: [
       // Ordered by preference; api.ts health-probes and starts on a live one.
       // Community mempool instances verified 2026-08-01 (CORS *, tips agree).
-      // blockstream.info hard-caps 700 requests/hour per IP, which normal
-      // polling exhausts — good spare tire, bad daily driver. So it is a
-      // backup (2026-10-29), as on testnet4: asked only while all three
+      // blockstream.info caps each IP at about 700 requests an hour, which
+      // normal polling exhausts — good spare tire, bad daily driver. So it is
+      // a backup (2026-10-29), as on testnet4: asked only while all three
       // mempool instances fail, never for a mere rate limit, polled every
-      // 10 minutes meanwhile, and its 429 is never retried.
+      // 10 minutes meanwhile, and its 429 is never retried. The cap is the
+      // IP's, both networks together, so practice Bitcoin is sent a share of
+      // it (hourlyAllowance, below) and the rest is left for this one. This
+      // one has none: a read refused by the wallet's own count is a payment
+      // that can't be made, sometimes one the service would have served
+      // (review 2026-12-23).
       { name: 'mempool.space', kind: 'esplora', base: 'https://mempool.space/api', pageSize: 50 },
       { name: 'mempool.emzy.de', kind: 'esplora', base: 'https://mempool.emzy.de/api', pageSize: 50 },
       { name: 'mempool.bitaroo.net', kind: 'esplora', base: 'https://mempool.bitaroo.net/api', pageSize: 50 },
@@ -71,10 +76,14 @@ export const CHAINS: Record<ChainId, ChainConfig> = {
       // genesis, CORS *, 25 txs a page). It replaced mempool.emzy.de, whose
       // testnet4 answers tips but 404s every address lookup: practice
       // Bitcoin had depended on mempool.space alone. A backup, like
-      // Litecoin's: it caps each IP at 700 requests an hour (one restore of
-      // the test wallet took 203), so it serves only while mempool.space
-      // fails, the card polls every 10 minutes meanwhile, and its 429 is
-      // never retried.
+      // Litecoin's: it caps each IP at about 700 requests an hour (one restore
+      // of the test wallet took 203 in October and 753 by 2026-12-22, its
+      // practice account then holding 209 used addresses), so it serves only
+      // while mempool.space fails, the card polls every 10 minutes meanwhile,
+      // its 429 is never retried, and one page load sends it at most 400
+      // requests in an hour (api.ts). That leaves real Bitcoin's backup some
+      // 300, and reads a practice wallet of up to about 115 used addresses
+      // (41 requests, and three for each used address with a short history).
       {
         name: 'blockstream.info',
         kind: 'esplora',
@@ -82,6 +91,7 @@ export const CHAINS: Record<ChainId, ChainConfig> = {
         pageSize: 25,
         backupOnly: true,
         budgetLimited: true,
+        hourlyAllowance: 400,
       },
     ],
     explorerTx: (t) => `https://mempool.space/testnet4/tx/${t}`,

@@ -124,8 +124,9 @@ export default function SolCard({
 
       {lookupFailed === true && !loading && (
         <p className="zero-state" role="status">
-          Some activity couldn&rsquo;t load just now; the wallet will try again. The balance above
-          is current.
+          {/* the SOL alone: staked SOL or USDC may be what couldn't be read, and is then missing here */}
+          Some activity couldn&rsquo;t load just now; the wallet will try again. The SOL balance above
+          isn&rsquo;t affected.
         </p>
       )}
 

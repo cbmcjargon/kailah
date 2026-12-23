@@ -112,8 +112,9 @@ export default function TronCard({
 
       {lookupFailed === true && !loading && (
         <p className="zero-state" role="status">
-          Some activity couldn&rsquo;t load just now; the wallet will try again. The balance above
-          is current.
+          {/* the TRX alone: a USDT read that failed too leaves no line for it */}
+          Some activity couldn&rsquo;t load just now; the wallet will try again. The TRX balance above
+          isn&rsquo;t affected.
         </p>
       )}
 

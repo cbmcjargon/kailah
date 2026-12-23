@@ -79,6 +79,12 @@ interface StoredState {
   nextChange: AccountState['nextChange']
   txs: StoredTx[]
   tipHeight: number
+  /**
+   * the scan's history came back short: the card goes on saying so after an
+   * unlock, where Dogecoin's quick checks keep this list for the session, and
+   * practice Bitcoin's while its backup answers (review 2026-12-23)
+   */
+  short?: true
 }
 
 function readAll(): Record<string, StoredState> {
@@ -121,6 +127,7 @@ export function saveStateSnapshot(chainId: string, state: AccountState): void {
         ...(t.partial === true && { partial: true as const }),
       })),
       tipHeight: state.tipHeight,
+      ...(state.incomplete?.history === true && { short: true as const }),
     }
     secureSet(NAME, all)
     localStorage.removeItem(LEGACY_KEY)
@@ -158,7 +165,7 @@ export function loadStateSnapshot(chainId: string): AccountState | null {
         ...(t.partial === true && { partial: true as const }),
       })),
       tipHeight: s.tipHeight,
-      incomplete: { balance: false, utxos: true },
+      incomplete: { balance: false, utxos: true, ...(s.short === true && { history: true }) },
       // its own flag: a real scan that missed some coins is not a snapshot,
       // and App's polls treat the two differently (bug audit 2026-10-27, BL10)
       snapshot: true,

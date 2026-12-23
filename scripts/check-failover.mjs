@@ -38,6 +38,22 @@
 //      nothing else, only behind the providers that failed the request or
 //      are cooling down; never raced, remembered or sent a broadcast; its
 //      429 final, and its answers never read as running on a backup.
+//   M. practice Bitcoin's backup has an hourly allowance (blockstream.info,
+//      400 an hour from one page load, of the 700 or so it gives an IP for
+//      both Bitcoin networks), and real Bitcoin's has none: the wallet never
+//      refuses a real read by its own count. Every request counts, a
+//      history's further pages and concurrent ones included; past it a read
+//      passes the backup over, sending it nothing, and says so in words of
+//      its own. A broadcast and the double-pay guard's question still go, and
+//      count. The count rolls with the hour, two clients over one provider
+//      share it, and a clock that jumps ahead frees it at once; set back, it
+//      frees what is dated ahead of it, and holds the rest by as much longer
+//      (2026-12-22: one restore of the public test wallet's practice account
+//      sent it 753 requests in 25 s).
+//   N. a lookup nobody waits for any more (2.9.2) ends at its next question,
+//      with what the question threw: asked before every request, after a
+//      pause or a failure too, and, inside the providers, before each further
+//      page and each funding transaction. It marks no provider down.
 import { readFileSync } from 'node:fs'
 const { createFailoverClient } = await import('../src/lib/api.ts')
 
@@ -61,7 +77,8 @@ let skew = 0
 Date.now = () => realNow() + skew
 const advance = (ms) => (skew += ms)
 
-const TUNING = { backoffMs: [20, 40, 80], maxWaitMs: 2_000 } // real: 1.5 s, 4 s, 8 s; 30 s
+// real: 1.5 s, 4 s, 8 s; 30 s in all (long here, so a busy machine ends no lookup early; F4 has its own)
+const TUNING = { backoffMs: [20, 40, 80], maxWaitMs: 60_000 }
 const STATS = { balance: { confirmed: 0n, unconfirmed: 0n }, txCount: 0 }
 
 /**
@@ -71,7 +88,7 @@ const STATS = { balance: { confirmed: 0n, unconfirmed: 0n }, txCount: 0 }
  * CORS-less 429 or a dead host); 'timeout' (AbortSignal.timeout's
  * DOMException); 'http' (the server answered with another error).
  */
-function provider(name, log, { tip = 'ok', stats = ['ok'], burstLimited = true, backupOnly = false, budgetLimited = false, logTip = false, push = 'ok', tipDelay = 0 } = {}) {
+function provider(name, log, { tip = 'ok', stats = ['ok'], burstLimited = true, backupOnly = false, budgetLimited = false, hourlyAllowance, logTip = false, push = 'ok', tipDelay = 0 } = {}) {
   let n = 0
   const act = async (outcome) => {
     log.push(`${name}:${outcome}`)
@@ -87,12 +104,18 @@ function provider(name, log, { tip = 'ok', stats = ['ok'], burstLimited = true, 
     ...(burstLimited ? { burstLimited: true } : {}),
     ...(backupOnly ? { backupOnly: true } : {}),
     ...(budgetLimited ? { budgetLimited: true } : {}),
+    ...(hourlyAllowance !== undefined ? { hourlyAllowance } : {}),
     getTipHeight: () => {
       if (logTip) log.push(`${name}:tip`)
       if (tip !== 'ok') return Promise.reject(new TypeError('Load failed'))
       return tipDelay > 0 ? new Promise((r) => setTimeout(() => r(100), tipDelay)) : Promise.resolve(100)
     },
     getAddressStats: () => act(typeof stats === 'function' ? stats(n++) : stats[Math.min(n++, stats.length - 1)]),
+    txSeen: async () => {
+      log.push(`${name}:seen`)
+      if (tip !== 'ok') throw new TypeError('Load failed')
+      return true
+    },
     broadcast: async () => {
       log.push(`${name}:push-${push}`)
       if (push === 'ok') return `txid-${name}`
@@ -103,11 +126,27 @@ function provider(name, log, { tip = 'ok', stats = ['ok'], burstLimited = true, 
 }
 const client = (providers) => createFailoverClient(providers, undefined, TUNING)
 const first = (log, from) => log.slice(from)[0]?.split(':')[0]
+// How long a call took, and the waits it asked for (the start-up probe's own
+// deadlines, 3.5 s each, aside: nothing waits those out, as C2 checks).
+// "Without waiting" goes by the second: held to 20 ms on a clock, a busy
+// machine failed it with nothing wrong (review 2026-12-23).
+const PROBE_DEADLINE_MS = 3_500
 const timed = async (fn) => {
   const t0 = realNow()
-  const out = await rejects(async () => (timed.value = await fn()))
-  return { ms: realNow() - t0, err: out, value: timed.value }
+  const waits = []
+  const realSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = (run, ms, ...args) => {
+    if (ms !== PROBE_DEADLINE_MS) waits.push(ms)
+    return realSetTimeout(run, ms, ...args)
+  }
+  try {
+    const out = await rejects(async () => (timed.value = await fn()))
+    return { ms: realNow() - t0, waits, err: out, value: timed.value }
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+  }
 }
+const longest = (waits) => Math.max(0, ...waits)
 // Each timing check gets its own client: trying a cooling provider as the
 // last resort (and seeing it fail again) rightly restarts its cooldown.
 async function firstTriedAfter(build, setup, waitMs) {
@@ -135,8 +174,9 @@ for (const [label, refusal] of [['a visible 429', 'rl'], ["the browser's bare ne
   const c = client([provider('P1', log, { stats: ['ok', 'rl', 'rl', 'ok', 'rl', 'ok'] })])
   await c.getAddressStats('a')
   await c.getAddressStats('a')
-  const { ms } = await timed(() => c.getAddressStats('a'))
-  check('A a success resets the backoff: the next push-back pauses for the first step again', ms < 55, `${ms} ms`)
+  const { ms, waits } = await timed(() => c.getAddressStats('a'))
+  check('A a success resets the backoff: the next push-back pauses for the first step again (20 ms, not 40 or 80)',
+    ms >= 19 && longest(waits) <= 20 && log.length === 6, `waited ${waits.join(', ')} ms`)
 }
 
 console.log('--- B. two providers, both under pressure ---')
@@ -152,17 +192,17 @@ console.log('--- B. two providers, both under pressure ---')
   const log = []
   const c = client([provider('P1', log, { stats: ['ok', 'rl'] }), provider('P2', log)])
   await c.getAddressStats('a')
-  const { ms, value } = await timed(() => c.getAddressStats('a'))
-  check('B2 a healthy backup takes over during the pause, without waiting', value?.from === 'P2' && ms < 20, `${value?.from}, ${ms} ms`)
+  const { waits, value } = await timed(() => c.getAddressStats('a'))
+  check('B2 a healthy backup takes over during the pause, without waiting', value?.from === 'P2' && waits.length === 0, `${value?.from}, waited ${waits.length} times`)
 }
 
 console.log('--- C. a provider that never answered: down, as before ---')
 {
   const log = []
   const c = client([provider('P1', log, { tip: 'net', stats: ['net'] }), provider('P2', log, { tip: 'net', stats: ['http'] })])
-  const { ms, err } = await timed(() => c.getAddressStats('a'))
+  const { ms, waits, err } = await timed(() => c.getAddressStats('a'))
   check('C1 P1 tried once, no retry', log.join(' ') === 'P1:net P2:http', log.join(' '))
-  check('C2 no waiting before failing over', ms < 20, `${ms} ms`)
+  check('C2 no waiting before failing over, nor for the start-up probe\'s deadline', waits.length === 0 && ms < PROBE_DEADLINE_MS - 500, `waited ${waits.length} times, ${ms} ms`)
   check('C3 the request fails, it does not return a guess', err !== null)
   const build = (l) => client([provider('P1', l, { tip: 'net', stats: ['net'] }), provider('P2', l, { tip: 'net', stats: ['http'] })])
   const setup = (cl) => rejects(() => cl.getAddressStats('a'))
@@ -220,24 +260,54 @@ for (const refusal of ['net', 'rl']) {
 console.log('--- E. a concurrent scan burst ---')
 {
   const log = []
-  log.times = []
   // Calls 2–7 are refused, as mempool.space does ~30 lookups into a burst.
   const c = client([provider('P1', log, { stats: (n) => (n >= 1 && n <= 6 ? 'rl' : 'ok') })])
   await c.getAddressStats('a')
   const results = await Promise.all(Array.from({ length: 4 }, () => c.getAddressStats('a')))
   check('E1 all four concurrent lookups succeed', results.every((r) => r.from === 'P1'), results.map((r) => r.from).join(','))
-  // No request may start inside a pause: each refusal opens one of >= 20 ms.
-  const refusals = log.times.filter((t) => t.outcome === 'rl')
-  const intrusions = log.times.filter((t) => refusals.some((r) => t.at > r.at + 2 && t.at < r.at + 18))
-  check('E2 no request was sent while the provider was paused', intrusions.length === 0, `${intrusions.length} sent during a pause`)
+}
+{
+  // The same burst on a clock that moves only when a wait the client asked for
+  // ends, so nothing a busy machine does shows in it.
+  const log = []
+  const sentAt = []
+  let t = 1_760_000_000_000
+  const from = t
+  const waiting = []
+  log.times = { push: () => sentAt.push(t - from) }
+  const clock = Date.now
+  const timer = globalThis.setTimeout
+  Date.now = () => t
+  globalThis.setTimeout = (run, ms = 0) => (waiting.push({ at: t + ms, run }), 0)
+  try {
+    const c = client([provider('P1', log, { stats: (n) => (n >= 1 && n <= 6 ? 'rl' : 'ok') })])
+    await c.getAddressStats('a')
+    let left = 4
+    const all = Promise.allSettled(Array.from({ length: 4 }, () => c.getAddressStats('a').finally(() => left--)))
+    for (let turn = 0; left > 0 && turn < 1_000; turn++) {
+      await new Promise((r) => setImmediate(r)) // whatever waits for no timer runs
+      waiting.sort((a, b) => a.at - b.at)
+      const next = waiting.shift()
+      if (next !== undefined) {
+        t = Math.max(t, next.at)
+        next.run()
+      }
+    }
+    await all
+  } finally {
+    globalThis.setTimeout = timer
+    Date.now = clock
+  }
+  check('E2 no request is sent while the provider is paused: the burst at 0 ms, then one lookup tries again after 20 ms, one 40 ms later, and 80 ms after that all four go on',
+    sentAt.join(' ') === '0 0 0 0 0 20 60 140 140 140 140', `sent at ${sentAt.join(', ')} ms`)
 }
 {
   const log = []
   // Four lookups in flight hit the same burst together, then it clears.
   const c = client([provider('P1', log, { stats: (n) => (n >= 1 && n <= 4 ? 'rl' : 'ok') })])
   await c.getAddressStats('a')
-  const { ms, err } = await timed(() => Promise.all(Array.from({ length: 4 }, () => c.getAddressStats('a'))))
-  check('E3 one burst seen by four requests counts as one strike: a single 20 ms pause, not 80', err === null && ms < 55, `${ms} ms`)
+  const { ms, waits, err } = await timed(() => Promise.all(Array.from({ length: 4 }, () => c.getAddressStats('a'))))
+  check('E3 one burst seen by four requests counts as one strike: a single 20 ms pause, not 80', err === null && ms >= 19 && longest(waits) <= 20, `waited ${waits.join(', ')} ms`)
 }
 
 console.log('--- F. a provider that never stops refusing ---')
@@ -307,9 +377,9 @@ console.log('--- H. a backup-only provider ---')
   {
     const log = []
     const c = ltc(log, { tip: 'net', stats: ['timeout'] })
-    const { err, value, ms } = await timed(() => c.getAddressStats('a'))
+    const { err, value, waits } = await timed(() => c.getAddressStats('a'))
     check('H3 a primary that times out: the backup serves the request', err === null && value?.from === 'BC', err?.message ?? log.join(' '))
-    check('H4 ...without waiting (a host that never answered is down)', ms < 20, `${ms} ms`)
+    check('H4 ...without waiting (a host that never answered is down)', waits.length === 0, `waited ${waits.length} times`)
     const m = log.length
     await c.getAddressStats('a')
     check('H5 while the primary cools down, requests go straight to the backup', first(log, m) === 'BC', log.slice(m).join(' '))
@@ -622,8 +692,9 @@ console.log('\n--- K. practice Bitcoin: a second service, and polls that back of
     silentUtxo.length === 2 && silentUtxo.every((m) => pollFn.includes(m[0])) &&
       /due\(chain\.id\)\)/.test(pollFn) && /due\(hardwareSlotKey\(hw\.record\)\)\)/.test(pollFn) && /pollDue\(pollBackoffRef\.current\[key\]/.test(pollFn),
     `${silentUtxo.length} silent UTXO refresh call(s)`)
+  // only a scan that was stopped (its mode left; check-scanner S19b) comes between the two
   check('K5b App: a failed scan records the backoff, a finished one clears it, and lock/erase forgets it',
-    /\.catch\(\(e: unknown\) => \{\s*if \(!isCurrent\(\)\) return\s*pollBackoffRef\.current\[key\] = afterScanFailure\(pollBackoffRef\.current\[key\], Date\.now\(\)\)/.test(app) &&
+    /\.catch\(\(e: unknown\) => \{\s*if \(!isCurrent\(\)\) return\s*if \(e instanceof ScanStopped\) \{[^{}]*\}\s*pollBackoffRef\.current\[key\] = afterScanFailure\(pollBackoffRef\.current\[key\], Date\.now\(\)\)/.test(app) &&
       /\.then\(\(state\) => \{\s*if \(!isCurrent\(\)\) return\s*delete pollBackoffRef\.current\[key\]/.test(app) &&
       /pendingManualScanRef\.current = \{\}\s*pollBackoffRef\.current = \{\}/.test(app))
   check('K5c App: nothing but the background poll consults the backoff (a refresh, unlock or mode change never waits)',
@@ -729,6 +800,582 @@ console.log('--- L. a source of raw transactions alone (2.9.1) ---')
     const c = client([withRaw('BC', log, ['net']), rawOnly('SO', log, { raw: ['rl', 'ok'] })])
     const e = await rejects(() => c.getRawTxHex('t'))
     check('L5 its 429 is final for the request: asked once, no pause and retry (its allowance is a day\'s)', e !== null && log.filter((x) => x === 'SO:raw-rl').length === 1 && !log.includes('SO:raw-ok'), log.join(' '))
+  }
+}
+
+console.log('\n--- M. a backup\'s hourly allowance (2026-12-22) ---')
+// With mempool.space down, one restore of the public test wallet's practice
+// account sent blockstream.info 753 requests in 25 s (1 tip, 328 address
+// lookups, 209 coin lists, 215 history pages), past the 700 or so an hour it
+// gives an IP, for both Bitcoin networks together. Practice Bitcoin is now
+// sent at most 400 of them an hour from one page load. Real Bitcoin has no
+// such limit of the wallet's own: 450 an hour, tried first, refused payments
+// 2.9.1 makes (review 2026-12-23).
+/** a data service on esplora's paths, one address of which has 60 transactions: three pages, 25 at a time */
+const historyOf60 = (path) => {
+  const tx = (k) => ({ txid: k.toString(16).padStart(64, '0'), vin: [], vout: [], fee: 1, status: { confirmed: true, block_height: 1_000 - k, block_time: 1_760_000_000 } })
+  const m = /^\/address\/[^/]+\/txs(?:\/chain\/([0-9a-f]{64}))?$/.exec(path)
+  if (m === null) return undefined
+  const from = m[1] === undefined ? 0 : Number.parseInt(m[1], 16) + 1
+  return Array.from({ length: Math.min(25, 60 - from) }, (_, k) => tx(from + k))
+}
+/** what blockstream.info answers: address lookups, that history, no mempool-style fee page */
+const esploraAnswer = (path) => {
+  if (path === '/blocks/tip/height') return new Response('100', { status: 200 })
+  if (path === '/v1/fees/recommended') return new Response('not found', { status: 404 })
+  if (path === '/fee-estimates') return new Response(JSON.stringify({ 1: 3, 3: 2, 6: 1 }), { status: 200 })
+  if (/^\/tx\/[0-9a-f]{64}$/.test(path)) return new Response('{}', { status: 200 })
+  if (/^\/address\/[^/]+$/.test(path)) {
+    return new Response(JSON.stringify({ chain_stats: { funded_txo_sum: 0, spent_txo_sum: 0, tx_count: 2 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0, tx_count: 0 } }), { status: 200 })
+  }
+  const page = historyOf60(path)
+  return page === undefined ? new Response('no', { status: 404 }) : new Response(JSON.stringify(page), { status: 200 })
+}
+/** what a read says once the allowance is what stopped it: the wallet's own limit, and how long it can last */
+const OWN_LIMIT = /^Couldn't reach the network data service, and its backup has had all the requests this wallet sends it in an hour\. Your coins are safe; try again later \(it can take up to an hour\)\.$/
+{
+  const { CHAINS } = await import('../src/lib/networks.ts')
+  const { buildProviders } = await import('../src/lib/api.ts')
+  const { EsploraProvider } = await import('../src/lib/esplora.ts')
+  const bsOf = (id) => CHAINS[id].providers.find((p) => p.name === 'blockstream.info')
+  check('M1 practice Bitcoin\'s backup is sent at most 400 requests an hour, and no other provider of any chain has a limit of the wallet\'s own: real Bitcoin\'s backup is the same service',
+    bsOf('btc-testnet')?.hourlyAllowance === 400 && bsOf('btc') !== undefined && bsOf('btc').backupOnly === true &&
+      Object.values(CHAINS).flatMap((c) => c.providers.filter((p) => p.hourlyAllowance !== undefined).map((p) => `${c.id}:${p.name}`)).join() === 'btc-testnet:blockstream.info')
+  const builtMain = buildProviders(CHAINS.btc).at(-1)
+  const builtTest = buildProviders(CHAINS['btc-testnet']).at(-1)
+  check('M1b the providers built from the specs carry it',
+    builtMain?.providerName === 'blockstream.info' && builtMain.hourlyAllowance === undefined &&
+      builtTest?.providerName === 'blockstream.info' && builtTest.hourlyAllowance === 400)
+  check('M1c it is a backup\'s: the start-up probe asks regular providers alone (H1, H2), and counts nothing',
+    bsOf('btc-testnet')?.backupOnly === true)
+  check('M1d both lists read that service\'s histories by its own page, 25 transactions: with a larger figure a full page reads as the last, and the list is cut short with nothing said',
+    bsOf('btc')?.pageSize === 25 && bsOf('btc-testnet')?.pageSize === 25)
+
+  /** a regular provider that is down, and a backup with an hourly allowance */
+  const downAndBackup = (log, allowance = 5) => [
+    provider('P1', log, { tip: 'net', stats: ['net'], push: 'net' }),
+    provider('BK', log, { backupOnly: true, budgetLimited: true, hourlyAllowance: allowance }),
+  ]
+  const servedBy = (log, name) => log.filter((e) => e === `${name}:ok`).length
+  {
+    const log = []
+    const c = client(downAndBackup(log))
+    const froms = []
+    for (let k = 0; k < 5; k++) froms.push((await c.getAddressStats('a')).from)
+    check('M2 with the regular provider down, the backup answers five lookups, its allowance',
+      froms.every((f) => f === 'BK') && servedBy(log, 'BK') === 5, froms.join(','))
+    const m = log.length
+    const { ms, err } = await timed(() => c.getAddressStats('a'))
+    check('M2b the sixth fails at once, sending the backup nothing, in words of its own: whose limit it is, that the coins are safe (scanner.ts passes such a message on as it is), and that it can last an hour',
+      OWN_LIMIT.test(err?.message ?? '') && /coins are safe/i.test(err?.message ?? '') && !log.slice(m).some((e) => e.startsWith('BK:')) && ms < 500,
+      `${err?.message} | ${log.slice(m).join(' ')} | ${ms} ms`)
+  }
+  {
+    const log = []
+    const c = client(downAndBackup(log, 2))
+    await c.getAddressStats('a')
+    await c.getAddressStats('a')
+    const before = c.onBackup()
+    const spent = await rejects(() => c.getAddressStats('a'))
+    {
+      const form = (name) => readFileSync(`src/components/${name}.tsx`, 'utf8')
+      const cause = (what) => `a network data service is busy or at its hourly limit — so this ${what} can't be built yet. Your coins are safe; try again in a few minutes. It can take up to an hour."`
+      check('M2f a form it stops says how long it can last too: a send, a MAX send and a swap some coin of which could not be read',
+        form('SendModal').includes(cause('send')) && form('XSwapModal').includes(cause('swap')) && form('SendModal').includes('so a MAX send could leave some behind. Try again in a few minutes; it can take up to an hour."'))
+    }
+    check('M2d a spent allowance leaves the chain on its backup: App goes on checking it every ten minutes, not every one',
+      before === true && OWN_LIMIT.test(spent?.message ?? '') && c.onBackup() === true, `${before} → ${c.onBackup()}`)
+  }
+  {
+    // a request that got no answer was sent all the same
+    const log = []
+    const c = client([provider('P1', log, { tip: 'net', stats: ['net'], push: 'net' }), provider('BK', log, { backupOnly: true, budgetLimited: true, hourlyAllowance: 3, stats: ['net'], push: 'net' })])
+    for (let k = 0; k < 12; k++) await rejects(() => c.getAddressStats('a'))
+    const reads = log.filter((e) => e === 'BK:net').length
+    const log2 = []
+    const c2 = client([provider('P1', log2, { tip: 'net', stats: ['net'], push: 'net' }), provider('BK', log2, { backupOnly: true, budgetLimited: true, hourlyAllowance: 2, push: 'net' })])
+    await rejects(() => c2.broadcast('00'))
+    await rejects(() => c2.broadcast('00'))
+    const after = await rejects(() => c2.getAddressStats('a'))
+    check('M2e requests the backup never answered count like any other, a broadcast\'s too: twelve failing lookups send it its allowance of three',
+      reads === 3 && OWN_LIMIT.test(after?.message ?? '') && servedBy(log2, 'BK') === 0, `${reads} sent of three; after two broadcasts of two: ${after?.message?.slice(0, 40)}`)
+  }
+  {
+    const log = []
+    const c = client(downAndBackup(log))
+    const results = await Promise.allSettled(Array.from({ length: 12 }, () => c.getAddressStats('a')))
+    const served = results.filter((r) => r.status === 'fulfilled').length
+    check('M2c twelve lookups at once (a scan sends eight): exactly five reach the backup, and the rest fail',
+      served === 5 && servedBy(log, 'BK') === 5, `${served} answered, ${servedBy(log, 'BK')} sent to the backup`)
+  }
+  {
+    const log = []
+    const c = client(downAndBackup(log))
+    for (let k = 0; k < 5; k++) await c.getAddressStats('a')
+    advance(59 * 60_000)
+    const m = log.length
+    const late = await rejects(() => c.getAddressStats('a'))
+    check('M3 59 minutes later it is still spent: the lookup fails in the same words and nothing is sent to it',
+      OWN_LIMIT.test(late?.message ?? '') && !log.slice(m).some((e) => e.startsWith('BK:')), `${late?.message?.slice(0, 60)} | ${log.slice(m).join(' ')}`)
+    advance(61_000)
+    let v
+    const e = await rejects(async () => (v = await c.getAddressStats('a')))
+    check('M3b an hour after they went out, those requests count no more: it answers again',
+      e === null && v?.from === 'BK', e?.message)
+  }
+  {
+    // The hour rolls half a minute after a refusal, inside the regular
+    // provider's cooldown: a backup marked down by the refusal would come
+    // after it.
+    const log = []
+    const c = client(downAndBackup(log, 2))
+    await c.getAddressStats('a')
+    await c.getAddressStats('a')
+    advance(3_600_000 - 30_000)
+    await rejects(() => c.getAddressStats('a'))
+    advance(31_000)
+    const m = log.length
+    const e = await rejects(() => c.getAddressStats('a'))
+    check('M3c a spent allowance doesn\'t mark the backup down: half a minute after a refusal, the hour rolled, it is asked at once',
+      e === null && log.slice(m).join(' ') === 'BK:ok', log.slice(m).join(' '))
+  }
+  {
+    const log = []
+    const c = client(downAndBackup(log))
+    for (let k = 0; k < 5; k++) await c.getAddressStats('a')
+    advance(-2 * 3_600_000)
+    let v
+    const e = await rejects(async () => (v = await c.getAddressStats('a')))
+    advance(2 * 3_600_000)
+    check('M4 a clock set back past them frees the allowance early: requests dated ahead of the clock count no more',
+      e === null && v?.from === 'BK', e?.message)
+  }
+  {
+    // two requests half an hour apart, then the clock set back by ten minutes
+    const log = []
+    const c = client(downAndBackup(log, 2))
+    await c.getAddressStats('a')
+    advance(30 * 60_000)
+    await c.getAddressStats('a')
+    advance(20 * 60_000) // 50 minutes after the first, 20 after the second
+    advance(-10 * 60_000) // the clock is put back
+    advance(15 * 60_000) // an hour and five minutes after the first, which the clock calls 55
+    const held = await rejects(() => c.getAddressStats('a'))
+    advance(6 * 60_000)
+    const freed = await rejects(() => c.getAddressStats('a'))
+    advance(-61 * 60_000)
+    check('M4b set back by less than a request\'s age, the clock holds that request by as much longer, and no more',
+      held !== null && freed === null, `${held === null ? 'answered' : 'refused'} at 65 minutes, ${freed === null ? 'answered' : 'refused'} at 71`)
+  }
+  {
+    const log = []
+    const [p1, bk] = downAndBackup(log, 4)
+    const a = client([p1, bk])
+    const b = client([provider('P2', log, { tip: 'net', stats: ['net'] }), bk])
+    for (let k = 0; k < 3; k++) await a.getAddressStats('a')
+    const fromB = []
+    for (let k = 0; k < 2; k++) fromB.push((await rejects(() => b.getAddressStats('a'))) === null ? 'ok' : 'refused')
+    check('M5 two clients over one provider spend one allowance (Bitcore\'s borrowed raw transactions go through a client of their own)',
+      servedBy(log, 'BK') === 4 && fromB.join() === 'ok,refused', `${fromB.join()} | ${servedBy(log, 'BK')} sent to the backup`)
+  }
+  {
+    const log = []
+    const c = client(downAndBackup(log, 2))
+    await c.getAddressStats('a')
+    await c.getAddressStats('a')
+    let txid
+    const pushErr = await rejects(async () => (txid = await c.broadcast('00')))
+    check('M6 a broadcast still goes to a backup whose allowance is spent: a send is the user\'s own, and rare',
+      pushErr === null && txid === 'txid-BK', pushErr?.message ?? log.join(' '))
+    const log2 = []
+    const c2 = client(downAndBackup(log2, 2))
+    await c2.broadcast('00')
+    await c2.getAddressStats('a')
+    const third = await rejects(() => c2.getAddressStats('a'))
+    check('M6b ...and counts toward it: after a broadcast and one lookup, an allowance of two is spent',
+      third !== null && servedBy(log2, 'BK') === 1 && log2.filter((e) => e === 'BK:push-ok').length === 1, log2.join(' '))
+  }
+  {
+    // The double-pay guard asks whether an earlier send went out. Unanswered,
+    // a retry can't learn that it did (review 2026-12-23).
+    const log = []
+    const c = client(downAndBackup(log, 1))
+    await c.getAddressStats('a')
+    const m = log.length
+    let seen
+    const e = await rejects(async () => (seen = await c.txSeen('t')))
+    check('M6c so does the double-pay guard\'s question whether an earlier send went out: never passed over',
+      e === null && seen === true && log.slice(m).includes('BK:seen'), e?.message ?? log.slice(m).join(' '))
+    const log2 = []
+    const c2 = client(downAndBackup(log2, 2))
+    await c2.txSeen('t')
+    await c2.getAddressStats('a')
+    const third = await rejects(() => c2.getAddressStats('a'))
+    check('M6d ...and counts: after that question and one lookup, an allowance of two is spent',
+      third !== null && servedBy(log2, 'BK') === 1 && log2.filter((x) => x === 'BK:seen').length === 1, log2.join(' '))
+  }
+  {
+    const log = []
+    const c = client([
+      provider('P1', log, { tip: 'net', stats: ['net'] }),
+      provider('B1', log, { backupOnly: true, budgetLimited: true, hourlyAllowance: 1 }),
+      provider('B2', log, { backupOnly: true }),
+    ])
+    const one = (await c.getAddressStats('a')).from
+    const two = (await c.getAddressStats('a')).from
+    check('M7 once one backup has had its allowance, the next backup in the list serves (Litecoin\'s order: Bitcore, then BlockCypher)',
+      one === 'B1' && two === 'B2', `${one}, ${two}`)
+  }
+  {
+    // A regular host that hangs costs its 10 s deadline each time it is asked.
+    // Asked again for every lookup the spent backup couldn't serve, a scan of
+    // 70 used addresses took over three minutes (review 2026-12-23).
+    const log = []
+    const c = client([
+      provider('P1', log, { tip: 'net', stats: (n) => (n === 0 ? 'timeout' : 'ok') }),
+      provider('BK', log, { backupOnly: true, budgetLimited: true, hourlyAllowance: 2 }),
+    ])
+    await c.getAddressStats('a')
+    await c.getAddressStats('a')
+    const m = log.length
+    const during = await Promise.all(Array.from({ length: 6 }, () => rejects(() => c.getAddressStats('a'))))
+    check('M8 with the allowance spent, a regular host that has just failed isn\'t asked again for every lookup: they fail at once, and nothing is sent to either',
+      during.every((e) => OWN_LIMIT.test(e?.message ?? '')) && log.length === m, log.slice(m).join(' ') || 'nothing sent')
+    advance(61_000)
+    let v
+    const e = await rejects(async () => (v = await c.getAddressStats('a')))
+    check('M8b ...once its minute is up it is asked first, as ever, and serves',
+      e === null && v?.from === 'P1' && log.slice(m).join(' ') === 'P1:ok', e?.message ?? log.slice(m).join(' '))
+  }
+  {
+    const { getClient } = await import('../src/lib/api.ts')
+    check('M11 the wallet asks each chain through one client for the whole page (getClient): the count, the pauses and "on its backup" live in it',
+      Object.values(CHAINS).length >= 4 && Object.values(CHAINS).every((c) => getClient(c) === getClient(c)))
+  }
+  // From here on the real esplora provider, over a scripted network.
+  const realFetch = globalThis.fetch
+  const sent = []
+  const scripted = (base, answer) => {
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (!u.startsWith(base)) throw new TypeError('Load failed')
+      sent.push(u)
+      return answer(u.slice(base.length))
+    }
+  }
+  const HOST = 'https://backup.invalid/api'
+  const backupOf = (hourlyAllowance) => new EsploraProvider({ name: 'BK', kind: 'esplora', base: HOST, pageSize: 25, backupOnly: true, budgetLimited: true, hourlyAllowance }, {})
+  // the mock has no history or fee calls: asked for one, it is a host that is down
+  const downHost = { providerName: 'down', getTipHeight: async () => { throw new TypeError('Load failed') } }
+  for (const name of ['getAddressStats', 'getAddressUtxos', 'getAddressTxs', 'getFeeOptions', 'txSeen']) downHost[name] = async () => { throw new TypeError('Load failed') }
+  const paged = (allowance) => client([downHost, backupOf(allowance)])
+  try {
+    scripted(HOST, esploraAnswer)
+    {
+      sent.length = 0
+      const c = paged(7)
+      const rows = (await c.getAddressTxs('busy')).length
+      await c.getAddressTxs('busy')
+      const more = await rejects(() => c.getAddressStats('a'))
+      const spent = await rejects(() => c.getAddressStats('a'))
+      check('M9 every request counts, a history\'s further pages included: two histories of three pages and one lookup use up an allowance of seven',
+        rows === 60 && more === null && OWN_LIMIT.test(spent?.message ?? '') && sent.length === 7, `${rows} rows, ${sent.length} sent`)
+    }
+    {
+      sent.length = 0
+      const c = paged(2)
+      const cut = await rejects(() => c.getAddressTxs('busy'))
+      check('M9b a history the allowance runs out in the middle of fails there, with nothing more sent: never a list cut short as if it were whole',
+        OWN_LIMIT.test(cut?.message ?? '') && sent.length === 2, `${sent.length} sent; ${cut?.message?.slice(0, 50)}`)
+      sent.length = 0
+      const both = paged(4)
+      const two = await Promise.allSettled([both.getAddressTxs('one'), both.getAddressTxs('two')])
+      check('M9c two at once send no more than it between them',
+        sent.length === 4 && two.some((r) => r.status === 'rejected'), `${sent.length} sent of an allowance of four`)
+    }
+    {
+      sent.length = 0
+      const none = await rejects(() => paged(1).getFeeOptions())
+      const one = sent.length
+      sent.length = 0
+      const c = paged(2)
+      const fees = await rejects(() => c.getFeeOptions())
+      const spent = await rejects(() => c.getAddressStats('a'))
+      check('M9d so does the second request of a fee estimate (the page the host doesn\'t have, then its own)',
+        OWN_LIMIT.test(none?.message ?? '') && one === 1 && fees === null && sent.length === 2 && OWN_LIMIT.test(spent?.message ?? ''), `${one}; ${sent.length} sent`)
+    }
+    {
+      // The real provider lists behind a scripted network: every mempool
+      // instance refuses at network level, blockstream.info answers.
+      sent.length = 0
+      scripted('https://blockstream.info/', (path) => esploraAnswer(path.replace(/^testnet4\/api|^api/, '')))
+      const lookups = async (c, n) => {
+        const out = { ok: 0, refused: 0 }
+        for (let k = 0; k < n; k++) out[(await rejects(() => c.getAddressStats(`addr${k}`))) === null ? 'ok' : 'refused']++
+        return out
+      }
+      const practice = await lookups(createFailoverClient(buildProviders(CHAINS['btc-testnet']), undefined, TUNING), 401)
+      const practiceSent = sent.filter((u) => u.startsWith('https://blockstream.info/testnet4/api/')).length
+      const real = await lookups(createFailoverClient(buildProviders(CHAINS.btc), undefined, TUNING), 900)
+      const realSent = sent.filter((u) => u.startsWith('https://blockstream.info/api/')).length
+      check('M10 the real lists, mempool.space down: practice Bitcoin\'s backup answers 400 lookups and refuses the 401st without sending it',
+        practice.ok === 400 && practice.refused === 1 && practiceSent === 400, `${JSON.stringify(practice)}, ${practiceSent} sent`)
+      check('M10b ...and real Bitcoin\'s, all three mempool instances down, is asked for as long as it answers: the wallet refuses none of 900 lookups by its own count, practice\'s spent or not',
+        real.ok === 900 && real.refused === 0 && realSent === 900, `${JSON.stringify(real)}, ${realSent} sent`)
+    }
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
+
+console.log('\n--- N. a lookup nobody waits for any more (2.9.2) ---')
+// A scan asks, before every request, whether anyone still wants its result
+// (scanner.ts): the question travels with each lookup. Asked only between
+// addresses, eight lookups of a stopped scan went on asking a refusing
+// mempool.space 40 times over 30 s, and a Dogecoin address with 80 coins sent
+// BlockCypher 80 requests more (review 2026-12-23).
+{
+  const { EsploraProvider } = await import('../src/lib/esplora.ts')
+  const { BitcoreProvider } = await import('../src/lib/bitcore.ts')
+  const { BlockcypherProvider } = await import('../src/lib/blockcypher.ts')
+  const { clearRawTxCache, txidOfRawHex } = await import('../src/lib/rawtxcache.ts')
+  const { CHAINS } = await import('../src/lib/networks.ts')
+  const { buildProviders } = await import('../src/lib/api.ts')
+  const { ScanStopped } = await import('../src/lib/scanner.ts')
+  /** a caller's question, and the switch that turns its answer: with the scanner's own error, whose words must not read as a network failure ("aborted", "timed out") */
+  const asking = () => {
+    const q = { on: true, stop: new ScanStopped(), asked: 0 }
+    q.before = () => {
+      q.asked++
+      if (!q.on) throw q.stop
+    }
+    return q
+  }
+  {
+    const log = []
+    const c = client([provider('P1', log)])
+    await c.getAddressStats('a')
+    const m = log.length
+    const q = asking()
+    q.on = false
+    // only getAddressStats exists on the mock: the others would fail in their own words, had they been sent
+    const ends = []
+    for (const ask of [
+      (b) => c.getAddressStats('a', b), (b) => c.getAddressUtxos('a', undefined, b), (b) => c.getAddressTxs('a', b),
+      (b) => c.getTipHeight(b), (b) => c.getFeeOptions(b),
+    ]) ends.push((await rejects(() => ask(q.before))) === q.stop)
+    check('N1 every read a scan makes asks before its first request, on a client that has chosen its service: unwanted, it sends nothing and ends with what the question threw',
+      ends.length === 5 && ends.every(Boolean) && log.length === m, `${ends.filter(Boolean).length} of 5; ${log.slice(m).join(' ') || 'nothing sent'}`)
+  }
+  {
+    const log = []
+    const q = asking()
+    const c = client([provider('P1', log, { stats: ['ok', 'rl', 'ok'] })])
+    await c.getAddressStats('a')
+    const going = rejects(() => c.getAddressStats('a', q.before))
+    await new Promise((r) => setTimeout(r, 5)) // inside the 20 ms pause
+    q.on = false
+    const end = await going
+    await new Promise((r) => setTimeout(r, 60))
+    check('N2 a stop during a rate limit\'s pause: the retry it was waiting for is never sent',
+      end === q.stop && log.join(' ') === 'P1:ok P1:rl', log.join(' '))
+    const log2 = []
+    const q2 = asking()
+    const c2 = client([provider('P1', log2, { stats: ['ok', 'rl', 'ok'] })])
+    await c2.getAddressStats('a')
+    const v = await c2.getAddressStats('a', q2.before)
+    check('N2b control: one still wanted after the pause is retried and answered, asked before each of its two requests',
+      v.from === 'P1' && log2.join(' ') === 'P1:ok P1:rl P1:ok' && q2.asked >= 2, `${log2.join(' ')}, asked ${q2.asked} times`)
+  }
+  {
+    const log = []
+    const q = asking()
+    const c = client([provider('P1', log, { stats: () => ((q.on = false), 'net') }), provider('BK', log, { backupOnly: true })])
+    const end = await rejects(() => c.getAddressStats('a', q.before))
+    check('N3 a stop while a request is out that then fails: no other provider is asked', end === q.stop && log.join(' ') === 'P1:net', log.join(' '))
+  }
+  {
+    const log = []
+    const q = asking()
+    const end = await rejects(() => client([provider('P1', log, { stats: () => ((q.on = false), 'http') })]).getAddressStats('a', q.before))
+    check('N3b ...and with no other left to ask, it ends as stopped, not as failed', end === q.stop && log.join(' ') === 'P1:http', `${end?.message} | ${log.join(' ')}`)
+  }
+  {
+    // eight tries are the most one read makes; the question is asked before each, and once more after the last
+    const log = []
+    let tries = 0
+    const q = asking()
+    const c = client([provider('P1', log, { stats: () => ((q.on = ++tries < 8), 'rl') })])
+    const end = await rejects(() => c.getAddressStats('a', q.before))
+    check('N3c ...nor when it was the last of the eight tries a read makes', end === q.stop && log.length === 8, `${log.length} tries; ${end?.message}`)
+  }
+  const realFetch = globalThis.fetch
+  const gap = BitcoreProvider.requestGapMs
+  BitcoreProvider.requestGapMs = 0
+  const sent = []
+  /** answers by path, and turns the question off as the nth request leaves */
+  const network = (base, answer, q, n) => {
+    sent.length = 0
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (!u.startsWith(base)) throw new TypeError('Load failed')
+      sent.push(u.slice(base.length))
+      if (sent.length === n) q.on = false
+      return answer(u.slice(base.length))
+    }
+  }
+  const json = (v, status = 200) => new Response(JSON.stringify(v), { status })
+  try {
+    {
+      const HOST = 'https://esplora.invalid/api'
+      const spec = { name: 'ES', kind: 'esplora', base: HOST, pageSize: 25 }
+      const log = []
+      const c = client([new EsploraProvider(spec, {}), provider('BK', log, { backupOnly: true })])
+      const q = asking()
+      network(HOST, esploraAnswer, q, 1)
+      const end = await rejects(() => c.getAddressTxs('busy', q.before))
+      const pages = sent.length
+      sent.length = 0
+      const next = await rejects(() => c.getAddressStats('a'))
+      check('N4 esplora: a history stops at its next page, and the stop marks no host down: the next lookup goes to the same one, not the backup',
+        end === q.stop && pages === 1 && next === null && sent.length === 1 && log.length === 0 && c.onBackup() === false, `${pages} page(s) of three; then ${sent.length} sent, backup ${log.length}`)
+      const q2 = asking()
+      network(HOST, esploraAnswer, q2, 1)
+      const fees = await rejects(() => client([new EsploraProvider(spec, {})]).getFeeOptions(q2.before))
+      check('N4b ...and a fee estimate before its second page', fees === q2.stop && sent.length === 1, sent.join(' '))
+    }
+    // two coins of one address, each with a funding transaction of its own
+    const hexOf = (k) => `01000000${'00'.repeat(20)}${k.toString(16).padStart(8, '0')}00000000`
+    const funds = [1, 2].map((k) => ({ hex: hexOf(k), id: txidOfRawHex(hexOf(k)) }))
+    const ADDR = 'DH5yaieqoZN36fDVciNyRueRGvGLR3mr7L'
+    const coin = (f, k) => ({ mintTxid: f.id, mintIndex: k, mintHeight: 100 + k, spentTxid: '', spentHeight: -2, address: ADDR, value: 5_000 })
+    {
+      const LTC = CHAINS.ltc
+      const BASE = 'https://api.bitcore.io/api/LTC/mainnet'
+      const spec = LTC.providers.find((p) => p.kind === 'bitcore')
+      const answer = (path) => {
+        if (/^\/fee\/\d+$/.test(path)) return json({ feerate: 0.00002 })
+        if (/^\/tx\/[0-9a-f]{64}\/populated$/.test(path)) return json({ error: 'gone' }, 404) // left out of the list, and the walk goes on
+        return json(funds.map(coin))
+      }
+      const runs = {}
+      for (const [name, ask, all] of [
+        ['a used address\'s balance', (c, b) => c.getAddressStats(ADDR, b), 2],
+        ['its transactions', (c, b) => c.getAddressTxs(ADDR, b), 3],
+        ['fee estimates', (c, b) => c.getFeeOptions(b), 3],
+      ]) {
+        const whole = asking()
+        network(BASE, answer, whole, 99)
+        await ask(client([new BitcoreProvider(spec, LTC)]), whole.before)
+        const full = sent.length
+        const ends = []
+        for (let n = 1; n < all; n++) {
+          const q = asking()
+          network(BASE, answer, q, n)
+          const end = await rejects(() => ask(client([new BitcoreProvider(spec, LTC)]), q.before))
+          ends.push(end === q.stop && sent.length === n)
+        }
+        runs[name] = full === all && ends.every(Boolean)
+      }
+      check('N5 Bitcore: a used address\'s second request, each transaction and each fee estimate: stopped after any of them, the next is never sent',
+        Object.values(runs).every(Boolean) && Object.keys(runs).length === 3, JSON.stringify(runs))
+    }
+    {
+      const DOGE = CHAINS.doge
+      const BASE = 'https://api.bitcore.io/api/DOGE/mainnet'
+      const spec = DOGE.providers.find((p) => p.kind === 'bitcore')
+      const q = asking()
+      const asked = []
+      const raw = async (txid) => {
+        asked.push(txid)
+        if (asked.length === 1) q.on = false
+        return funds.find((f) => f.id === txid).hex
+      }
+      clearRawTxCache()
+      network(BASE, () => json(funds.map(coin)), q, 99)
+      const end = await rejects(() => client([new BitcoreProvider(spec, DOGE, raw)]).getAddressUtxos(ADDR, undefined, q.before))
+      check('N5b ...and each funding transaction Dogecoin\'s coins need: stopped after the first, the second isn\'t asked for, and it ends as stopped, not as "unavailable right now"',
+        end === q.stop && asked.length === 1, `${asked.length} asked for of 2; ${end?.message}`)
+      clearRawTxCache()
+      const own = asking()
+      own.on = false
+      const straight = await rejects(() => new BitcoreProvider(spec, DOGE, raw).getAddressUtxos(ADDR, undefined, own.before))
+      check('N5c ...from Bitcore itself too: what the question threw, not the failure of the other source its funding transactions come from', straight === own.stop, String(straight?.message))
+
+      // The wallet's own list: Bitcore's funding transactions come through a
+      // client of their own (api.ts buildProviders). Without the question, that
+      // client went on from BlockCypher to SoChain after a lock (review
+      // 2026-12-23).
+      const spk = `76a914${'11'.repeat(20)}88ac`
+      const bodies = `01000000${'01'}${'22'.repeat(32)}00000000${'00'}ffffffff${'01'}8813000000000000${'19'}${spk}00000000`
+      const fund = { hex: bodies, id: txidOfRawHex(bodies) }
+      const { SochainProvider } = await import('../src/lib/sochain.ts')
+      const sochainGap = SochainProvider.requestGapMs
+      SochainProvider.requestGapMs = 0
+      try {
+        const run = async (leaves) => {
+          clearRawTxCache()
+          const q2 = asking()
+          const hosts = []
+          let after = 0
+          globalThis.fetch = async (url) => {
+            const u = new URL(String(url))
+            hosts.push(u.host)
+            if (!q2.on) after++
+            if (u.host === 'api.bitcore.io') return json(u.pathname.endsWith('/block/tip') ? { height: 900 } : [{ ...coin(fund, 0), mintTxid: fund.id }])
+            if (u.host === 'api.blockcypher.com' && u.pathname.includes('/txs/')) {
+              if (leaves) q2.on = false
+              return json({ error: 'Limits reached.' }, 429)
+            }
+            throw new TypeError('Load failed')
+          }
+          const e = await rejects(() => createFailoverClient(buildProviders(DOGE), undefined, TUNING).getAddressUtxos(ADDR, undefined, q2.before))
+          return { stopped: e === q2.stop, after, sochain: hosts.filter((h) => /sochain|chain\.so/.test(h)).length }
+        }
+        const left = await run(true)
+        const wanted = await run(false)
+        check('N5d ...and from the client of its own that Dogecoin\'s funding transactions come through: stopped while BlockCypher is asked for one and refuses, SoChain isn\'t asked; control: one still wanted asks it',
+          left.stopped === true && left.after === 0 && left.sochain === 0 && wanted.stopped === false && wanted.sochain === 1, `${left.after} sent after the stop; ${wanted.sochain} to SoChain when still wanted`)
+      } finally {
+        SochainProvider.requestGapMs = sochainGap
+        clearRawTxCache()
+      }
+    }
+    {
+      const DOGE = CHAINS.doge
+      const BASE = 'https://api.blockcypher.com/v1/doge/main'
+      const spec = DOGE.providers.find((p) => p.kind === 'blockcypher')
+      const answer = (path) => {
+        const m = /^\/txs\/([0-9a-f]{64})\?includeHex=true$/.exec(path)
+        if (m !== null) return json({ hash: m[1], hex: funds.find((f) => f.id === m[1]).hex })
+        if (path.includes('/full?')) return json({ txs: [{ hash: 'aa'.repeat(32), block_height: 90, inputs: [], outputs: [] }], hasMore: true })
+        return json({ txrefs: funds.map((f, k) => ({ tx_hash: f.id, tx_output_n: k, value: 5_000 })) })
+      }
+      clearRawTxCache()
+      const coins = asking()
+      network(BASE, answer, coins, 2) // the coin list, then the first funding transaction
+      const end = await rejects(() => client([new BlockcypherProvider(spec, DOGE)]).getAddressUtxos(ADDR, undefined, coins.before))
+      const coinsSent = sent.length
+      const rows = asking()
+      network(BASE, answer, rows, 1)
+      const end2 = await rejects(() => client([new BlockcypherProvider(spec, DOGE)]).getAddressTxs(ADDR, rows.before))
+      check('N6 BlockCypher: a coin\'s funding transaction, and a history\'s second page',
+        end === coins.stop && coinsSent === 2 && end2 === rows.stop && sent.length === 1, `${coinsSent} of 3 sent; ${sent.length} of 2 sent`)
+      clearRawTxCache()
+      const many = Array.from({ length: 70 }, (_, k) => ({ hash: (k + 1).toString(16).padStart(64, '0'), block_height: 1000 - k, confirmed: '2026-12-01T00:00:00Z', fees: 1, inputs: [], outputs: [{ value: 5, addresses: [ADDR], script: '00' }] }))
+      const whole = asking()
+      network(BASE, (path) => {
+        const below = Number(new URLSearchParams(path.split('?')[1]).get('before') ?? Infinity)
+        const from = many.filter((t) => t.block_height < below)
+        return json({ txs: from.slice(0, 50), hasMore: from.length > 50 })
+      }, whole, 99)
+      const list = await client([new BlockcypherProvider(spec, DOGE)]).getAddressTxs(ADDR, whole.before)
+      check('N6b ...and one still wanted is read to its end: the second page asks for what is below the first one\'s oldest block, and every transaction is listed once',
+        sent.length === 2 && /[?&]before=951(&|$)/.test(sent[1]) && list.length === 70 && new Set(list.map((t) => t.txid)).size === 70, `${sent[1]}; ${list.length} listed`)
+    }
+  } finally {
+    globalThis.fetch = realFetch
+    BitcoreProvider.requestGapMs = gap
   }
 }
 
