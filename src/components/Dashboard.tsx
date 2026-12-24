@@ -195,12 +195,20 @@ export default function Dashboard({
   // failed to), or it holds coins whose price is missing.
   const notCounted = new Set<string>()
   const leftOut = (amount: bigint | null | undefined, usd: number | null) => usd === null && amount !== 0n
+  // And those whose figures all count but may be out of date: the refresh
+  // failed (its card says so), or one lookup of it did after something moved
+  // (review 2026-12-23).
+  const outOfDate = new Set<string>()
   for (const { key, chain, hw } of slots) {
     if (chain.priceSymbol === undefined) continue
     const price = prices[chain.priceSymbol]
-    const balance = chainStates[key]?.account?.balance
+    const account = chainStates[key]?.account
+    const balance = account?.balance
     const usd = price !== undefined && balance !== undefined ? coinsToUsd(balance.confirmed, chain.decimals, price) : null
-    if (leftOut(balance?.confirmed, usd)) notCounted.add(chain.id)
+    // a scan that couldn't read every address: its card says the balance may be
+    // higher, so what it found counts, and never as the whole (review 2026-12-23)
+    if (leftOut(balance?.confirmed, usd) || account?.incomplete?.balance === true) notCounted.add(chain.id)
+    else if (chainStates[key]?.error != null) outOfDate.add(chain.id)
     if (usd === null) continue
     segments.push({
       id: key,
@@ -219,6 +227,7 @@ export default function Dashboard({
     const tokenUsd = s?.token != null && tokenPrice !== undefined ? evmToUsd(s.token, c.token.decimals, tokenPrice) : null
     const gasUsd = s?.gas != null && gasPrice !== undefined ? evmToUsd(s.gas, 18, gasPrice) : null
     if (leftOut(s?.token, tokenUsd) || leftOut(s?.gas, gasUsd)) notCounted.add(c.id)
+    else if (s?.error != null) outOfDate.add(c.id)
     if (tokenUsd === null && gasUsd === null) continue
     segments.push({ id: c.id, label: c.name, color: c.color, usd: (tokenUsd ?? 0) + (gasUsd ?? 0) })
   }
@@ -229,11 +238,15 @@ export default function Dashboard({
     const usdcPrice = prices[c.usdc.priceSymbol]
     // staked SOL is the holder's too (BM9); and USDC counts on its own, as
     // an EVM network's halves do: a SOL read or price that failed used to
-    // drop it too (audit 2026-12-16)
-    const staked = st?.stakeAccounts.reduce((sum, a) => sum + a.lamports, 0n) ?? 0n
+    // drop it too (audit 2026-12-16). A stake never read is left out and said
+    // to be: 100 SOL staked went missing from a "Total balance" (review 2026-12-23)
+    const staked = st?.stakeAccounts?.reduce((sum, a) => sum + a.lamports, 0n) ?? 0n
     const solUsd = st?.balance != null && price !== undefined ? evmToUsd(st.balance + staked, c.decimals, price) : null
     const usdcUsd = st?.usdcBalance != null && usdcPrice !== undefined ? evmToUsd(st.usdcBalance, c.usdc.decimals, usdcPrice) : null
-    if (leftOut(st?.balance == null ? null : st.balance + staked, solUsd) || leftOut(st?.usdcBalance, usdcUsd)) notCounted.add(c.id)
+    if (leftOut(st?.balance == null ? null : st.balance + staked, solUsd) || leftOut(st?.usdcBalance, usdcUsd) || st?.stakeAccounts === null) notCounted.add(c.id)
+    // the stakes being read after the SOL moved are said once that failed: said
+    // at once, a phone's cards jumped down and back with every payment
+    else if ((st?.stakesUnread === true && (st.historyPending !== true || st.lookupFailed === true)) || st?.usdcUnread === true || st?.error != null) outOfDate.add(c.id)
     if (solUsd === null && usdcUsd === null) continue
     // named by network, as an EVM network's is: it can hold the USDC alone (final review 2026-12-16)
     segments.push({ id: c.id, label: c.name, color: c.color, usd: (solUsd ?? 0) + (usdcUsd ?? 0) })
@@ -247,6 +260,7 @@ export default function Dashboard({
     const trxUsd = st?.balance != null && price !== undefined ? evmToUsd(st.balance + (st.staked ?? 0n), c.decimals, price) : null
     const usdtUsd = st?.usdtBalance != null && usdtPrice !== undefined ? evmToUsd(st.usdtBalance, c.usdt.decimals, usdtPrice) : null
     if (leftOut(st?.balance == null ? null : st.balance + (st.staked ?? 0n), trxUsd) || leftOut(st?.usdtBalance, usdtUsd)) notCounted.add(c.id)
+    else if (st?.usdtUnread === true || st?.error != null) outOfDate.add(c.id)
     if (trxUsd === null && usdtUsd === null) continue
     segments.push({ id: c.id, label: c.name, color: c.color, usd: (trxUsd ?? 0) + (usdtUsd ?? 0) })
   }
@@ -379,7 +393,12 @@ export default function Dashboard({
       </header>
 
       {mode === 'real' && (
-        <PortfolioHeader segments={segments} partial={hiddenCount > 0} notCounted={notCounted.size} />
+        <PortfolioHeader
+          segments={segments}
+          partial={hiddenCount > 0}
+          notCounted={notCounted.size}
+          outOfDate={[...outOfDate].filter((id) => !notCounted.has(id)).length}
+        />
       )}
 
       {mode === 'practice' && (
@@ -477,7 +496,7 @@ export default function Dashboard({
                 solStates[chain.id] ?? {
                   balance: null,
                   usdcBalance: null,
-                  stakeAccounts: [],
+                  stakeAccounts: null,
                   txs: [],
                   loading: false,
                   error: null,
@@ -643,7 +662,7 @@ export default function Dashboard({
                 solStates[activeSolChain.id] ?? {
                   balance: null,
                   usdcBalance: null,
-                  stakeAccounts: [],
+                  stakeAccounts: null,
                   txs: [],
                   loading: false,
                   error: null,
@@ -664,7 +683,7 @@ export default function Dashboard({
                 solStates[activeSolChain.id] ?? {
                   balance: null,
                   usdcBalance: null,
-                  stakeAccounts: [],
+                  stakeAccounts: null,
                   txs: [],
                   loading: false,
                   error: null,
@@ -688,7 +707,7 @@ export default function Dashboard({
                 solStates[activeSolChain.id] ?? {
                   balance: null,
                   usdcBalance: null,
-                  stakeAccounts: [],
+                  stakeAccounts: null,
                   txs: [],
                   loading: false,
                   error: null,

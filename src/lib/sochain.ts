@@ -158,13 +158,14 @@ export function sochainTxid(answer: unknown): string {
   return txidOfRawHex(bytesToHex(sochainTxBytes(answer)))
 }
 
-// One gate per host, as Bitcore's: concurrent requests take turns.
+// One gate per host, as Bitcore's: concurrent requests take turns, and no turn
+// waits longer than the gap, whatever the device's clock did.
 const lastRequestAt = new Map<string, number>()
 const queues = new Map<string, Promise<void>>()
 
 function throttle(host: string, gapMs: number): Promise<void> {
   const turn = (queues.get(host) ?? Promise.resolve()).then(async () => {
-    const wait = (lastRequestAt.get(host) ?? 0) + gapMs - Date.now()
+    const wait = Math.min(gapMs, (lastRequestAt.get(host) ?? 0) + gapMs - Date.now())
     if (wait > 0) await new Promise((r) => setTimeout(r, wait))
     lastRequestAt.set(host, Date.now())
   })

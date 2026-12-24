@@ -1,6 +1,6 @@
 # Kailah Wallet — maintenance notes
 
-Self-custody browser wallet, v2.9.2: four engines — UTXO (BTC/DOGE/LTC),
+Self-custody browser wallet, v2.9.3: four engines — UTXO (BTC/DOGE/LTC),
 EVM (USDC+ETH on Base/Ethereum/Arbitrum + BNB on BSC, no explorer API there),
 Solana (SOL + SPL USDC + Jupiter swaps + native staking via hand-built
 stake-program instructions in solstake.ts), TRON (TRX + USDT-TRC20 + Stake 2.0 via tron.ts/tronstake.ts — the node builds raw txs and the wallet DECODES the protobuf bytes
@@ -198,8 +198,9 @@ not feature building, unless the user asks for something new.
   rotation. Never blind-retry a failed EVM broadcast with a FRESH nonce: a
   retry after an unclear failure re-signs at the SAME nonce, +10 % fee, so
   it replaces the first attempt instead of paying twice (a fresh nonce is
-  the unsafe one). broadcastEvmSend asks each RPC itself (submitEvmTx) and
-  drops the record only when every RPC asked refused (allow-listed reasons);
+  the unsafe one). broadcastEvmSend asks each RPC itself (submitEvmTx; a
+  yes is the transaction's own hash, or the RPC's error that it already
+  has it) and drops the record only when every RPC asked refused (allow-listed reasons);
   never let viem's fallback pick the error (bug audit 2026-10-27, BM1). The
   same-nonce retry ends only in prepareEvmSend, once that nonce is used: an
   attempt on record mined or reverted, or the chain's mined count is past
@@ -324,13 +325,49 @@ not feature building, unless the user asks for something new.
   for 60 s. The start-up probe starts on the first provider IN CONFIGURED
   ORDER that answers, never on the fastest. After a failed scan, background
   polls of that account back off 1→2→4→8→10 min (lib/pollbackoff.ts; a
-  refresh, unlock or mode change never waits): a failed full gap walk used to
-  be resent every 60 s. Testnet4's backup is blockstream.info, backupOnly
+  refresh, unlock or mode change never waits, and a wait with more than those
+  10 left was set before the clock was put back, and is over: K4c): a failed
+  full gap walk used to be resent every 60 s. Testnet4's backup is
+  blockstream.info, backupOnly
   and budgetLimited like Litecoin's (about 700 requests an hour per IP; one
   restore of the test wallet took ~200 in October and 753 by 2026-12-22,
   its practice account then holding 209 used addresses):
   mempool.emzy.de's testnet4 404s address lookups, so it is no backup.
-  check-failover proves all of it. Don't add retries inside a provider: a second
+  The device's clock can be put back while the wallet is open (2.9.3): a pause
+  or a cooldown that would end later than any can is over (FailoverClient's
+  pauseEnd and isCooling; nothing else may read them, check-failover O7), a
+  last answer dated ahead by more than 30 s isn't recent (a clock put right by
+  a second or two changes nothing, O4c), and no turn in the queues of
+  BlockCypher, Bitcore, SoChain and TronGrid waits longer than its gap. Before,
+  lookups could fail, or wait until the clock caught up, a payment too. The
+  same rule, a date further ahead than it was ever set is over, holds for
+  the other dates in memory that can hold a lookup, a check or a notice back
+  (review 2026-12-24; not yet for TRON's ten-minute price cache, nor for the
+  age of a quote or a review): the rest of
+  an EVM or Solana server (evm.ts live, sol.ts rests; check-amounts A8g,
+  check-pending V8), a refresh's start and an account's last full scan
+  (pollbackoff.ts pollMayStart, partialRescanDue; check-failover K7b,
+  check-scanner), an own swap's credit (alerts.ts creditOpen; check-amounts
+  D5e2) and the swap watcher's next check (XSwapWatch due; check-xswap K8q). A
+  new one needs it too. Never
+  clear a pause on a success: with eight lookups out, one that succeeds would
+  end it for the other seven (O5). The two timers that guard the screen, the
+  idle auto-lock and the recovery phrase's 60 seconds, go by the device's clock
+  or the page's own, whichever says more (lib/elapsed.ts; check-vault CK1, CK2).
+  Where nothing answered and a service with a budget of its own
+  (budgetLimited) was among those asked and refused, the message says it can
+  take up to an hour, as the send form's does, whatever the service asked after
+  it answered; a deadline passed, or a device offline, is no spent hour (C7 to
+  C7f). A web page a service answers with is never shown, one sent as a success
+  included, which each browser's JSON error names in words of its own, or one in
+  place of the chain's height, a bare number: it says "busy or rate-limited"
+  (C7g). Where not one service answered, the words name the internet connection
+  first, and a spent hour only after it: with Wi-Fi on and nothing behind it
+  every request fails at once, as BlockCypher's spent hour does (its 429 carries
+  no CORS headers), and a page can't tell the two apart (C7, C7b, C7h; review
+  2026-12-24: the cards blamed the hour alone).
+  check-failover proves all of it but the other three queues (check-bitcore G2,
+  G3; check-amounts B12c, B12d). Don't add retries inside a provider: a second
   layer multiplies requests, and mempool.space and mempool.emzy.de block a
   whole IP for a while after heavy bursts (2026-10-25). Keep live testnet
   scans and burst tests rare: a restore of the test wallet in a browser
@@ -396,14 +433,17 @@ not feature building, unless the user asks for something new.
   Swap) pass no `wanted`, so nothing stops them (a lock's wiped keys end one
   still looking for addresses). The EVM, Solana and TRON refreshes
   aren't covered: one under way at a lock finishes, but no refresh of any
-  network starts after it (endedRef). A background check of a UTXO chain never
-  shows as loading, so an undecided wallet's pick also waits while one is under
-  way, and for the render its answer is in (chainStatesRef): made by the answer
-  before, it hid Litecoin while its check was reading coins that had just
-  arrived, and hiding it stopped that check (check-scanner S17 to S20,
-  check-netprefs C24, D7d to D7f). Those of the EVM networks, Solana and TRON
-  aren't waited for: a SOL payment being read then is announced and its network
-  hidden, as in 2.9.1.
+  network starts after it (endedRef). A background check never shows as
+  loading, so an undecided wallet's pick also waits while one is under way on
+  any of the nine networks (2.9.3: 2.9.2 waited for the UTXO chains' alone, and
+  hid Solana beside "Received 1 SOL"), and for the render its answer is in
+  (App's count of ended checks, checkEnded, kept at once in a ref and in the
+  state with what each check found): made by the answer before, it hid Litecoin
+  while its check was reading coins that had just arrived, and hiding it
+  stopped that check. A background check that fails leaves no error either, so
+  the pick reads a network with nothing in it whose last check failed as
+  "couldn't tell" (realNetworkActivity's `checkFailed`), and that count runs it
+  again then (check-scanner S17 to S20, check-netprefs C24, D7d to D7h).
 - Litecoin's backups are backupOnly (ProviderApi.backupOnly), Bitcore first,
   then BlockCypher: used only while litecoinspace.org has failed or is
   cooling down, never raced at startup, never remembered, never used for a
@@ -445,7 +485,11 @@ not feature building, unless the user asks for something new.
 - The browser keeps no copy of a data service's answer (audit 2026-12-16,
   r2storage-1): every fetch call in the provider modules passes
   `cache: 'no-store'` in its own options, after any spread, and viem's
-  transport passes it in fetchOptions (evm.ts pausableHttp). Those requests
+  transport passes it in fetchOptions and in its fetch of our own (evm.ts
+  pausableHttp, fetchInTime, which holds one deadline over the whole answer:
+  viem's own clock stops once the headers are in; check-amounts A8d; Safari and
+  older Chrome end an answer cut off by it with an AbortError, not a
+  TimeoutError, so pausableHttp takes both for the deadline: A8e, A8f). Those requests
   name the wallet's addresses, and the browser's HTTP cache is on disk in
   the clear, where neither a lock nor an erase reaches; copies 2.8.2 and
   earlier left there stay until the browser drops them (PRIVACY.md says
@@ -457,13 +501,90 @@ not feature building, unless the user asks for something new.
   Explorer reads have a 20 s deadline (evm.ts explorerGet). A failed lookup, or
   an EVM list with rows missing (`partial`), or a TRON or Solana list with one
   of its two lists missing (`partial`, audit 2026-12-16), is lookupFailed: the card says so
-  (naming only the figure that is always read whole: the stake, USDC or USDT may
-  be what failed, and is then missing, or as last read; check-netprefs J5)
+  (naming only the figure that is always read whole: the stake may be what
+  failed, and is then as last read, or said never to have been; check-netprefs J5)
   and the next poll reads it again, as it does a read a poll replaced before it
   finished (`unread`). A background poll leaves a refresh under way alone
   (pollbackoff.ts pollMayStart, up to 3 minutes); a refresh the user asks for
   replaces it at any time. A Solana RPC that gave no answer rests 60 s and is
   asked last (sol.ts rpc), but the double-pay guard (rpcEach) asks every server.
+- What a card says of a refresh that failed is always the wallet's own sentence
+  (review 2026-12-24): scanErrorText (scanner.ts), evmBalanceErrorText,
+  solBalanceErrorText and tronBalanceErrorText pass on only words the wallet
+  wrote. Solana's and TRON's cards used to repeat a server's text as it came,
+  whatever it said. Never hand a card errMessage(e) (check-netprefs N15,
+  check-pending V3, V7, check-scanner); a send form may show a service's reason,
+  cut to 200 to 300 characters (Solana's and the swap service's too: check-pending
+  V5e, check-swapgate E).
+- An answer that says nothing of what was asked is a read that failed, whatever
+  its status (review 2026-12-24). Read as an empty one, a gateway's JSON sent
+  with a 200 was an account with 0 TRX (the total fell, TRON was hidden on a
+  wallet being restored, and the next good answer read as "Received") or a list
+  with nothing in it. So a TRON account is read through tron.ts tronAccountJson
+  alone, from an answer that names the address asked or java-tron's empty object
+  for one never used (check-pending V3 to V3d; a recipient's too, check-amounts
+  B8e); an explorer's or TronGrid's list only from an answer that holds one
+  (evm.ts explorerItems, fetchTronHistory; A12e, B11g); and an EVM server's
+  answer with neither a result nor an error is an error, so the next is asked
+  (pausableHttp: viem hands it on as undefined, which it reads of a transaction
+  as "not found"; check-pending V9c to V9e). A result of null is an answer. A
+  custom token's contract is blamed ("deliberately non-transferable scams") only
+  where the answer says the test run ended in it, whatever its reason mentions:
+  evm.ts CONTRACT_REFUSED, how the wallet's nine servers word that (V10;
+  check-amounts A3d, the network's coin sent to a contract). A new RPC's words
+  go in there; "EVM error: OutOfFunds" is an account without the coin.
+- A figure that couldn't be read never looks like zero (2.9.3). Never read, it
+  is null, not 0n or []: USDC on Solana and USDT on TRON then have a line of
+  their own, a Solana account's `stakeAccounts` stays null until a first lookup
+  has answered, and "Nothing here yet" shows only once every figure was read as
+  nothing and the card lists no payment (J6d; the UTXO cards', nor while their
+  history couldn't be read: J6f). Read before and not now, it stands as last read and is marked
+  (`usdcUnread`, `usdtUnread`, `stakesUnread`) until a lookup answers: when the
+  user had asked for the refresh, when the coin beside it has moved (a stake:
+  when the SOL has moved since the list was read), and on Solana while the
+  checks after a change are due, since the answer that came with the change may
+  be from before it (N10). On Solana and TRON a refresh the user asked for that
+  got nothing through counts as asked for at the next check that does
+  (manualWaitingRef; N6). A background check that fails with nothing moved says
+  nothing, as ever. The card, the Stake screen, the total and the first pick go
+  by the null and the mark alike: 100 SOL staked went missing from a "Total
+  balance", and the Stake screen said "Nothing staked", over a failed lookup and
+  an earlier "none" alike. So do the send and swap forms: a balance that is null
+  or marked is not known ("—"), no amount is refused over it (J9), and the swap
+  form's MAX, which would fill it in, is off (J10).
+  Solana's stakes and history are asked for at the three background checks after
+  a change too, as an EVM history is (historyDueRef); the user's own refreshes,
+  taps a second apart, don't use those up (N3c, N9), and a figure's first
+  reading is no change (N3b), or an unlock costs the free servers up to twice
+  the requests. The USDC is read at the SOL's own commitment, "confirmed", as
+  its send is test-run (sol.ts; check-amounts F8): with none named the server's
+  is "finalized", a dozen seconds behind, and right after a swap the total
+  counted the USDC spent beside the SOL it bought.
+  The total has a name for each kind: "not fully counted" (after "Total so far")
+  for what it leaves out or may, "may be out of date" for what counts as last
+  read, an old figure or a network whose refresh failed. Never call an old
+  figure short: with a stake taken out since, it is too high (N4, H7k). It says
+  so of a stake list once a lookup has failed, and through the next tries, not
+  while the first after a movement is out: on a phone the words take a line
+  more, and every payment moved every card down and back (N11). And a refresh
+  leaves a slot's error alone until one gets through: no card shows it while it
+  loads, but the total and the Stake screen go by it (N12). A Solana refresh
+  shows its stakes, or that they couldn't be read, once their own lookup has
+  ended, and never holds them back for the activity (N13): with the servers
+  silent on that alone, 90 staked SOL stayed out of the total, unsaid, for as
+  long as it took. "Checking…", on the card and the Stake screen, goes by the
+  stakes' own mark (stakesPending), never by historyPending: it stood over a
+  refused lookup for as long as the activity was out (N14).
+  check-netprefs N runs App's own refreshes on made-up answers; C17b, H3b, H7i
+  and J5 to J10 hold the rest, check-amounts F6c and F6d the Stake screen. A
+  UTXO balance its scan marked possibly low (incomplete.balance) counts in the
+  total, and its network among those "not fully counted"; the next check that
+  reads every address and finds the same sum takes the mark away (check-scanner
+  S21g). The note about missing activity never stands beside an error. An EVM
+  card's error is evmBalanceErrorText's, one of two plain sentences whatever the
+  library said; the send form keeps evmErrorText, since there the library's
+  headline can be about the payment or a token's contract, and must not read as
+  the network being out of reach (check-amounts D1f, D1g, D7b).
 - Solana's keyless servers prune (found 2026-11-18: publicnode kept 2.8 days,
   Pocket 8 to 40 hours, differently per answer; no keyless server fit to rely
   on keeps more, and Solana's own refuses browsers). So the wallet remembers
@@ -563,11 +684,15 @@ not feature building, unless the user asks for something new.
   there is none yet (utxoAlertBaseline), and gets a full scan within ten
   minutes, as one that missed coins does (pollbackoff.ts partialRescanDue;
   Dogecoin stays quick, and so does practice Bitcoin on its backup;
-  check-scanner S13i to S13k, S4c). The portfolio total names the shown networks it leaves
-  out ("Total so far · N networks not counted", and still "· shown
-  networks" while some are hidden) instead of summing one that didn't load
-  as zero, and its legend names Solana's and TRON's parts by network, since
-  either can hold its stablecoin alone (check-netprefs H7d to H7g).
+  check-scanner S13i to S13k, S4c). The portfolio total says how many shown
+  networks it doesn't count in full ("Total so far · N networks not fully
+  counted", and still "· shown networks" while some are hidden) instead of
+  summing one that didn't load as zero, and how many it counts by figures that
+  may be out of date ("Total · N networks may be out of date"; H7k), and its
+  legend names Solana's and TRON's parts by network, since
+  either can hold its stablecoin alone (check-netprefs H7d to H7g, H7i). Its
+  header is a block, never a flex row: side by side, a phone's screen had no
+  room for the bar and scrolled sideways (H7h).
   The ONE exception to the change rule is a swap's deposit
   (txbuild.buildSwapTx, 2026-12-08): its change returns to INPUT 0's
   address, never a fresh one, because the swap network refunds to that
@@ -597,6 +722,29 @@ not feature building, unless the user asks for something new.
   shared coin selection: change those pins only with a reason you can name.
   Keep the four source lines check-sitedemo B3/B4 match in buildTx and
   buildTxV2 as they are.
+- What a service says of a transaction counts only when it names THAT
+  transaction, on every engine (review 2026-12-24). Any 200 used to do, so a
+  maintenance page or a gateway's own JSON showed "Sent", with the payee
+  trusted from then on, for a Bitcoin, Litecoin or Solana payment that never
+  went out, could read as "went through after all" or as "never seen", which
+  end the double-pay guard's hold, and on TRON read as a refusal ("Nothing was
+  sent", the record dropped) of a payment that might still land.
+  A broadcast's yes: the txid (utxosend.ts), the signature (sol.ts
+  submitSolTx), the hash (evm.ts submitEvmTx); java-tron's result: true may
+  name no transaction, never another; and a node's own error that it already
+  has the transaction (EVM_KNOWN, utxosend.ts KNOWN, Solana's "already
+  processed"; TRON's is no yes, see the ledger below). A refusal: only from a list
+  (utxoBroadcastOutcome, EVM_REFUSED, TRON_REFUSED, which leaves out
+  NOT_ENOUGH_EFFECTIVE_CONNECTION and OTHER_ERROR on purpose, since the node
+  may have the transaction by then; Solana's is an error answer in the RPC's
+  own form). Seen: esplora's and Bitcore's txid, BlockCypher's hash, TRON's
+  txID (an empty object is its "never seen"), an EVM transaction's own hash
+  and its receipt's (V9f), a Solana status list of exactly
+  one. Any other answer says nothing: the record stays, marked failed, and
+  the screen says it may still go through. None of the text of an odd 200 is
+  shown or read; an error's reason is shown, cut short. api.ts's broadcast does not go on to the next service after
+  an odd 200: the first may have the bytes. check-pending E, E2, I5g, M6 and
+  V1 to V9, check-xswap H13b, H13c and K8n.
 - The in-flight ledger (lib/pending.ts) covers all four engines: every
   broadcast is recorded BEFORE it goes out, and a new send is refused while
   an attempt may still land (EVM: every attempt per nonce stays recorded,
@@ -615,8 +763,22 @@ not feature building, unless the user asks for something new.
   bytes; TRON: until
   the tx's own window ends on THIS device's clock (holdUntil: the later of
   expiration − timestamp from now and the expiration itself, since nothing
-  checks the timestamp), bounded to 10 min, and "Send again" re-posts the
-  same signed body; java-tron's "already have it" is DUP_TRANSACTION_ERROR;
+  checks the timestamp), bounded to 10 min and a half (TRON_HOLD_MAX_MS; an
+  attempt dated further ahead of the clock than that is dated now, its hold
+  with it, and the transaction's own expiration, which is never dated anew,
+  holds as well, and keeps the record, however far back the clock was put for
+  a check (tronMayLand, retained): check-pending V4 to V4h, review
+  2026-12-24), and "Send again"
+  re-posts the same signed body; java-tron's DUP_TRANSACTION_ERROR says only
+  that the node knows the id, and it can keep every id it was handed for an
+  hour, refused ones included: the chain is asked (tronTxStatus), a payment it
+  shows is sent, one that failed in its block paid nothing, and any other may
+  still go through (L1 to L1e; "Sent" stood over all of them). The node shows
+  a transaction still waiting with the result of its own trial run, which its
+  block's can differ from, so only a receipt that names the block
+  (gettransactioninfobyid) says it failed; without one the next send waits,
+  no longer than the window, and "Send again" goes by the same rule
+  (paidNothing; L3d, L3e, V2d);
   UTXO: 30 min (an attempt dated more than that ahead of the clock was
   recorded while it ran fast: the send form's and Speed up's checks date
   it now, or it held every send on its account until the clock caught up;
@@ -824,7 +986,8 @@ not feature building, unless the user asks for something new.
   two minutes old (pricestamp.ts); without one, both say the check couldn't
   run (audit 2026-12-16). The form's quote refreshes every
   20 s while the form shows one and the page is visible (a hidden tab or the
-  review asks Jupiter nothing). Solana activity calls a row "Swapped" only
+  review asks Jupiter nothing); a request to Jupiter is given up on after 15 s
+  (jupFetch; check-swapgate E). Solana activity calls a row "Swapped" only
   when Jupiter's program ran and our SOL and USDC moved opposite ways
   (sol.isSwapDelta), with no other token of ours moved: a fee beside
   arriving USDC is a claim, not a swap (check-swapgate M). History asks for

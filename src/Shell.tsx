@@ -13,6 +13,7 @@ import { hasVault, clearVault, VAULT_STORAGE_KEY } from './lib/vault'
 import { clearProviderPref } from './lib/providerpref'
 import { disableBiometric } from './lib/biometric'
 import { setNotifyPref } from './lib/notify'
+import { stopwatch } from './lib/elapsed'
 import type { WalletSession } from './App'
 import Welcome from './components/Welcome'
 import LockScreen from './components/LockScreen'
@@ -194,17 +195,17 @@ export default function Shell() {
   // Runs for the whole unlocked state, including while the wallet chunk loads.
   useEffect(() => {
     if (vaultState !== 'unlocked') return
-    let lastActivity = Date.now()
+    let idleFor = stopwatch()
     // A backgrounded PWA's timers don't run, so an overdue lock must win any
     // race on resume: the first tap after hours away locks instead of
     // resetting the idle clock, and becoming visible checks immediately.
-    const overdue = () => Date.now() - lastActivity >= AUTO_LOCK_MS
+    const overdue = () => idleFor() >= AUTO_LOCK_MS
     const bump = () => {
       if (overdue()) {
         lock()
         return
       }
-      lastActivity = Date.now()
+      idleFor = stopwatch()
     }
     const onVisible = () => {
       if (document.visibilityState === 'visible' && overdue()) lock()

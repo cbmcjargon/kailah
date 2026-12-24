@@ -1850,14 +1850,16 @@ AbortSignal.timeout = function timeout(ms) {
 // never ends shows as 'still waiting' and not as a suite that hangs. Every
 // wait asked for meanwhile is written down, as asked, in `waitsAsked` (from
 // the start of each call): any wait of 15 s or more passes in 40 ms, so what
-// was asked for is how H8d and H9d tell that the deadline is 15 s.
+// was asked for is how H8d and H9d tell that the deadline is 15 s. With
+// `held`, none of them passes before that promise resolves, however long the
+// machine takes.
 const realSetTimeout = globalThis.setTimeout
 const waitsAsked = []
-const withQuickDeadlines = async (fn) => {
+const withQuickDeadlines = async (fn, held = Promise.resolve()) => {
   waitsAsked.length = 0
   globalThis.setTimeout = (run, ms, ...rest) => {
     waitsAsked.push(ms)
-    return realSetTimeout(run, ms >= 15_000 ? 40 : ms, ...rest)
+    return ms >= 15_000 ? realSetTimeout(() => void held.then(() => run(...rest)), 40) : realSetTimeout(run, ms, ...rest)
   }
   try {
     return await Promise.race([fn().then((v) => v, (e) => e), new Promise((r) => realSetTimeout(() => r('still waiting'), 3000))])
@@ -2908,17 +2910,27 @@ await group('H3', async () => {
       pendingUtxo('ltc').length === 1 && pendingUtxo('ltc')[0].failed === true && pendingUtxo('ltc')[0].swap === true && sentToAddresses('ltc').length === 0,
     `${landed?.reason ?? 'no block'}, ${left} left | ${said(stale)} | row ${xlog.findXSwap('ltc', p7.built.txid)?.state ?? 'none'}`)
 
-  // The data service's answer to a broadcast is its own word. The swap is known by the id of the bytes
-  // signed: the record, the status check and the screen (which looks the record up by the id it is handed,
-  // and offers it to copy) all use that one.
-  const rowUnder = (from, id) => (typeof id === 'string' ? xlog.findXSwap(from, id)?.state ?? 'none' : 'none')
+  // The data service's answer to a broadcast is its own word, and only the id
+  // of the bytes signed is a yes: the record, the status check and the screen
+  // (which looks the record up by the id it is handed, and offers it to copy)
+  // all use that one. Any other answer with a 200 says nothing of the swap
+  // (review 2026-12-24): it read as "Swap sent" until then.
+  const CLAIM = 'Transaction accepted; see https://example.invalid/claim to speed it up'
   const idSaid = {}
-  for (const [label, answer] of [['another id', 'ab'.repeat(32)], ['a line of text', 'Transaction accepted; see https://example.invalid/claim to speed it up']]) {
+  const unclearOf = (p, from, got) => {
+    const flight = pendingUtxo(from).find((x) => x.txid === p.built.txid)
+    return {
+      ok: got instanceof UtxoBroadcastError && got.definite === false && /can't tell whether the network has it/.test(got.message) && !/claim|abab|cdcd/.test(got.message) &&
+        xlog.findXSwap(from, p.built.txid)?.state === 'sent' && flight?.failed === true && flight.swap === true,
+      row: xlog.findXSwap(from, p.built.txid)?.state ?? 'none', failed: flight?.failed ?? 'no entry', got: got instanceof Error ? said(got) : got,
+    }
+  }
+  for (const [label, answer] of [['another id', 'ab'.repeat(32)], ['a line of text', CLAIM]]) {
     await fresh()
     const p = await prepare('btc>ltc')
     const got = await xs.sendXSwap(p, client(async () => answer), BTC).then((v) => v, (e) => e)
     await settle()
-    idSaid[label] = { ok: got === p.built.txid, row: rowUnder('btc', got), got: got instanceof Error ? said(got) : got }
+    idSaid[label] = unclearOf(p, 'btc', got)
   }
   await fresh()
   const p8 = await prepare('ltc>btc')
@@ -2926,9 +2938,14 @@ await group('H3', async () => {
   clock += 2 * MINUTE
   const retriedAs = await xs.sendXSwap(p8, client(async () => 'cd'.repeat(32)), LTC).then((v) => v, (e) => e)
   await pause(80)
-  idSaid.Retry = { ok: retriedAs === p8.built.txid, row: rowUnder('ltc', retriedAs), got: retriedAs instanceof Error ? said(retriedAs) : retriedAs }
-  check('H13b a send resolves the id of the transaction signed, never the data service\'s answer to the broadcast: answered with another id, or with a line of text, on a first try and on a Retry, the id handed back is the signed one, and the record is found under it',
-    Object.values(idSaid).every((r) => r.ok && r.row === 'sent'), big(idSaid))
+  idSaid.Retry = unclearOf(p8, 'ltc', retriedAs)
+  check('H13b answered with another id, or with a line of text, on a first try and on a Retry, a swap isn\'t called sent: the wallet can\'t tell, the swap\'s record stays "sent" (so it is followed) and its in-flight entry is marked unanswered, and none of the service\'s text is shown',
+    Object.values(idSaid).every((r) => r.ok), big(idSaid))
+  clock += 1 * MINUTE
+  const inCapitals = await xs.sendXSwap(p8, client(async () => `${p8.built.txid.toUpperCase()}\n`), LTC).then((v) => v, (e) => e)
+  await pause(80)
+  check('H13c ...while its own id is a yes, in capitals or with a line end too, and what a send resolves is the id of the bytes signed, under which the record is found',
+    inCapitals === p8.built.txid && xlog.findXSwap('ltc', inCapitals)?.state === 'sent' && pendingUtxo('ltc').every((x) => x.failed !== true), said(inCapitals))
 
   // what stops a send before anything goes out
   const stopped = async (label, between) => {
@@ -4886,12 +4903,19 @@ await group('H4 pace and cost', async () => {
   try {
     // the wallet's own timer is the deadline here, so that it can be made short
     AbortSignal.timeout = undefined
+    // Nor does it pass before what was asked meanwhile has been counted: a
+    // busy machine took over 40 ms for a wait of 20 ms, and the count then
+    // held the second server's questions too (2.9.3).
+    let letPass
+    const held = new Promise((r) => (letPass = r))
     hung = await withQuickDeadlines(async () => {
       const p = poll()
+      for (let i = 0; i < 100 && count('status') < 2; i++) await pause(20)
       await pause(20)
       atOnce = asked.filter((q) => q.kind === 'status').map((q) => q.tail.toLowerCase())
+      letPass()
       return p
-    })
+    }, held)
   } finally {
     AbortSignal.timeout = builtIn
   }
@@ -5613,7 +5637,7 @@ await group('K8', async () => {
       if (u === `${pr.base}/blocks/tip/height`) return new Response('900000')
       if (u !== `${pr.base}/tx/${late.txid}`) return plainFetch(url, init)
       serviceAsks.push(clock)
-      return chainShows ? new Response('{}') : new Response('Transaction not found', { status: 404 })
+      return chainShows ? new Response(JSON.stringify({ txid: late.txid })) : new Response('Transaction not found', { status: 404 })
     }
     const toldBefore = settled.length
     await eighth.show()
@@ -5680,6 +5704,35 @@ await group('K8', async () => {
     check('K8p a check still out when the dashboard unmounts, whose answer ends the swap: the record moves to paid (that unlock still stands), and the dashboard that has gone is not told, so nothing it would do when told (a card refresh) runs after it has gone; no timer is left',
       outWhileMounted && xlog.findXSwap('btc', ending.txid)?.state === 'paid' && settled.length === toldBeforeGone && timers.length === 0 && listeners.size === 0,
       `${xlog.findXSwap('btc', ending.txid)?.state} | told ${settled.length - toldBeforeGone} time(s) after it went | ${timers.length} timer(s)`)
+
+    // --- a clock put back while the page was hidden --------------------------
+    // The wait until the next check was a date alone, so put back an hour the
+    // clock held a swap's status for that hour once the page had been left and
+    // shown again (review 2026-12-24).
+    await fresh()
+    const eleventh = mount()
+    const setBack = rowOf({ txid: txidOf('k8 the clock put back') })
+    xlog.recordXSwap(setBack, sec.storeSession())
+    await eleventh.show()
+    await fire(armed)
+    const usual = timers[0]?.delay
+    const askedByThen = statusAbout().length
+    await setVisible(false)
+    clock -= 60 * MINUTE
+    await setVisible(true)
+    const afterBack = { timers: timers.length, wait: timers[0]?.delay }
+    // looked at for less than that wait, left, and shown again: the wait goes on, it doesn't start over
+    clock += 20_000
+    await setVisible(false)
+    clock += 5_000
+    await setVisible(true)
+    const goesOn = timers[0]?.delay
+    await fire(armed)
+    const askedAgain = statusAbout().length - askedByThen
+    clock += 60 * MINUTE
+    check('K8q the device\'s clock put back an hour while the page was hidden: shown again, the next check is still at most the usual 30 seconds away, counted on through a page looked at for less than that at a time (it started over at every look until the clock caught up), and it asks about the swap',
+      usual === 30_000 && afterBack.timers === 1 && afterBack.wait === 30_000 && goesOn === 5_000 && askedAgain >= 1, `usual ${usual}, then ${afterBack.wait}, 25 seconds on ${goesOn}; ${askedAgain} asked`)
+    await eleventh.unmount()
 
     // --- the review's countdown, run for real --------------------------------
     // The swap screen's own ReviewCountdown, rendered with React on nodes that
@@ -6036,6 +6089,8 @@ await group('L', async () => {
       swapOnSwapScreen: 'Your earlier swap went through [Back | Swap anyway]', swapOnSendForm: 'Your earlier swap went through [Back | Send again anyway]', send: 'Your earlier send went through [Back | Send again anyway]',
       sendNoSecondTry: 'Your earlier send went through [Back | OK, continue]', otherEngine: 'Your earlier send went through [Back | Send again anyway]', nothingLanded: 'The form’s own title [Back]',
     }) && /<PrepareError\s+title="Couldn’t prepare this swap"\s+message=\{step\.message\}\s+landed=\{step\.landed\}\s+onBack=\{backForFreshQuote\}\s+onSendAgain=\{handlePrepareAgain\}\s+againLabel="Swap anyway"\s*\/>/.test(modal), big(steps))
+  check('L13c ...and two quick presses of its button go on once: the second, while the first was still being stored, prepared the same payment twice (review 2026-12-24)',
+    /onClick=\{\(\) => \{\s*if \(answered\.current\) return\s*answered\.current = true\s[\s\S]{0,200}?void dismissLanded\(landed\)\s*\.then\(go, go\)\s*\.then\(\(\) => \{\s*answered\.current = false\s*\}\)/.test(fileCode(PREPARE_ERROR)) && fileCode(PREPARE_ERROR).match(/dismissLanded\(/g).length === 1)
   // What going on does, in the notice's last sentence (audit 2026-12-16, screens-7): "Sending again would pay a
   // second time" is true of a send form after a send, and of nothing else these two screens show.
   const LANDED = 'went through after all, although its broadcast reported an error.'

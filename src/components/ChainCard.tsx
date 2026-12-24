@@ -53,7 +53,16 @@ export default function ChainCard({
   const partialHistory = !partialBalance && acct?.incomplete?.history === true
   // nor does a list none of whose rows loaded say there is no activity
   const noRowsRead = acct?.incomplete?.history === true && acct.txs.length === 0
-  const isEmpty = balance !== null && !partialBalance && balance.confirmed === 0n && balance.unconfirmed === 0n
+  // an account that was used and then emptied has its payments listed below,
+  // or a history that couldn't be read: "Nothing here yet" stood right over
+  // them for good (review 2026-12-24)
+  const isEmpty =
+    balance !== null &&
+    !partialBalance &&
+    !partialHistory &&
+    balance.confirmed === 0n &&
+    balance.unconfirmed === 0n &&
+    acct?.txs.length === 0
   const showUsd = chain.priceSymbol !== undefined && price !== undefined && balance !== null
   const showSparkline = chain.priceSymbol !== undefined && priceHistory.length >= 2
 

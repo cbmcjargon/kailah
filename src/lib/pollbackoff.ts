@@ -26,9 +26,14 @@ export function afterScanFailure(prev: PollBackoff | undefined, now: number): Po
   return { failures, retryAt: now + wait }
 }
 
-/** Whether a background poll may scan the account now. */
+/**
+ * Whether a background poll may scan the account now. A wait with more left
+ * than the longest there is was set before the device's clock was put back,
+ * and is over: put back an hour, it held the account's checks, and the alert
+ * of a payment with them, for the hour (review 2026-12-23).
+ */
 export function pollDue(backoff: PollBackoff | undefined, now: number): boolean {
-  return backoff === undefined || now >= backoff.retryAt
+  return backoff === undefined || now >= backoff.retryAt || backoff.retryAt - now > Math.max(...POLL_BACKOFF_MS)
 }
 
 /**
@@ -42,9 +47,14 @@ export function pollDue(backoff: PollBackoff | undefined, now: number): boolean 
  */
 export const REFRESH_MAX_MS = 180_000
 
-/** Whether a background poll may start a refresh, given when the last one started (undefined: it finished). */
+/**
+ * Whether a background poll may start a refresh, given when the last one
+ * started (undefined: it finished). One dated ahead of now started before the
+ * device's clock was put back: how long ago can't be told, and a poll that
+ * replaces it costs less than one held until the clock has caught up.
+ */
 export function pollMayStart(startedAt: number | undefined, now: number): boolean {
-  return startedAt === undefined || now - startedAt >= REFRESH_MAX_MS
+  return startedAt === undefined || now < startedAt || now - startedAt >= REFRESH_MAX_MS
 }
 
 /**
@@ -83,7 +93,10 @@ export const PARTIAL_RESCAN_MS = 10 * 60 * 1000
  * alert, which no short list may move, waited for the balance to move
  * (review of round 2, 2026-12-16). A real scan, never a restored snapshot,
  * gets one every PARTIAL_RESCAN_MS. Dogecoin stays quick whatever this says
- * (the caller's budgetChain: BlockCypher's hourly budget).
+ * (the caller's budgetChain: BlockCypher's hourly budget). A last full scan
+ * dated ahead of now was made before the device's clock was put back, and
+ * one is due: put back an hour, it held a payment's row and its "Received"
+ * for that hour (review 2026-12-24).
  */
 export function partialRescanDue(
   shown: { snapshot?: true; incomplete?: { utxos: boolean; history?: boolean } } | undefined,
@@ -92,5 +105,6 @@ export function partialRescanDue(
 ): boolean {
   if (shown === undefined || shown.snapshot === true) return false
   if (shown.incomplete?.utxos !== true && shown.incomplete?.history !== true) return false
-  return now - (lastFullScanAt ?? 0) >= PARTIAL_RESCAN_MS
+  const since = now - (lastFullScanAt ?? 0)
+  return since < 0 || since >= PARTIAL_RESCAN_MS
 }

@@ -210,7 +210,14 @@ export async function solRpc<T>(
 /** An RPC's own error answer, as opposed to no answer at all. */
 class RpcAnswerError extends Error {}
 
-/** One request to one RPC. Throws RpcAnswerError for an error answer, anything else for no usable answer. */
+/**
+ * One request to one RPC. Throws RpcAnswerError for an error answer, anything
+ * else for no usable answer. JSON with neither a result nor an error in it is
+ * none: a gateway in front of the server refuses in JSON of its own
+ * ({"message":"API rate limit exceeded"}), and read as an answer that showed a
+ * payment as sent that never went out, and told the double-pay guard that a
+ * transaction was never seen (review 2026-12-24).
+ */
 async function rpcAt<T>(chain: SolChainConfig, url: string, method: string, params: unknown[]): Promise<T> {
   const res = await fetch(url, {
     method: 'POST',
@@ -228,11 +235,15 @@ async function rpcAt<T>(chain: SolChainConfig, url: string, method: string, para
         ? AbortSignal.timeout(15_000)
         : undefined,
   })
-  const body = (await res.json()) as { result?: T; error?: RpcError }
-  if (body.error) {
-    throw new RpcAnswerError(body.error.message ?? `${chain.name} RPC error`)
+  const body = (await res.json()) as { result?: T; error?: RpcError | null } | null
+  const error: unknown = body?.error
+  if (typeof error === 'object' && error !== null) {
+    const said = (error as RpcError).message
+    // the server's text, kept short: a form can show it (as tron.ts does)
+    throw new RpcAnswerError(typeof said === 'string' ? said.slice(0, 200) : `${chain.name} RPC error`)
   }
-  return body.result as T
+  if (error != null || body?.result === undefined) throw new Error(`${chain.name}: no usable answer (HTTP ${res.status})`)
+  return body.result
 }
 
 /** The error rpc() and rpcEach() throw when no RPC answered at all. */
@@ -256,8 +267,14 @@ async function rpc<T>(chain: SolChainConfig, method: string, params: unknown[]):
   // call its full deadline, as it once did on the EVM side (BL22). It is asked
   // last, and only if no other RPC answered at all.
   const now = Date.now()
-  const awake = chain.rpcs.filter((url) => (rpcRestUntil.get(url) ?? 0) <= now)
-  const resting = chain.rpcs.filter((url) => (rpcRestUntil.get(url) ?? 0) > now)
+  // A rest with more left than a rest lasts was set before the device's clock
+  // was put back, and is over (as in api.ts, 2.9.3).
+  const rests = (url: string): boolean => {
+    const left = (rpcRestUntil.get(url) ?? 0) - now
+    return left > 0 && left <= solRpcTuning.restMs
+  }
+  const awake = chain.rpcs.filter((url) => !rests(url))
+  const resting = chain.rpcs.filter(rests)
   for (const url of [...awake, ...resting]) {
     if (lastErr instanceof RpcAnswerError && resting.includes(url)) break
     try {
@@ -291,6 +308,17 @@ async function rpcEach<T>(chain: SolChainConfig, method: string, params: unknown
   const answered = settled.find((s) => s.status === 'rejected' && s.reason instanceof RpcAnswerError)
   if (answered?.status === 'rejected') throw new Error((answered.reason as Error).message)
   throw unreachableError(chain)
+}
+
+/**
+ * What Solana's card says when a refresh couldn't read its balance: always
+ * the wallet's own words. The card showed a server's error text as it came,
+ * whatever it said and however long (review 2026-12-24).
+ */
+export function solBalanceErrorText(e: unknown, chain: SolChainConfig): string {
+  return e instanceof Error && (e as { unreachable?: unknown }).unreachable === true
+    ? e.message
+    : `Couldn't read your balance on ${chain.networkName} right now. Your coins are safe; try again in a moment.`
 }
 
 export async function getSolBalance(chain: SolChainConfig, address: string): Promise<bigint> {
@@ -338,9 +366,12 @@ export async function getSolUsdcBalance(chain: SolChainConfig, owner: string): P
   // getAccountInfo, not getTokenAccountBalance: public mainnet RPCs now gate
   // "indexed" methods behind personal tokens, and a missing account comes back
   // as value:null here — cleanly distinct from network trouble, which throws.
+  // Read at the SOL balance's own commitment, and the send's: with none named
+  // it was the finalized one, a dozen seconds behind, so right after a swap the
+  // total counted the USDC spent beside the SOL it bought (review 2026-12-23).
   const r = await rpc<{ value: { data?: unknown } | null }>(chain, 'getAccountInfo', [
     ata,
-    { encoding: 'base64' },
+    { encoding: 'base64', commitment: 'confirmed' },
   ])
   if (r.value === null) return 0n // no token account yet = zero balance
   return tokenAmountFromBase64(r.value.data)
@@ -1015,7 +1046,9 @@ function solRefusalText(msg: string): string {
  * now — but an earlier try may have landed before it expired, so the chain
  * is asked before the wallet says "did not go through". No answer, or one
  * the wallet doesn't recognise: the record stays, marked failed, and the
- * same bytes can be sent again (SolBroadcastError).
+ * same bytes can be sent again (SolBroadcastError). A server that took the
+ * bytes answers with their own id, the signature: any other answer is one the
+ * wallet doesn't recognise (review 2026-12-24).
  */
 export async function submitSolTx(
   chain: SolChainConfig,
@@ -1029,7 +1062,8 @@ export async function submitSolTx(
     return signature
   }
   try {
-    await rpc<string>(chain, 'sendTransaction', [signed, { encoding: 'base64', preflightCommitment: 'confirmed' }])
+    const id = await rpc<unknown>(chain, 'sendTransaction', [signed, { encoding: 'base64', preflightCommitment: 'confirmed' }])
+    if (id !== signature) throw new Error("a server answered, but not with this transaction's id")
     return sent()
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
@@ -1087,8 +1121,11 @@ export async function submitSolTx(
       throw new Error(`The network refused this transaction: ${solRefusalText(msg)} Nothing was sent.`)
     }
     if (entry !== undefined) await markPendingFailed(entry)
+    // the words for no answer at all are the read's: they add nothing here,
+    // and were cut off in the middle
+    const why = (e as { unreachable?: unknown } | null)?.unreachable === true ? '' : ` (${msg.slice(0, 80)})`
     throw new SolBroadcastError(
-      `The network didn't confirm it received this transaction (${msg.slice(0, 80)}). It may still go through.`,
+      `The network didn't confirm it received this transaction${why}. It may still go through.`,
       signature,
       signed,
     )
@@ -1126,6 +1163,25 @@ export async function solBlockHeight(chain: SolChainConfig): Promise<number> {
 }
 
 /**
+ * What each RPC that gave a usable answer says of one signature: its status,
+ * or null for "never seen". The answer is a list of exactly one, in that form;
+ * anything else says nothing of the transaction, and read as "never seen" it
+ * could end the double-pay guard's hold (review 2026-12-24).
+ */
+async function signatureStatuses(chain: SolChainConfig, signature: string): Promise<({ err?: unknown } | null)[]> {
+  const answers = await rpcEach<{ value?: unknown } | null>(chain, 'getSignatureStatuses', [
+    [signature],
+    { searchTransactionHistory: true },
+  ])
+  const said = answers.flatMap((r) => {
+    const list = r?.value
+    return Array.isArray(list) && list.length === 1 && typeof list[0] === 'object' ? [list[0] as { err?: unknown } | null] : []
+  })
+  if (said.length === 0) throw new Error(`Couldn't ask ${chain.networkName} about this transaction right now.`)
+  return said
+}
+
+/**
  * Where an attempt stands: landed and did what it said ('ok'), landed but
  * failed there ('failed': only its fee was spent; bug audit 2026-10-27,
  * BL25 — it used to read as a success), or not on the network ('unseen').
@@ -1136,14 +1192,9 @@ export async function solBlockHeight(chain: SolChainConfig): Promise<number> {
  * guard reads as "couldn't tell" and keeps holding.
  */
 export async function solTxStatus(chain: SolChainConfig, signature: string): Promise<'ok' | 'failed' | 'unseen'> {
-  const answers = await rpcEach<{ value?: ({ err?: unknown } | null)[] }>(chain, 'getSignatureStatuses', [
-    [signature],
-    { searchTransactionHistory: true },
-  ])
-  const statuses = answers.map((r) => {
-    const st = r?.value?.[0] ?? null
-    return st === null ? 'unseen' : st.err != null ? 'failed' : 'ok'
-  })
+  const statuses = (await signatureStatuses(chain, signature)).map((st) =>
+    st === null ? 'unseen' : st.err != null ? 'failed' : 'ok',
+  )
   if (!statuses.every((st) => st === statuses[0])) {
     throw new Error(`The ${chain.networkName} servers disagree about this transaction right now.`)
   }
@@ -1178,11 +1229,7 @@ export const SOL_LANDED_FAILED =
  * dropped a transaction says "never seen" for a payment that went through.
  */
 export async function solTxSeen(chain: SolChainConfig, signature: string): Promise<boolean> {
-  const answers = await rpcEach<{ value?: (object | null)[] }>(chain, 'getSignatureStatuses', [
-    [signature],
-    { searchTransactionHistory: true },
-  ])
-  const seen = answers.map((r) => (r?.value?.[0] ?? null) !== null)
+  const seen = (await signatureStatuses(chain, signature)).map((st) => st !== null)
   if (!seen.every((v) => v === seen[0])) {
     throw new SeenBySome(`The ${chain.networkName} servers disagree about this transaction right now.`)
   }
@@ -1190,7 +1237,7 @@ export async function solTxSeen(chain: SolChainConfig, signature: string): Promi
   // the only one that still has it (the other prunes within hours). A lookup
   // that failed keeps a hold while the attempt could land, and keeps a failed
   // attempt's record for the next check after that.
-  if (seen[0] === false && answers.length < chain.rpcs.length) {
+  if (seen[0] === false && seen.length < chain.rpcs.length) {
     throw new Error(`Couldn't reach every ${chain.networkName} server to check this transaction.`)
   }
   return seen[0]!
@@ -1367,13 +1414,27 @@ export function parseSolScanned(text: string): {
 export interface SolUiState {
   balance: bigint | null
   usdcBalance: bigint | null
-  /** seed-derived stake accounts (solstake.ts); best-effort like history */
-  stakeAccounts: import('./solstake').StakeAccountView[]
+  /**
+   * The USDC above is as last read, and may be out of date: its lookup failed
+   * though the user had asked for it, or the SOL had moved. A background
+   * check that fails beside a balance that stood still says nothing.
+   */
+  usdcUnread?: boolean
+  /**
+   * Seed-derived stake accounts (solstake.ts); best-effort like history. Null
+   * until a first lookup has answered: that isn't "nothing staked", and the
+   * card, the total and the Stake screen say so (review 2026-12-23).
+   */
+  stakeAccounts: import('./solstake').StakeAccountView[] | null
+  /** SOL has come or gone since the stake accounts above were read: what left may be in a stake they don't show */
+  stakesUnread?: boolean
   txs: SolTx[]
   /** the last refresh's history or stake lookup failed (bug audit 2026-10-27, BM8) */
   lookupFailed?: boolean
   /** the balance above is fresh and its history is still being read: nothing can be concluded yet */
   historyPending?: boolean
+  /** ...and so are its stakes, whose lookup can end, or fail, long before the history's */
+  stakesPending?: boolean
   loading: boolean
   error: string | null
 }

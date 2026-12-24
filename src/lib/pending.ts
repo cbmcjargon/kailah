@@ -28,7 +28,9 @@
 //           answer was lost — refuse to send again while an attempt is
 //           unseen and unexpired (audit 2026-10-26, H2). The hold is measured
 //           on THIS device's clock (bug audit 2026-10-27, BM3: a clock running
-//           fast used to drop the entry the moment it was written).
+//           fast used to drop the entry the moment it was written). An attempt
+//           dated more than the longest hold ahead of the clock is dated now
+//           at the next check, its hold with it (review 2026-12-24).
 //   UTXO:   a signed transaction stays valid until its inputs are spent, so
 //           one the network does not report yet could still land for a long
 //           time; refuse to send again while an attempt from the last 30
@@ -204,6 +206,8 @@ export const SOL_TTL_MS = 90_000
 export const SOL_TTL_HARD_MS = 5 * 60_000
 /** A UTXO tx the network hasn't reported within this long was almost surely never accepted. */
 export const UTXO_TTL_MS = 30 * 60_000
+/** The longest a TRON attempt holds the next one: ten minutes of its own window at most, and tron.ts's half-minute margin. */
+export const TRON_HOLD_MAX_MS = 10 * 60_000 + 30_000
 /** How long a failed attempt is remembered, so one that lands is reported even to a late retry. */
 export const FAILED_KEEP_MS = 24 * 3600 * 1000
 
@@ -219,8 +223,23 @@ function ttlOf(p: Pending): number {
   return p.failed === true ? Math.max(base, FAILED_KEEP_MS) : base
 }
 
+/**
+ * TRON: how long ago the transaction's own window closed; below zero while
+ * the chain can still take it. Its expiration is never dated anew. One
+ * further off than any hold lasts says a clock was wrong, and says nothing.
+ */
+const tronClosedFor = (p: PendingTron, now: number): number =>
+  p.expiration - now <= TRON_HOLD_MAX_MS ? now - p.expiration : Number.POSITIVE_INFINITY
+
+/** Whether a TRON attempt can still land, by this device's clock: its hold, or the transaction's own window. */
+export const tronMayLand = (p: PendingTron, now = Date.now()): boolean =>
+  now < (p.holdUntil ?? p.expiration) || tronClosedFor(p, now) < 0
+
 function retained(p: Pending, now: number): boolean {
-  return now - p.ts < ttlOf(p)
+  if (now - p.ts < ttlOf(p)) return true
+  // a clock put back by days for one check, and right again at the next, left
+  // `ts` days old, and the record went while the payment could still land
+  return p.kind === 'tron' && tronClosedFor(p, now) < (p.failed === true ? FAILED_KEEP_MS : 0)
 }
 
 /**
@@ -816,14 +835,24 @@ export async function solInFlightBlock(
   return seenBlock(entries, (p) => p.signature, seen, (p) => inWindow.get(p.signature) === true)
 }
 
-/** Same for TRON; an entry stops blocking when its hold (this device's clock) or, on older entries, its expiration passes. */
+/**
+ * Same for TRON; an entry stops blocking when its hold (this device's clock)
+ * or, on older entries, its expiration passes. An entry dated more than the
+ * longest hold ahead of the clock is dated now first (redateAhead). The
+ * transaction's own expiration, which is never dated anew, holds as well: a
+ * clock put back for a moment, and right again at the next check, left the
+ * hold in the past while the first payment could still land (review
+ * 2026-12-24). One further off than any hold lasts says a clock was wrong,
+ * and holds nothing.
+ */
 export async function tronInFlightBlock(
   chainId: string,
   seen: (txid: string) => Promise<boolean>,
 ): Promise<InFlightBlock<PendingTron> | null> {
+  await redateAhead('tron', chainId, TRON_HOLD_MAX_MS)
   const entries = await withFreshSecure(NAME, () => pendingTron(chainId))
   const now = Date.now()
-  return seenBlock(entries, (p) => p.txid, seen, (p) => now < (p.holdUntil ?? p.expiration))
+  return seenBlock(entries, (p) => p.txid, seen, (p) => tronMayLand(p, now))
 }
 
 /**
@@ -839,18 +868,26 @@ export async function tronInFlightBlock(
  *     ended the hold, as a height read against an age below zero looked
  *     like no block height at all and was set aside;
  *   EVM: an attempt the network has never seen stayed younger than its
- *     grace (EVM_UNKNOWN_GRACE_MS), and read as still waiting.
+ *     grace (EVM_UNKNOWN_GRACE_MS), and read as still waiting;
+ *   TRON: the date its hold ends (holdUntil) was as far ahead (review
+ *     2026-12-24).
  * Its true age can't be below zero, so it is dated now and written back: it
- * holds one window more at most, and nothing is dropped unseen. An entry
- * less than a window ahead keeps its date, and stamps keep theirs (gates
- * compare them, never the clock).
+ * holds one window more at most, and nothing is dropped unseen. TRON's hold
+ * keeps its length, counted from now: that covers what was left of the
+ * transaction's own window whenever it was recorded. An entry less than a
+ * window ahead keeps its date, and stamps keep theirs (gates compare them,
+ * never the clock).
  */
-async function redateAhead(of: 'utxo' | 'sol' | 'evm', chainId: string | number, window: number): Promise<void> {
+async function redateAhead(of: Pending['kind'], chainId: string | number, window: number): Promise<void> {
   await update((items) => {
     const now = Date.now()
     const ahead = (q: unknown): q is Pending =>
       isEntry(q) && q.kind === of && q.chainId === chainId && q.ts - now > window
-    return items.some(ahead) ? items.map((q) => (ahead(q) ? { ...q, ts: now } : q)) : null
+    const datedNow = (q: Pending): Pending =>
+      q.kind === 'tron' && q.holdUntil !== undefined
+        ? { ...q, ts: now, holdUntil: now + Math.min(q.holdUntil - q.ts, window) }
+        : { ...q, ts: now }
+    return items.some(ahead) ? items.map((q) => (ahead(q) ? datedNow(q) : q)) : null
   })
 }
 

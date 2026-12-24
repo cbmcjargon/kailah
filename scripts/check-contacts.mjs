@@ -81,11 +81,15 @@ const refuses = (fn) => {
 }
 const MN = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 const OTHER_MN = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
-// Waits for the encrypted write to land. Up to 5 s: at 400 ms a busy machine
-// (load average 6, 2026-11-22) failed six of the E checks with nothing wrong.
-const settle = async (key = 'kailah.sec.contacts') => {
-  for (let i = 0; i < 500 && !store.has(key); i++) await new Promise((r) => setTimeout(r, 10))
-  await new Promise((r) => setTimeout(r, 25))
+// Waits until the book's newest write is on the disk, or refused: the store
+// says so itself (securePersisted), so no check here counts on how fast the
+// machine encrypts. Fixed waits failed six of the E checks on a busy one with
+// nothing wrong (load average 6, 2026-11-22), and E10 to E12 still could until
+// 2.9.3. The turn after it lets what the wallet does about a refusal run.
+// `of`: the store of another window.
+const settle = async (of = sec) => {
+  await of.securePersisted('contacts')
+  await new Promise((r) => setTimeout(r, 0))
 }
 
 // --- made-up addresses -------------------------------------------------------
@@ -400,12 +404,12 @@ console.log('--- E. storage ---')
   globalThis.localStorage.setItem = () => { throw new Error('QuotaExceededError') }
   const lost = addContact({ name: 'Unsaved', address: solAddr('unsaved'), chain: 'sol' })
   const before = contactsUnstored()
-  await new Promise((r) => setTimeout(r, 60))
+  await settle()
   const refused = contactsUnstored()
   const toldRefused = told
   globalThis.localStorage.setItem = realSet
   renameContact(lost.id, 'Saved now')
-  await new Promise((r) => setTimeout(r, 60))
+  await settle()
   offStored()
   check('E10 a change the browser refused to store is known as that (not before the attempt, and with a second notice to the screens), and the next one that goes through clears it',
     before === false && refused === true && toldRefused === 2 && contactsUnstored() === false && findContact('sol', solAddr('unsaved'))?.name === 'Saved now', JSON.stringify({ before, refused, toldRefused, after: contactsUnstored() }))
@@ -418,12 +422,12 @@ console.log('--- E. storage ---')
   await windowB.unlockSecureStore(MN)
   const theirs = { id: 'b0'.repeat(6), name: 'From the other window', address: solAddr('window b'), chain: 'sol', added: 7 }
   windowB.secureSet('contacts', { v: 1, list: [...allContacts(), theirs] })
-  await new Promise((r) => setTimeout(r, 60))
+  await settle(windowB)
   const unseen = findContact('sol', theirs.address) === undefined
   await syncContacts()
   const seen = findContact('sol', theirs.address)?.name === 'From the other window'
   addContact({ name: 'Mine', address: solAddr('window a'), chain: 'sol' })
-  await new Promise((r) => setTimeout(r, 60))
+  await settle()
   sec.lockSecureStore()
   await sec.unlockSecureStore(MN)
   check('E11 another window\'s contact is picked up before a change (syncContacts), so both survive: a change built on the older copy would have dropped theirs',
@@ -452,7 +456,7 @@ console.log('--- E. storage ---')
       globalThis.localStorage.setItem = () => { throw new Error('QuotaExceededError') }
       try {
         const out = await act()
-        await new Promise((r) => setTimeout(r, 60))
+        await settle()
         return out
       } finally {
         globalThis.localStorage.setItem = realSet

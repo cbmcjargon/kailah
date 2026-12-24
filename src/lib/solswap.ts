@@ -143,8 +143,14 @@ async function jupFetch(url: string, init?: RequestInit): Promise<unknown> {
     // The browser keeps no copy: a route's URL names the wallet's address
     // (taker=), and its own cache, on disk in the clear, outlasts a lock and
     // an erase (audit 2026-12-16, r2storage-1). After the spread, so nothing
-    // undoes it.
-    res = await fetch(url, { ...init, cache: 'no-store' })
+    // undoes it. With the deadline of every other request (under the form's
+    // 20 s refresh): a service that never answered left the form waiting, or
+    // an old quote standing, without end (review 2026-12-24).
+    res = await fetch(url, {
+      ...init,
+      signal: typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal ? AbortSignal.timeout(15_000) : undefined,
+      cache: 'no-store',
+    })
   } catch {
     throw new Error(FRIENDLY_NET)
   }
@@ -155,12 +161,15 @@ async function jupFetch(url: string, init?: RequestInit): Promise<unknown> {
   } catch {
     throw new Error(FRIENDLY_NET)
   }
-  const err = (body as { error?: string }).error
+  if (typeof body !== 'object' || body === null) throw new Error(FRIENDLY_NET)
+  const err = (body as { error?: unknown }).error
   if (!res.ok || err) {
-    if (err && /route|no.*path/i.test(err)) {
+    const said = typeof err === 'string' ? err : ''
+    if (/route|no.*path/i.test(said)) {
       throw new Error('No swap route is available for that amount right now — try a different amount.')
     }
-    throw new Error(err ? `The swap service refused: ${err}` : FRIENDLY_NET)
+    // the service's own text, kept short: the form shows it
+    throw new Error(said !== '' ? `The swap service refused: ${said.slice(0, 200)}` : FRIENDLY_NET)
   }
   return body
 }

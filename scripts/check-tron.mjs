@@ -117,6 +117,8 @@ for (const chain of [MAINNET, NILE]) {
         visible: true,
       }),
     })
+    // a node that is busy answers JSON too, without a transaction in it
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const tx = await res.json()
     if (!tx.raw_data_hex) {
       check(`decoder vs live bytes (${chain.id})`, false, JSON.stringify(tx).slice(0, 120))
@@ -159,6 +161,7 @@ try {
       visible: true,
     }),
   })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const r = await res.json()
   const decoded = decodeTronRawTx(r.transaction.raw_data_hex)
   const c = decoded.contracts[0]

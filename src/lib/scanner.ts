@@ -15,6 +15,7 @@ import type {
   AccountUtxo,
   Balance,
   BeforeRequest,
+  ChainConfig,
   FailoverClient,
   RawTxInfo,
   TxSummary,
@@ -117,6 +118,19 @@ async function resolveTipHeight(
     throw e
   }
 }
+
+/**
+ * What a Bitcoin, Dogecoin or Litecoin card says when its scan failed: always
+ * the wallet's own words. api.ts has whole sentences for services that are
+ * silent or busy; past those the card named the scan's inner steps and then
+ * the service's own text, whatever it said (review 2026-12-24).
+ */
+export function scanErrorText(e: unknown, chain: Pick<ChainConfig, 'name'>): string {
+  return e instanceof Error && e.message.startsWith("Couldn't reach the network data service")
+    ? e.message
+    : `Couldn't read your balance on ${chain.name} right now. Your coins are safe; try again in a moment.`
+}
+
 /** Parallel per-address queries for esplora chains. */
 const ESPLORA_CONCURRENCY = 4
 /** Hard ceiling so a misbehaving provider can never drive an unbounded scan. */
@@ -375,7 +389,8 @@ function atTip(state: AccountState, tip: number): AccountState {
  * receive/change, annotated utxos, and classified transaction history.
  *
  * With opts.quickCheckAgainst, a cheap change-detection pass runs first and,
- * when nothing changed, the previous state is returned as-is (same object).
+ * when nothing changed, the previous state is returned as-is (same object), or
+ * without its "balance may be higher" mark, which that pass settles.
  *
  * With opts.wanted, the scan asks before every request whether anyone still
  * wants its result: before each address, and through the FailoverClient before
@@ -410,8 +425,12 @@ export async function scanAccount(
     stopped = true
     throw new ScanStopped()
   }
-  const prev = opts?.quickCheckAgainst
-  if (prev !== undefined && (await quickUnchanged(account, client, prev, checkWanted))) {
+  const held = opts?.quickCheckAgainst
+  if (held !== undefined && (await quickUnchanged(account, client, held, checkWanted))) {
+    // Every used address has just answered, and together they hold what is
+    // shown: a balance marked as possibly low is whole after all. The mark
+    // stood until the balance next moved, for days (review 2026-12-23).
+    const prev = held.incomplete?.balance === true ? { ...held, incomplete: { ...held.incomplete, balance: false } } : held
     // Nothing moved, but blocks did: advance the confirmations from the tip
     // (cached for 10 minutes), or a payment that just confirmed showed
     // "1 conf" until the balance next changed (bug audit 2026-10-27, BM10).

@@ -40,12 +40,14 @@ import {
   createPublicClient,
   fallback,
   http,
+  HttpRequestError,
   isAddress,
   getAddress,
   encodeFunctionData,
   type PublicClient,
   type Hex,
   keccak256,
+  TimeoutError,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
   type Transport,
@@ -274,6 +276,20 @@ export const evmTuning = { rpcTimeoutMs: 15_000, rpcDownMs: 60_000, explorerTime
 const rpcDownUntil = new Map<string, number>()
 
 /**
+ * viem's request, with one deadline over the whole answer. viem stops its own
+ * clock once the headers are in, so a server that sent those and then nothing
+ * was waited for without end: the next RPC was never asked, and the card and
+ * the send form stood still (review 2026-12-24).
+ */
+const fetchInTime = (url: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
+  fetch(url, {
+    ...init,
+    // older Safari has no AbortSignal.timeout: viem's own signal stays there
+    ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal && { signal: AbortSignal.timeout(evmTuning.rpcTimeoutMs) }),
+    cache: 'no-store',
+  })
+
+/**
  * One RPC of a chain's list. Once it hung or couldn't be reached it is
  * passed over for rpcDownMs while another of the chain's RPCs is available:
  * viem's fallback asks the list in order on every call, and a hanging first
@@ -283,21 +299,38 @@ const rpcDownUntil = new Map<string, number>()
  * them (fetchOptions; audit 2026-12-16, r2storage-1).
  */
 function pausableHttp(url: string, all: readonly string[]): Transport {
-  const base = http(url, { timeout: evmTuning.rpcTimeoutMs, fetchOptions: { cache: 'no-store' } })
-  const live = (u: string) => Date.now() >= (rpcDownUntil.get(u) ?? 0)
+  const base = http(url, { timeout: evmTuning.rpcTimeoutMs, fetchOptions: { cache: 'no-store' }, fetchFn: fetchInTime })
+  // One with more left than it is ever passed over for was dated before the
+  // device's clock was put back, and is over (as in api.ts, 2.9.3).
+  const live = (u: string) => {
+    const left = (rpcDownUntil.get(u) ?? 0) - Date.now()
+    return left <= 0 || left > evmTuning.rpcDownMs
+  }
   return ((opts) => {
     const t = base(opts)
     const request = async (args: Parameters<typeof t.request>[0]) => {
-      if (!live(url) && all.some((u) => u !== url && live(u))) throw new Error('RPC passed over after it hung')
+      if (!live(url) && all.some((u) => u !== url && live(u))) throw new TimeoutError({ body: {}, url })
       try {
-        return await t.request(args)
+        const answer = await t.request(args)
+        // Neither a result nor an error is no answer, and the next RPC is
+        // asked. viem hands it on as undefined, which it reads of a
+        // transaction as "not found": eleven minutes after a send whose
+        // answer was lost, a second one was offered with no word of the
+        // first (review 2026-12-24). A result of null is an answer.
+        if (answer === undefined) throw new HttpRequestError({ url, status: 200, details: 'no result in the answer' })
+        return answer
       } catch (e) {
         const name = (e as { name?: unknown } | null)?.name
         const status = (e as { status?: unknown } | null)?.status
-        if (name === 'TimeoutError' || (name === 'HttpRequestError' && status === undefined)) {
+        // The deadline, run out in the middle of an answer. Safari and older
+        // Chrome call that an AbortError, which viem hands on as it is, and
+        // newer Chrome a TimeoutError. Nothing here aborts a request for
+        // another reason.
+        const cutOff = name === 'AbortError'
+        if (cutOff || name === 'TimeoutError' || (name === 'HttpRequestError' && status === undefined)) {
           rpcDownUntil.set(url, Date.now() + evmTuning.rpcDownMs)
         }
-        throw e
+        throw cutOff ? new TimeoutError({ body: {}, url }) : e
       }
     }
     return { ...t, request: request as typeof t.request }
@@ -321,6 +354,22 @@ export function getEvmClient(chain: EvmChainConfig): PublicClient {
   clients.set(chain.id, client)
   return client
 }
+
+/**
+ * How the wallet's servers word a test run that ended in the contract
+ * (recorded from all nine, 2026-12-24; the second line is Arbitrum's and
+ * BNB's). Whatever else one answers, a limit, trouble of its own or an
+ * account without the coin ("EVM error: OutOfFunds"), isn't the contract's
+ * word.
+ */
+const CONTRACT_REFUSED = new RegExp(
+  'execution reverted|EVM error(?!: OutOfFunds)|invalid (?:opcode|jump)|out of gas|gas required exceeds|' +
+    'stack (?:underflow|limit reached)|return data out of bounds|gas uint64 overflow',
+  'i',
+)
+
+const feeUnknownText = (chain: EvmChainConfig): string =>
+  `Couldn't work out the network fee for this send on ${chain.networkName} right now. Try again in a moment.`
 
 /** A gas-limit ceiling for the chain: Arbitrum's gas includes the L1 data, which swings with L1 prices. */
 function gasCapFor(chain: EvmChainConfig, cap: bigint): bigint {
@@ -494,17 +543,28 @@ function explorerGet(url: string): Promise<Response> {
   })
 }
 
+/**
+ * One of the explorer's lists. An answer that holds none is no list of
+ * nothing: read as one, an error the explorer sent with a 200 emptied the
+ * activity and the other tokens with no word of it (review 2026-12-24).
+ */
+async function explorerItems<T>(url: string): Promise<T[]> {
+  const res = await explorerGet(url)
+  if (!res.ok) throw new Error(`the explorer answered HTTP ${res.status}`)
+  const items = ((await res.json()) as { items?: unknown } | null)?.items
+  if (!Array.isArray(items)) throw new Error('the explorer answered with no list')
+  return items as T[]
+}
+
 export async function fetchDetectedTokens(
   chain: EvmChainConfig,
   address: Hex,
 ): Promise<DetectedToken[]> {
   if (chain.blockscoutBase === undefined) return []
-  const res = await explorerGet(`${chain.blockscoutBase}/addresses/${address}/tokens?type=ERC-20`)
-  if (!res.ok) throw new Error(`token detection failed (${res.status})`)
-  const body = (await res.json()) as { items?: BsTokenHolding[] }
+  const held = await explorerItems<BsTokenHolding>(`${chain.blockscoutBase}/addresses/${address}/tokens?type=ERC-20`)
   const seen = new Set<string>()
   const out: DetectedToken[] = []
-  for (const item of body.items ?? []) {
+  for (const item of held) {
     const rawAddr = item.token?.address_hash ?? item.token?.address ?? ''
     if (!isValidEvmAddress(rawAddr)) continue
     const addr = getAddress(rawAddr)
@@ -592,16 +652,12 @@ export async function fetchEvmHistory(chain: EvmChainConfig, address: Hex): Prom
   const out: EvmTx[] = []
 
   const [transfersRes, txsRes] = await Promise.allSettled([
-    explorerGet(`${base}/addresses/${address}/token-transfers?type=ERC-20`).then((r) =>
-      r.ok ? (r.json() as Promise<{ items?: BsTransferItem[] }>) : Promise.reject(new Error(String(r.status))),
-    ),
-    explorerGet(`${base}/addresses/${address}/transactions`).then((r) =>
-      r.ok ? (r.json() as Promise<{ items?: BsTxItem[] }>) : Promise.reject(new Error(String(r.status))),
-    ),
+    explorerItems<BsTransferItem>(`${base}/addresses/${address}/token-transfers?type=ERC-20`),
+    explorerItems<BsTxItem>(`${base}/addresses/${address}/transactions`),
   ])
 
   if (transfersRes.status === 'fulfilled') {
-    for (const t of transfersRes.value.items ?? []) {
+    for (const t of transfersRes.value) {
       const tokenAddr = (t.token?.address_hash ?? t.token?.address ?? '').toLowerCase()
       const isPinned = tokenAddr === chain.token.address.toLowerCase()
       const from = (t.from?.hash ?? '').toLowerCase()
@@ -630,7 +686,7 @@ export async function fetchEvmHistory(chain: EvmChainConfig, address: Hex): Prom
   }
 
   if (txsRes.status === 'fulfilled') {
-    for (const t of txsRes.value.items ?? []) {
+    for (const t of txsRes.value) {
       const value = BigInt(t.value ?? '0')
       if (value === 0n || !t.hash || !EVM_HASH.test(t.hash)) continue // contract calls (incl. our USDC sends) carry 0 ETH
       const from = (t.from?.hash ?? '').toLowerCase()
@@ -865,7 +921,11 @@ export async function prepareEvmSend(args: EvmSendArgs): Promise<PreparedEvmSend
         data,
       })
     } catch (e) {
-      if (customToken) {
+      // The contract is blamed for its own answer alone: a server out of
+      // reach, past its limit or with trouble of its own never asked it, and
+      // a good token read as a scam (review 2026-12-24).
+      const contractSaid = CONTRACT_REFUSED.test(e instanceof Error ? e.message : '')
+      if (customToken && contractSaid) {
         // Plenty of scam airdrops deliberately block transfers so holders
         // visit the scammer's site instead. Say so plainly.
         throw new Error(
@@ -873,7 +933,8 @@ export async function prepareEvmSend(args: EvmSendArgs): Promise<PreparedEvmSend
             `deliberately non-transferable scams — if you weren't expecting this token, ignore it.`,
         )
       }
-      throw e
+      if (contractSaid || evmErrorText(e, chain).startsWith("Couldn't reach")) throw e
+      throw new Error(feeUnknownText(chain))
     }
     // The estimate is RPC-supplied too; cap it. Honest ERC-20 transfers run
     // ~50-150k gas — a demand beyond 400k is a hostile RPC or a token whose
@@ -932,7 +993,7 @@ export async function prepareEvmSend(args: EvmSendArgs): Promise<PreparedEvmSend
       // a revert is the recipient contract's answer, not a network hiccup:
       // "try again in a moment" sent people round in circles (review 2026-10-28)
       const said = [(e as { shortMessage?: unknown } | null)?.shortMessage, e instanceof Error ? e.message : String(e)].join(' ')
-      if (/execution reverted/i.test(said)) {
+      if (CONTRACT_REFUSED.test(said)) {
         throw new Error(
           `That address is a contract that refused ${chain.gas.symbol} in a test run, so the send would fail on the network. Nothing was sent.`,
         )
@@ -941,7 +1002,7 @@ export async function prepareEvmSend(args: EvmSendArgs): Promise<PreparedEvmSend
     })
     if (est === null) {
       if (recipientHasCode || chain.l2 === 'arbitrum') {
-        throw new Error(`Couldn't work out the network fee for this send on ${chain.networkName} right now. Try again in a moment.`)
+        throw new Error(feeUnknownText(chain))
       }
     } else if (est > 21_000n || recipientHasCode) {
       gasLimit = (est * 12n) / 10n
@@ -1001,13 +1062,16 @@ export async function evmAttemptStatus(
   hash: string,
 ): Promise<EvmAttemptStatus> {
   const client = getEvmClient(chain)
+  // an answer that names no transaction, or another one, is about nothing
+  const names = (h: unknown): boolean => typeof h === 'string' && h.toLowerCase() === hash.toLowerCase()
   try {
-    await client.getTransaction({ hash: hash as Hex })
+    if (!names((await client.getTransaction({ hash: hash as Hex })).hash)) return 'unreachable'
   } catch (e) {
     return e instanceof TransactionNotFoundError ? 'unknown-to-network' : 'unreachable'
   }
   try {
     const receipt = await client.getTransactionReceipt({ hash: hash as Hex })
+    if (!names(receipt.transactionHash)) return 'unreachable'
     // a reverted transaction used its nonce and its fee, but paid nothing
     return receipt.status === 'reverted' ? 'reverted' : 'mined'
   } catch (e) {
@@ -1071,9 +1135,11 @@ type EvmSubmit = { kind: 'accepted' } | { kind: 'refused'; reason: string } | { 
  * timed out, followed by a second that answered a JSON 429, read as "the
  * node refused it" and erased the double-pay record. Now: accepted or
  * "already known" anywhere → accepted; refused (allow-listed reasons) by
- * EVERY RPC asked → refused; anything else → unclear.
+ * EVERY RPC asked → refused; anything else → unclear. Accepted is an answer
+ * that names this transaction, `hash`, as on the other networks (review
+ * 2026-12-24).
  */
-async function submitEvmTx(chain: EvmChainConfig, signed: Hex): Promise<EvmSubmit> {
+async function submitEvmTx(chain: EvmChainConfig, signed: Hex, hash: Hex): Promise<EvmSubmit> {
   const refusals: string[] = []
   let unclear: string | null = null
   for (const url of chain.rpcs) {
@@ -1098,7 +1164,7 @@ async function submitEvmTx(chain: EvmChainConfig, signed: Hex): Promise<EvmSubmi
       unclear ??= `HTTP ${res.status}`
       continue
     }
-    if (typeof body?.result === 'string') return { kind: 'accepted' }
+    if (typeof body?.result === 'string' && body.result.toLowerCase() === hash) return { kind: 'accepted' }
     const msg = typeof body?.error?.message === 'string' ? body.error.message : ''
     if (EVM_KNOWN.test(msg)) return { kind: 'accepted' }
     if (msg !== '' && EVM_REFUSED.test(msg)) {
@@ -1145,6 +1211,22 @@ export function evmErrorText(e: unknown, chain?: EvmChainConfig): string {
   return head.replace(/https?:\/\/\S+/g, 'the network').replace(/0x[0-9a-fA-F]{80,}/g, '0x…').slice(0, 200) || 'Something went wrong'
 }
 
+/**
+ * What a network's card says when a refresh couldn't read its balances. The
+ * refresh asks for nothing else, so whatever went wrong comes down to that,
+ * and viem's headline for it ("An unknown RPC error occurred.", "Missing or
+ * invalid parameters.", 'The contract function "balanceOf" returned no data')
+ * tells a person nothing. Only here: on the send form the same headlines can
+ * be about the payment, or about a custom token's contract, and saying the
+ * network was out of reach would be wrong there (review 2026-12-23).
+ */
+export function evmBalanceErrorText(e: unknown, chain: EvmChainConfig): string {
+  const said = evmErrorText(e, chain)
+  return said.startsWith("Couldn't reach ")
+    ? said
+    : `Couldn't read your balance on ${chain.networkName} right now. Your coins are safe; try again in a moment.`
+}
+
 function evmRefusalText(reason: string, chain: EvmChainConfig): string {
   if (/insufficient funds/i.test(reason)) {
     return `The network refused it: there isn't enough ${chain.gas.symbol} for the amount plus the network fee. Nothing was sent.`
@@ -1184,7 +1266,7 @@ export async function broadcastEvmSend(key: EvmKey, prepared: PreparedEvmSend): 
   // a first try records under its review's gate (refused, with nothing
   // sent, if another window recorded a send since); a retry under none
   await recordPending(entry, prepared.gate !== undefined ? { gate: prepared.gate } : {})
-  const outcome = await submitEvmTx(prepared.chain, signed)
+  const outcome = await submitEvmTx(prepared.chain, signed, hash)
   // The send log trusts an address the wallet has paid, or may have: never
   // one whose send every node refused (bug audit 2026-10-27, BL19), and only
   // in the wallet that sent it (review 2026-12-09).

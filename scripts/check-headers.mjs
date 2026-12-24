@@ -144,7 +144,9 @@ const connect = new Set(/connect-src([^;]*)/.exec(csp)[1].trim().split(/\s+/).fi
   const evmSrc = read('src/lib/evm.ts')
   check('B3b the EVM engine fetches only from its RPCs and Blockscout (viem transports over chain.rpcs)',
     /chain\.rpcs\.map\(\(url\) => pausableHttp\(url, chain\.rpcs\)\)/.test(evmSrc) && [...evmSrc.matchAll(/fetch\(([^,)]*)/g)].every((m) => /^url$/.test(m[1])) &&
-      [...evmSrc.matchAll(/explorerGet\(([^,)]*)/g)].every((m) => /chain\.blockscoutBase|\$\{base\}|url: string/.test(m[1])))
+      [...evmSrc.matchAll(/explorerGet\(([^,)]*)/g)].map((m) => m[1]).join() === 'url: string,url' &&
+      [...evmSrc.matchAll(/explorerItems<[A-Za-z]+>\(([^,)]*)/g)].map((m) => /^url: string$/.test(m[1]) ? 'itself' : /^`\$\{(?:chain\.blockscoutBase|base)\}\//.test(m[1])).join() === 'itself,true,true,true' &&
+      /const base = blockscoutBase\(chain\)\n/.test(evmSrc) && /function blockscoutBase\(chain: EvmChainConfig\): string \| undefined \{\n  return chain\.blockscoutBase\n\}/.test(evmSrc))
   // The swap module's hosts are counted from XSWAP_SERVERS, not scanned from its
   // text as prices.ts and solswap.ts are. So it may hold no address of its own:
   // a URL written into it would be a host B1 never counted. And it must be the

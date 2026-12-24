@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import { dismissLanded, type Pending } from '../lib/pending'
 import { IconBack, IconWarning } from './Icons'
 
@@ -41,6 +42,10 @@ export default function PrepareError({
   againLabel,
   action,
 }: PrepareErrorProps) {
+  // A second click while the first was still being stored prepared the same
+  // swap twice, and the later review could take the place of the first one's
+  // "Swapped" (review 2026-12-24).
+  const answered = useRef(false)
   const headline =
     landed === undefined ? title : wasSwap(landed) ? 'Your earlier swap went through' : 'Your earlier send went through'
   return (
@@ -77,9 +82,15 @@ export default function PrepareError({
             type="button"
             className="btn btn-secondary"
             onClick={() => {
+              if (answered.current) return
+              answered.current = true
               // forgotten first: the next prepare reads the ledger again
               const go = onSendAgain ?? onBack
-              void dismissLanded(landed).then(go, go)
+              void dismissLanded(landed)
+                .then(go, go)
+                .then(() => {
+                  answered.current = false
+                })
             }}
           >
             {onSendAgain !== undefined ? (againLabel ?? 'Send again anyway') : 'OK, continue'}

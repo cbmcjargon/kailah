@@ -664,6 +664,8 @@ textarea.input {
   border-radius: var(--radius-ctl);
   padding: 8px 8px 8px 14px;
   font-size: 13.5px;
+  /* an error can name an address or a link: one long word mustn't run off a phone's screen */
+  overflow-wrap: anywhere;
 }
 
 .chain-error .btn {
@@ -1234,6 +1236,12 @@ textarea.input {
   border-color: var(--hairline-strong);
 }
 
+.max-toggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  border-color: var(--hairline);
+}
+
 .max-toggle.is-on {
   background: var(--accent-soft);
   border-color: rgba(94, 234, 212, 0.4);
@@ -1317,6 +1325,20 @@ textarea.input {
   color: var(--text-2);
   font-size: 13.5px;
   flex-shrink: 0;
+}
+
+/* A long label wraps where the figure beside it wouldn't fit: on a phone the
+   stake review cut the account deposit off at the box's edge (review
+   2026-12-24). The label gives way first, down to its longest word, and only
+   then does the figure drop its unit to a second line, as it does with
+   enlarged text. */
+.review-row dt.wraps {
+  flex: 1 0 auto;
+  width: min-content;
+}
+
+.review-row dt.wraps + dd {
+  min-width: min-content;
 }
 
 .review-row dd {
@@ -1755,11 +1777,11 @@ textarea.input {
 
 /* ---- portfolio header ------------------------------------------------------ */
 
+/* A block, never a flex row: the label with the total, the bar and the legend
+   stand one under the other. Side by side on a 375 px phone the label wrapped
+   to eight lines, the bar had no width, the last figures were cut off and the
+   page scrolled sideways (found 2026-12-23; check-netprefs H7h). */
 .portfolio-header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
   padding: 2px 2px 18px;
 }
 
@@ -2154,9 +2176,22 @@ textarea.input {
 /* Portfolio allocation bar + legend */
 .portfolio-topline {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: 2px 12px;
+}
+
+/* Beside the total for as long as its longest word fits there; with text much
+   enlarged the total drops under it, where its cents ran off a phone's screen
+   (review 2026-12-24). */
+.portfolio-topline > .portfolio-label {
+  flex: 1 1 0;
+}
+
+/* and a sum wider than the screen on a line of its own breaks, whole */
+.portfolio-topline > .portfolio-total {
+  overflow-wrap: anywhere;
 }
 
 .portfolio-bar {
@@ -2200,9 +2235,12 @@ textarea.input {
   flex: none;
 }
 
-/* Compact card actions on narrow phones: three buttons must fit without
-   overflow, so the decorative icons yield and padding tightens. */
-@media (max-width: 430px) {
+/* Compact card actions where a card is narrow: four buttons (Swap is the
+   fourth) must fit without overflow, so the decorative icons yield and padding
+   tightens. That is every phone, and a window just wide enough for two columns
+   of cards: Send stuck out of its card at 431 to 500 px and from 900 (review
+   2026-12-24). The widths leave room for fonts wider than Apple's. */
+@media (max-width: 560px), (min-width: 900px) and (max-width: 1064px) {
   .chain-card .btn-row .btn {
     padding: 0 10px;
     font-size: 14px;

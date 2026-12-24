@@ -34,11 +34,21 @@ export function newAlertBook(): AlertBook {
   return { alerted: {}, credits: {} }
 }
 
+/**
+ * Whether an own action's credit is still expected. One with more left than
+ * OWN_CREDIT_MS was set before the device's clock was put back, and is over:
+ * it went on silencing payments of that asset until the clock had caught up
+ * (review 2026-12-24).
+ */
+function creditOpen(credit: { until: number }, now: number): boolean {
+  return now < credit.until && credit.until - now <= OWN_CREDIT_MS
+}
+
 /** The wallet's own action may credit about `amount` of `key`'s asset within OWN_CREDIT_MS. */
 export function expectCredit(book: AlertBook, key: string, amount: bigint, now: number): void {
   if (amount <= 0n) return
   const cur = book.credits[key]
-  const left = cur !== undefined && now < cur.until ? cur.upTo : 0n
+  const left = cur !== undefined && creditOpen(cur, now) ? cur.upTo : 0n
   book.credits[key] = { upTo: left + amount + (amount * OWN_CREDIT_SLACK_BPS) / 10_000n, until: now + OWN_CREDIT_MS }
 }
 
@@ -56,7 +66,7 @@ export function receivedAmount(
   if (from === null || balance <= from) return null
   let growth = balance - from
   const credit = book.credits[key]
-  if (credit !== undefined && now < credit.until) {
+  if (credit !== undefined && creditOpen(credit, now)) {
     const own = credit.upTo < growth ? credit.upTo : growth
     credit.upTo -= own
     growth -= own

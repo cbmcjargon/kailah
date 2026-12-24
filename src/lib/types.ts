@@ -410,8 +410,11 @@ export interface ProviderApi extends AddressApi {
    */
   backupOnly?: boolean
   /**
-   * Requests are counted against a small hourly budget (BlockCypher): the
-   * failover never spends one to dodge the active provider's brief pause.
+   * The service counts requests against a small budget per IP (BlockCypher's
+   * and blockstream.info's hour, SoChain's day): the failover never spends one
+   * to dodge the active provider's brief pause, and a 429 is final for the
+   * request. When nothing answered and this one was refused, the message says
+   * that it can take up to an hour.
    */
   budgetLimited?: boolean
   /**
@@ -720,8 +723,9 @@ export interface UtxoSigner {
 //     pick: defaults + funded/used/unknown; null while any is pending
 //   autoPickNote(activity, shown): string | null — what that pick says when
 //     it hides networks; with nothing found anywhere, to check the phrase
-//   realNetworkActivity(states, failed?) — all nine; a failed engine chunk
-//     reads as unknown
+//   realNetworkActivity(states, failed?, checkFailed?) — all nine; a failed
+//     engine chunk reads as unknown, and so does a network with nothing in it
+//     whose last check failed
 //   engineShown(prefs, 'evm' | 'sol' | 'tron', mode): boolean — load that
 //     engine's chunk only when one of its networks shows in this mode
 //   networksForMode(mode), ENGINE_NETWORKS, NETWORK_LABELS — static ids and

@@ -41,6 +41,7 @@ import {
   pendingTron,
   recordPending,
   tronInFlightBlock,
+  tronMayLand,
   type PendingTron,
 } from './pending'
 
@@ -177,7 +178,8 @@ export function tronAddressToHex(addr: string): string {
  * several seconds; the wallet's own refresh fired four at once and lost a
  * history half to a 429 (bug audit 2026-10-27, BM22). Every request to a
  * host now waits its turn, `gapMs` apart, and a /v1 request also waits
- * `v1GapMs` after the last /v1 one (tests set both to 0).
+ * `v1GapMs` after the last /v1 one (tests set both to 0). No turn waits
+ * longer than its gap, whatever the device's clock did (blockcypher.ts).
  */
 export const tronTuning = { gapMs: 350, v1GapMs: 1_000 }
 const tronLast = new Map<string, number>()
@@ -185,7 +187,7 @@ const tronQueues = new Map<string, Promise<void>>()
 
 function tronTurn(lane: string, gapMs: number): Promise<void> {
   const turn = (tronQueues.get(lane) ?? Promise.resolve()).then(async () => {
-    const wait = (tronLast.get(lane) ?? 0) + gapMs - Date.now()
+    const wait = Math.min(gapMs, (tronLast.get(lane) ?? 0) + gapMs - Date.now())
     if (wait > 0) await new Promise((r) => setTimeout(r, wait))
     tronLast.set(lane, Date.now())
   })
@@ -213,8 +215,9 @@ export async function tronCall<T>(chain: TronChainConfig, path: string, body?: u
           : undefined,
     })
   } catch {
-    throw new Error(
-      `Couldn't reach the ${chain.networkName} network right now. Your coins are safe; try again in a few minutes.`,
+    throw Object.assign(
+      new Error(`Couldn't reach the ${chain.networkName} network right now. Your coins are safe; try again in a few minutes.`),
+      { unreachable: true },
     )
   }
   // TronGrid's keyless limit answers 429 and suspends the caller for a few
@@ -225,17 +228,32 @@ export async function tronCall<T>(chain: TronChainConfig, path: string, body?: u
       { rateLimited: true },
     )
   }
-  let json: T & { Error?: string; error?: string }
+  let json: (T & { Error?: unknown; error?: unknown }) | null
   try {
-    json = (await res.json()) as T & { Error?: string; error?: string }
+    json = (await res.json()) as (T & { Error?: unknown; error?: unknown }) | null
   } catch {
     throw new Error(`${chain.name} API error (HTTP ${res.status})`)
   }
-  const err = json.Error ?? json.error
-  if (!res.ok || err) {
-    throw new Error(err ?? `${chain.name} API error (HTTP ${res.status})`)
+  // every answer of the node's is an object; "null" or "ok" is somebody else's
+  const err = typeof json === 'object' && json !== null ? (json.Error ?? json.error) : undefined
+  if (!res.ok || err || typeof json !== 'object' || json === null) {
+    // the service's text, kept short: a form can show it (review 2026-12-24)
+    throw new Error(typeof err === 'string' && err !== '' ? err.slice(0, 200) : `${chain.name} API error (HTTP ${res.status})`)
   }
   return json
+}
+
+/**
+ * What TRON's card says when a refresh couldn't read its balance: always the
+ * wallet's own words. The card showed the data service's error text as it
+ * came, whatever it said and however long, and TRON has one service (review
+ * 2026-12-24).
+ */
+export function tronBalanceErrorText(e: unknown, chain: TronChainConfig): string {
+  const own = e as { unreachable?: unknown; rateLimited?: unknown } | null
+  return e instanceof Error && (own?.unreachable === true || own?.rateLimited === true)
+    ? e.message
+    : `Couldn't read your balance on ${chain.networkName} right now. Your coins are safe; try again in a moment.`
 }
 
 // ---------------------------------------------------------------------------
@@ -352,21 +370,32 @@ export interface TronAccountView {
   activated: boolean
 }
 
+/**
+ * One account as the node has it: an answer that names it, or the empty
+ * object java-tron gives for one never used, a genuine zero. Any other says
+ * nothing of the account and throws, as tronTxById's do: read as 0 TRX,
+ * {"message":"Service degraded"} emptied the card and the total, hid TRON on
+ * a wallet being restored, and the next good answer read as "Received"
+ * (review 2026-12-24). The stake screen and a send's checks read theirs here
+ * too.
+ */
+export async function tronAccountJson<T extends { address?: unknown }>(chain: TronChainConfig, address: string): Promise<T> {
+  const r = await tronCall<T>(chain, '/wallet/getaccount', { address, visible: true })
+  const named = typeof r.address === 'string' ? r.address : ''
+  if (named !== '' && (named === address || hexAddrToBase58(named) === address)) return r
+  if (!Array.isArray(r) && Object.keys(r).length === 0) return r
+  throw new Error(`Couldn't read an account on ${chain.networkName} right now. Your coins are safe; try again in a moment.`)
+}
+
 export async function getTronAccount(chain: TronChainConfig, address: string): Promise<TronAccountView> {
-  const r = await tronCall<GetAccountResult>(chain, '/wallet/getaccount', { address, visible: true })
+  const r = await tronAccountJson<GetAccountResult>(chain, address)
   const s = tronOwnStake(r)
   const staked = s.bandwidth + s.energy + s.power + s.delegated + s.legacy + s.unstaking
-  // A never-used account comes back as {} — that is a genuine zero.
   return { balance: BigInt(r.balance ?? 0), staked, activated: typeof r.address === 'string' && r.address !== '' }
 }
 
 export async function getTronBalance(chain: TronChainConfig, address: string): Promise<bigint> {
-  const r = await tronCall<GetAccountResult>(chain, '/wallet/getaccount', {
-    address,
-    visible: true,
-  })
-  // A never-used account comes back as {} — that is a genuine zero.
-  return BigInt(r.balance ?? 0)
+  return BigInt((await tronAccountJson<GetAccountResult>(chain, address)).balance ?? 0)
 }
 
 interface ConstantResult {
@@ -798,28 +827,68 @@ export interface PreparedTronSend {
  */
 export const TRON_REVIEW_FRESH_MS = 45_000
 
+interface TronTxById {
+  txID?: unknown
+  ret?: { contractRet?: unknown }[]
+}
+
+/**
+ * What the node says of one transaction: the transaction, or null when it
+ * doesn't know it, which java-tron answers with an empty object. Any other
+ * answer says nothing of it and throws, as a failed call does: read as "never
+ * seen", {"message":"Service degraded"} could end the double-pay guard's hold
+ * (review 2026-12-24).
+ */
+async function tronTxById(chain: TronChainConfig, txid: string): Promise<TronTxById | null> {
+  const r = await tronCall<TronTxById>(chain, '/wallet/gettransactionbyid', { value: txid, visible: true })
+  if (typeof r.txID === 'string' && r.txID.toLowerCase() === txid.toLowerCase()) return r
+  if (!Array.isArray(r) && Object.keys(r).length === 0) return null
+  throw new Error(`${chain.name} API error (an answer about no transaction)`)
+}
+
 /** True once the node knows this transaction (pool or chain). A failed call throws. */
 export async function tronTxSeen(chain: TronChainConfig, txid: string): Promise<boolean> {
-  const r = await tronCall<{ txID?: unknown }>(chain, '/wallet/gettransactionbyid', { value: txid, visible: true })
-  return typeof r.txID === 'string'
+  return (await tronTxById(chain, txid)) !== null
 }
 
 /**
  * Where a transaction stands: known and not failed ('ok': a TRX transfer
  * carries no contract result), in a block but failed there ('failed': a
- * USDT send out of energy spent its fee and moved nothing), or unknown to
- * the node. "Seen" alone read a failed USDT send as "went through" (review
- * 2026-10-28). A failed lookup throws.
+ * USDT send out of energy spent its fee and moved nothing), known with a
+ * failure no block is known to have given it ('waiting'), or unknown to the
+ * node. "Seen" alone read a failed USDT send as "went through" (review
+ * 2026-10-28). The node shows a transaction still in its pool with the result
+ * of its own trial run, and the run in its block can end otherwise, so only a
+ * receipt that names the block says nothing was paid (review 2026-12-24). A
+ * failed lookup throws; a failed one of the receipt is 'waiting'.
  */
-export async function tronTxStatus(chain: TronChainConfig, txid: string): Promise<'ok' | 'failed' | 'unseen'> {
-  const r = await tronCall<{ txID?: unknown; ret?: { contractRet?: unknown }[] }>(chain, '/wallet/gettransactionbyid', {
-    value: txid,
-    visible: true,
-  })
-  if (typeof r.txID !== 'string') return 'unseen'
+export async function tronTxStatus(
+  chain: TronChainConfig,
+  txid: string,
+): Promise<'ok' | 'failed' | 'waiting' | 'unseen'> {
+  const r = await tronTxById(chain, txid)
+  if (r === null) return 'unseen'
   const ret = r.ret?.[0]?.contractRet
-  return typeof ret === 'string' && ret !== 'SUCCESS' ? 'failed' : 'ok'
+  if (typeof ret !== 'string' || ret === 'SUCCESS') return 'ok'
+  const receipt = await tronCall<{ id?: unknown; blockNumber?: unknown } | null>(
+    chain,
+    '/wallet/gettransactioninfobyid',
+    { value: txid },
+  ).catch(() => null)
+  const inBlock =
+    typeof receipt?.id === 'string' &&
+    receipt.id.toLowerCase() === txid.toLowerCase() &&
+    typeof receipt.blockNumber === 'number'
+  return inBlock ? 'failed' : 'waiting'
 }
+
+/**
+ * Whether an attempt paid nothing and never will: it failed in a block, or
+ * the node shows it with a failure, has no receipt to give, and its window is
+ * over. The next send's check and "Send again" go by the same rule.
+ */
+const paidNothing = (status: Awaited<ReturnType<typeof tronTxStatus>> | null, entry: PendingTron | undefined): boolean =>
+  status === 'failed' || (status === 'waiting' && entry !== undefined && !tronMayLand(entry))
 
 /** The message for an attempt that reached a block but failed there. */
 const TRON_LANDED_FAILED =
@@ -835,20 +904,23 @@ export async function assertNoTronInFlight(chain: TronChainConfig): Promise<void
   const block = await tronInFlightBlock(chain.id, (txid) => tronTxSeen(chain, txid))
   if (block === null) return
   if (block.reason === 'landed') {
+    const status = await tronTxStatus(chain, block.entry.txid).catch(() => null)
     // in a block, but failed there: nothing was paid, so say that instead
-    if ((await tronTxStatus(chain, block.entry.txid).catch(() => null)) === 'failed') {
+    if (paidNothing(status, block.entry)) {
       await dismissLanded(block.entry)
       throw new Error(`Your transaction from ${agoText(block.entry.ts)} on ${chain.networkName} ${TRON_LANDED_FAILED}`)
     }
-    throw new EarlierSendLanded(
-      block.entry,
-      `Your transaction from ${agoText(block.entry.ts)} (to ${block.entry.to.slice(0, 8)}…) on ${chain.networkName}`,
-    )
+    if (status !== 'waiting') {
+      throw new EarlierSendLanded(
+        block.entry,
+        `Your transaction from ${agoText(block.entry.ts)} (to ${block.entry.to.slice(0, 8)}…) on ${chain.networkName}`,
+      )
+    }
   }
   throw new Error(
-    block.reason === 'pending'
-      ? `A transaction from ${agoText(block.entry.ts)} may still go through — its window hasn't closed. Wait a few minutes, then try again; sending now could pay twice.`
-      : `Couldn't check whether your transaction from ${agoText(block.entry.ts)} went through. Wait a minute and try again — sending without knowing could pay twice.`,
+    block.reason === 'unreachable'
+      ? `Couldn't check whether your transaction from ${agoText(block.entry.ts)} went through. Wait a minute and try again — sending without knowing could pay twice.`
+      : `A transaction from ${agoText(block.entry.ts)} may still go through — its window hasn't closed. Wait a few minutes, then try again; sending now could pay twice.`,
   )
 }
 
@@ -910,7 +982,7 @@ export async function prepareTronSend(
   const [balance, usdtBalance, toAccount, prices, free] = await Promise.all([
     getTronBalance(chain, key.address),
     asset === 'usdt' ? getTronUsdtBalance(chain, key.address) : Promise.resolve(0n),
-    tronCall<GetAccountResult>(chain, '/wallet/getaccount', { address: to, visible: true }),
+    tronAccountJson<GetAccountResult>(chain, to),
     tronPrices(chain),
     tronFreeResources(chain, key.address),
   ])
@@ -1134,27 +1206,60 @@ export class TronExpiredError extends Error {
 /** Extra hold beyond the transaction's own window, on this device's clock. */
 const TRON_HOLD_MARGIN_MS = 30_000
 
-function nodeMessage(r: { message?: string; code?: string }): string {
-  let detail = r.message ?? r.code ?? 'the node rejected the transaction'
+/** What a node's answer to a broadcast holds, once it is the node's (java-tron api.proto, Return). */
+interface TronBroadcastAnswer {
+  result?: unknown
+  /** the transaction the answer is about; not every node sends it */
+  txid?: unknown
+  code?: unknown
+  message?: unknown
+}
+
+/**
+ * The codes java-tron answers with when it took nothing (Wallet.java,
+ * broadcastTransaction, read 2026-12-24). Two others prove nothing and are
+ * left out on purpose: NOT_ENOUGH_EFFECTIVE_CONNECTION also comes after the
+ * node has taken the transaction and couldn't pass it on, and OTHER_ERROR is
+ * any fault of the node's, that late one included.
+ */
+const TRON_REFUSED: ReadonlySet<string> = new Set([
+  'SIGERROR',
+  'CONTRACT_VALIDATE_ERROR',
+  'CONTRACT_EXE_ERROR',
+  'BANDWITH_ERROR',
+  'TAPOS_ERROR',
+  'TOO_BIG_TRANSACTION_ERROR',
+  'SERVER_BUSY',
+  'NO_CONNECTION',
+  'BLOCK_UNSOLIDIFIED',
+])
+
+function nodeMessage(message: unknown, code: string): string {
+  let detail = typeof message === 'string' && message !== '' ? message : code
   try {
     // node messages arrive hex-encoded
     detail = new TextDecoder().decode(hexToBytes(detail))
   } catch {
     // keep as-is
   }
-  return detail
+  return detail.slice(0, 200)
 }
 
 /**
  * Post a signed TRON transaction: the one path for a first broadcast and a
- * resend (bug audit 2026-10-27, BH1). Accepted, or DUP_TRANSACTION_ERROR
- * (the node already holds it — a lost answer to an earlier try), is
- * success. An expiry error asks the chain whether it landed before calling
- * it dead. Any other answer to a first broadcast is a refusal: nothing was
- * taken, the record goes. A refused RESEND keeps it: the refusal is about
+ * resend (bug audit 2026-10-27, BH1). Accepted is success.
+ * DUP_TRANSACTION_ERROR (the node knows it, from an earlier try whose answer
+ * was lost, say) and an expiry error ask the chain how it stands before
+ * either is called sent or dead: a node can keep the ids it was handed and
+ * answer DUP for one it refused, or for one that failed in its block, and
+ * "Sent" stood over both (review 2026-12-24). A refusal the node names
+ * (TRON_REFUSED) of a first broadcast took
+ * nothing: the record goes. A refused RESEND keeps it: the refusal is about
  * the resend, and the first try may be its very reason (the balance it
- * spent). No answer at all: the record stays, marked failed, and the error
- * carries the body to resend.
+ * spent). No answer at all, or one that is neither (JSON that isn't the
+ * node's read as a refusal, "Nothing was sent", and its record went; review
+ * 2026-12-24): the record stays, marked failed, and the error carries the
+ * body to resend.
  */
 async function postTronBroadcast(
   chain: TronChainConfig,
@@ -1162,15 +1267,18 @@ async function postTronBroadcast(
   entry: PendingTron | undefined,
 ): Promise<string> {
   const resend = entry?.failed === true
-  let r: { result?: boolean; code?: string; message?: string }
-  try {
-    r = await tronCall<{ result?: boolean; code?: string; message?: string }>(chain, '/wallet/broadcasttransaction', body)
-  } catch {
+  const unclear = async (): Promise<never> => {
     if (entry !== undefined) await markPendingFailed(entry)
     throw new TronBroadcastError(
       "The network didn't confirm it received this transaction. It may still go through.",
       body,
     )
+  }
+  let r: TronBroadcastAnswer
+  try {
+    r = await tronCall<TronBroadcastAnswer>(chain, '/wallet/broadcasttransaction', body)
+  } catch {
+    return unclear()
   }
   const sent = async (): Promise<string> => {
     if (resend) await markPendingSent(entry)
@@ -1179,15 +1287,25 @@ async function postTronBroadcast(
   // java-tron's code is DUP_TRANSACTION_ERROR (api.proto Return.response_code);
   // checking for DUP_TRANSACTION read "I already have it" as a refusal and
   // dropped the record of a send that was on its way (review 2026-10-28)
-  if (r.result === true || r.code === 'DUP_TRANSACTION_ERROR' || r.code === 'DUP_TRANSACTION') return sent()
-  const detail = nodeMessage(r)
-  if (r.code === 'TRANSACTION_EXPIRATION_ERROR' || /expired/i.test(detail)) {
+  const code = typeof r.code === 'string' ? r.code : ''
+  const known = code === 'DUP_TRANSACTION_ERROR' || code === 'DUP_TRANSACTION'
+  if (r.result === true && !known) {
+    // a yes about another transaction is no word on this one
+    const about = typeof r.txid === 'string' ? r.txid.toLowerCase() : null
+    return about === null || about === body.txID.toLowerCase() ? sent() : unclear()
+  }
+  const refused = TRON_REFUSED.has(code)
+  const detail = nodeMessage(r.message, code)
+  if (known || code === 'TRANSACTION_EXPIRATION_ERROR' || (refused && /expired/i.test(detail))) {
     const status = await tronTxStatus(chain, body.txID).catch(() => null)
     if (status === 'ok') return sent()
-    if (status === 'failed') {
+    if (paidNothing(status, entry)) {
       if (entry !== undefined) await dropPending(entry)
       throw new Error(`The transaction ${TRON_LANDED_FAILED}`)
     }
+    // the node knows its id and can't show it, or only its own trial run of
+    // it, which failed: it may be on its way or not
+    if (known) return unclear()
     if (status === 'unseen') {
       if (entry !== undefined) await dropPending(entry)
       throw new TronExpiredError()
@@ -1198,6 +1316,7 @@ async function postTronBroadcast(
       body,
     )
   }
+  if (!refused) return unclear()
   if (resend) {
     throw new TronBroadcastError(
       `The network refused this second try (${detail}). The first try may still go through, so new sends on ${chain.networkName} wait until the wallet can tell.`,
@@ -1366,20 +1485,21 @@ export async function fetchTronHistory(
   address: string,
   prev: readonly TronTx[] = [],
 ): Promise<TronHistory> {
+  // an account with no transfers is answered with an empty list; an answer
+  // with none at all is a lookup that failed (review 2026-12-24)
+  const listed = async <T,>(path: string): Promise<T[]> => {
+    const { data } = await tronCall<{ data?: unknown }>(chain, `/v1/accounts/${encodeURIComponent(address)}/${path}`)
+    if (!Array.isArray(data)) throw new Error(`${chain.name} API error (no list of transfers)`)
+    return data as T[]
+  }
   const [nativeRes, trc20Res] = await Promise.allSettled([
-    tronCall<{ data?: V1Tx[] }>(
-      chain,
-      `/v1/accounts/${encodeURIComponent(address)}/transactions?limit=12`,
-    ),
-    tronCall<{ data?: V1Trc20Tx[] }>(
-      chain,
-      `/v1/accounts/${encodeURIComponent(address)}/transactions/trc20?limit=10&contract_address=${chain.usdt.contract}`,
-    ),
+    listed<V1Tx>('transactions?limit=12'),
+    listed<V1Trc20Tx>(`transactions/trc20?limit=10&contract_address=${chain.usdt.contract}`),
   ])
   if (nativeRes.status === 'rejected' && trc20Res.status === 'rejected') throw nativeRes.reason
   const out: TronTx[] = []
   if (nativeRes.status === 'fulfilled') {
-    for (const t of nativeRes.value.data ?? []) {
+    for (const t of nativeRes.value) {
       const contract = t.raw_data?.contract?.[0]
       if (!t.txID || !TRON_TXID.test(t.txID)) continue
       // A USDT send that failed on chain (out of energy, say) burned its fee
@@ -1413,7 +1533,7 @@ export async function fetchTronHistory(
   if (trc20Res.status === 'rejected') {
     for (const t of prev) if (t.asset === 'usdt' && !seen.has(t.id)) out.push(t)
   } else {
-    for (const t of trc20Res.value.data ?? []) {
+    for (const t of trc20Res.value) {
       if (!t.transaction_id || !TRON_TXID.test(t.transaction_id) || seen.has(t.transaction_id)) continue
       if (t.token_info?.address !== chain.usdt.contract) continue
       if (!/^\d+$/.test(t.value ?? '') || BigInt(t.value ?? '0') === 0n) continue
@@ -1469,6 +1589,8 @@ export function parseTronScanned(text: string): { address: string } {
 export interface TronUiState {
   balance: bigint | null
   usdtBalance: bigint | null
+  /** the USDT above is as last read, and may be out of date (as SolUiState.usdcUnread) */
+  usdtUnread?: boolean
   /** TRX staked or unstaking (TronAccountView.staked); undefined until read */
   staked?: bigint
   /** the account exists on chain, so it has history even if none is listed */

@@ -56,7 +56,7 @@ import type {
   Utxo,
   XpubApi,
 } from './types'
-import { toRate } from './esplora'
+import { namesTx, toRate } from './esplora'
 import { cachedRawTx, rememberRawTx } from './rawtxcache'
 
 // ---------------------------------------------------------------------------
@@ -160,13 +160,14 @@ export function bitcoreBalance(coins: readonly BtCoin[]): Balance {
   return { confirmed, unconfirmed }
 }
 
-// One queue per host, like BlockCypher's: concurrent scans take turns.
+// One queue per host, like BlockCypher's: concurrent scans take turns, and no
+// turn waits longer than the gap, whatever the device's clock did.
 const lastRequestAt = new Map<string, number>()
 const queues = new Map<string, Promise<void>>()
 
 function throttle(host: string, gapMs: number): Promise<void> {
   const turn = (queues.get(host) ?? Promise.resolve()).then(async () => {
-    const wait = (lastRequestAt.get(host) ?? 0) + gapMs - Date.now()
+    const wait = Math.min(gapMs, (lastRequestAt.get(host) ?? 0) + gapMs - Date.now())
     if (wait > 0) await new Promise((r) => setTimeout(r, wait))
     lastRequestAt.set(host, Date.now())
   })
@@ -253,7 +254,9 @@ export class BitcoreProvider implements ProviderApi {
 
   async txSeen(txid: string): Promise<boolean> {
     try {
-      await this.getJson<unknown>(`/tx/${encodeURIComponent(txid)}`)
+      const tx = await this.getJson<{ txid?: unknown } | null>(`/tx/${encodeURIComponent(txid)}`)
+      // a 200 counts only when it holds the transaction itself (review 2026-12-24)
+      if (!namesTx(tx?.txid, txid)) throw malformed('transaction')
       return true
     } catch (e) {
       if ((e as { notFound?: unknown } | null)?.notFound === true) return false

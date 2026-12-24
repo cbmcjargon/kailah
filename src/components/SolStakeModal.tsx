@@ -96,7 +96,7 @@ export function SolStakeReviewRows({ prepared }: { prepared: PreparedStakeAction
       )}
       {prepared.rentLamports > 0n && (
         <div className="review-row">
-          <dt>Account deposit (refunded on withdraw)</dt>
+          <dt className="wraps">Account deposit (refunded on withdraw)</dt>
           <dd className="tnum">{formatSol(prepared.rentLamports)} SOL</dd>
         </div>
       )}
@@ -231,7 +231,10 @@ export default function SolStakeModal({
   }
 
   const broadcasting = step.kind === 'broadcasting'
-  const accounts = state.stakeAccounts
+  const accounts = state.stakeAccounts ?? []
+  // never read, or read before SOL last moved: what left may be in a stake the list lacks
+  // with a refresh that failed altogether too: the card behind this screen says so
+  const accountsUnread = state.stakeAccounts === null || state.stakesUnread === true || state.error !== null
 
   return (
     <Modal title="Stake SOL" onClose={onClose} canDismiss={!broadcasting}>
@@ -242,7 +245,7 @@ export default function SolStakeModal({
             set by the network — never guaranteed). Rewards land every epoch (~2 days) and
             compound automatically. Your coins never leave accounts you control.
           </p>
-          {accounts.length > 0 ? (
+          {accounts.length > 0 && (
             <div className="tx-list">
               {accounts.map((a) => (
                 <div key={a.address} className="tx-row custom-token-row">
@@ -274,8 +277,21 @@ export default function SolStakeModal({
                 </div>
               ))}
             </div>
+          )}
+          {accountsUnread ? (
+            // not read yet, or it couldn't be: never "nothing staked", which
+            // read as the stake gone, nor a short list as the whole one
+            // (review 2026-12-23)
+            <p className="text-tertiary" role="status">
+              {/* as on the card behind it: only while they are being read */}
+              {state.stakesPending === true || (state.loading && state.historyPending !== true)
+                ? 'Checking for stakes made in Kailah…'
+                : accounts.length > 0
+                  ? 'This list couldn’t be read again just now, so it may be out of date. The wallet will try again.'
+                  : 'Stakes made in Kailah couldn’t be read just now. The wallet will try again.'}
+            </p>
           ) : (
-            <p className="text-tertiary">Nothing staked in Kailah yet.</p>
+            accounts.length === 0 && <p className="text-tertiary">Nothing staked in Kailah yet.</p>
           )}
           {/* the list reads only the stake addresses this wallet opens (seeds
               kailah:stake:0..7): another wallet's stakes for the same phrase

@@ -1,6 +1,8 @@
 // check-vault.mjs — OFFLINE. Vault v2 checks: Argon2id round trip, transparent v1 (PBKDF2) -> v2 upgrade,
 // wrong password, tampered parameters, and the password-strength policy; and
-// that Erase, as Shell.tsx runs it, leaves no kailah.* key the code names.
+// that Erase, as Shell.tsx runs it, leaves no kailah.* key the code names. And
+// that the idle auto-lock and the recovery phrase's 60 seconds end on time
+// when the device's clock is put back (2.9.3).
 const store = new Map()
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -694,6 +696,73 @@ console.log('--- shell (audit 2026-12-16) ---')
     if (before.navigator === undefined) delete globalThis.navigator
     globalThis.IS_REACT_ACT_ENVIRONMENT = before.act
   }
+}
+
+console.log("--- the device's clock put back while the wallet is open (2.9.3) ---")
+{
+  // The two timers that guard the screen went by the device's clock alone: half an hour's change
+  // kept an idle wallet unlocked, and the recovery phrase on screen, for half an hour longer
+  // (review 2026-12-23). The two effects themselves, lifted from their files, on made-up clocks:
+  // `wall` is the device's, `page` the page's own, which may stand still while the device sleeps.
+  const { readFileSync } = await import('node:fs')
+  const { default: ts } = await import('typescript')
+  const { stopwatch } = await import('../src/lib/elapsed.ts')
+  const effect = (file, from, to) => {
+    const text = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
+    const at = text.indexOf(from)
+    if (at < 0) throw new Error(`${file} has no such effect`)
+    return ts.transpileModule(text.slice(at, text.indexOf(to, at) + to.length), { compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext } }).outputText
+  }
+  const clocks = { wall: 1_760_000_000_000, page: 5_000 }
+  const real = Date.now
+  /** Runs one effect; gives what it listens to and its timer, and how to let time pass. */
+  const start = (code, scope) => {
+    const on = {}
+    let tick = () => {}
+    const listen = { addEventListener: (name, fn) => { on[name] = fn }, removeEventListener: () => {} }
+    const window = { ...listen, setInterval: (fn) => { tick = fn; return 1 }, clearInterval: () => {} }
+    const all = { useEffect: (run) => void run(), window, document: { ...listen, visibilityState: 'visible' }, stopwatch, ...scope }
+    new Function(...Object.keys(all), code)(...Object.values(all))
+    return { on, tick: () => tick(), pass: (ms, { asleep = false } = {}) => { clocks.wall += ms; if (!asleep) clocks.page += ms } }
+  }
+  Date.now = () => clocks.wall
+  Object.defineProperty(performance, 'now', { value: () => clocks.page, configurable: true })
+  const MINUTE = 60_000
+  const idleLock = effect('Shell.tsx', "  useEffect(() => {\n    if (vaultState !== 'unlocked') return\n", '\n  }, [vaultState, lock])')
+  const locksAfter = (steps) => {
+    let locks = 0
+    const run = start(idleLock, { vaultState: 'unlocked', AUTO_LOCK_MS: 15 * MINUTE, lock: () => locks++ })
+    return steps(run, () => locks)
+  }
+  const idle = {
+    steady: locksAfter((w, n) => { w.pass(14 * MINUTE); w.tick(); const before = n(); w.pass(MINUTE); w.tick(); return [before, n()] }),
+    putBack: locksAfter((w, n) => { w.pass(5 * MINUTE); clocks.wall -= 30 * MINUTE; w.pass(9 * MINUTE); w.tick(); const before = n(); w.pass(MINUTE); w.tick(); return [before, n()] }),
+    touchAfter: locksAfter((w, n) => { clocks.wall -= 30 * MINUTE; w.pass(15 * MINUTE); w.on.pointerdown(); return [n()] }),
+    inUse: locksAfter((w, n) => { clocks.wall -= 30 * MINUTE; for (let i = 0; i < 4; i++) { w.pass(10 * MINUTE); w.on.keydown(); w.tick() } return [n()] }),
+    asleep: locksAfter((w, n) => { w.pass(20 * MINUTE, { asleep: true }); w.on.visibilitychange(); return [n()] }),
+  }
+  check('CK1 the idle auto-lock comes 15 minutes after the last touch with the device\'s clock put back half an hour, as with it left alone, and the first touch after that locks; a wallet in use stays open, and time asleep, when the page\'s own clock may stand still, counts as ever',
+    JSON.stringify(idle) === JSON.stringify({ steady: [0, 1], putBack: [0, 1], touchAfter: [1], inUse: [0], asleep: [1] }), JSON.stringify(idle))
+  const countdown = effect('components/SettingsModal.tsx', '  useEffect(() => {\n    if (phrase === null) return\n', '\n  }, [phrase])')
+  const shownFor = (change) => {
+    const seen = { phrase: 'the words', left: null }
+    const w = start(countdown, {
+      phrase: 'the words', REVEAL_SECONDS: 60, seconds: String, setPhrase: (v) => { seen.phrase = v }, setSecondsLeft: (v) => { seen.left = v },
+      setPhraseShown: () => {}, setRevealPassword: () => {}, setRevealNote: () => {},
+    })
+    let s = 0
+    while (seen.phrase !== null && s < 3_600) {
+      if (s === 10) clocks.wall += change
+      w.pass(1_000)
+      s++
+      w.tick()
+    }
+    return s
+  }
+  const seconds = [shownFor(0), shownFor(-30 * MINUTE)]
+  check('CK2 ...and the recovery phrase leaves the screen after its 60 seconds, the clock put back or not', seconds.join(' ') === '60 60', `${seconds.join(' and ')} s`)
+  Date.now = real
+  delete performance.now
 }
 
 console.log(failures === 0 ? '\nAll vault checks passed.' : `\n${failures} CHECK(S) FAILED.`)

@@ -114,7 +114,10 @@ export default function SolSwapModal({
   const outSymbol = solToUsdc ? chain.usdc.symbol : 'SOL'
   const fmtIn = (v: bigint) => (solToUsdc ? formatSol(v) : formatSolUsdc(chain, v))
   const fmtOut = (v: bigint) => (solToUsdc ? formatSolUsdc(chain, v) : formatSol(v))
-  const inBalance = solToUsdc ? state.balance : state.usdcBalance
+  // USDC that couldn't be read is not known, whatever was read before: over an
+  // old 0 the form refused every amount (review 2026-12-23)
+  const usdcKnown = state.usdcUnread === true ? null : state.usdcBalance
+  const inBalance = solToUsdc ? state.balance : usdcKnown
 
   const typed = readTypedAmount(amountStr, inDecimals, inSymbol, '0.25')
   const parsedAmount = typed.amount
@@ -141,14 +144,17 @@ export default function SolSwapModal({
   // The sequence moves on first, so a quote still in flight for an amount
   // that was since cleared or refused can't land on the form (bug audit
   // 2026-10-27, BM20). A refresh (refreshTick, same amount and direction)
-  // keeps the shown quote until its replacement lands.
+  // keeps the shown quote until its replacement lands. An amount the balance
+  // didn't cover, or whose SOL was short, is asked about once a balance that
+  // covers it has been read: the form stood still until the amount was typed
+  // again (review 2026-12-24).
   const quoteKeyRef = useRef('')
   const quoteRef = useRef<SwapQuote | null>(null)
   quoteRef.current = quote
   const [refreshTick, setRefreshTick] = useState(0)
   useEffect(() => {
     const seq = ++quoteSeqRef.current
-    const key = `${amountStr}|${direction}|${requote}`
+    const key = `${amountStr}|${direction}|${requote}|${overBalance || solShort}`
     const isRefresh = key === quoteKeyRef.current
     quoteKeyRef.current = key
     if (!isRefresh) {
@@ -185,7 +191,7 @@ export default function SolSwapModal({
     // parsedAmount is derived from amountStr; comparing the string avoids
     // re-running on unrelated renders while still tracking every edit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [amountStr, direction, chain, requote, refreshTick])
+  }, [amountStr, direction, chain, requote, refreshTick, overBalance, solShort])
 
   // Refresh only while the form shows a quote, or the error its last ask
   // ended in, and the page is visible: a hidden tab or the review screen asks
@@ -477,9 +483,7 @@ export default function SolSwapModal({
               >
                 <span className="fee-pill-label">{chain.usdc.symbol} → SOL</span>
                 <span className="fee-pill-eta tnum">
-                  {state.usdcBalance !== null
-                    ? `${formatSolUsdc(chain, state.usdcBalance)} ${chain.usdc.symbol}`
-                    : '—'}
+                  {usdcKnown !== null ? `${formatSolUsdc(chain, usdcKnown)} ${chain.usdc.symbol}` : '—'}
                 </span>
               </button>
             </div>
@@ -497,7 +501,7 @@ export default function SolSwapModal({
                 autoComplete="off"
                 placeholder={`0.0 ${inSymbol}`}
               />
-              <button type="button" className="max-toggle" onClick={handleMax}>
+              <button type="button" className="max-toggle" disabled={inBalance === null} onClick={handleMax}>
                 MAX
               </button>
             </div>
@@ -600,7 +604,14 @@ export default function SolSwapModal({
             setStep({ kind: 'form' })
             setRequote((n) => n + 1)
           }}
-          onSendAgain={handleContinue}
+          onSendAgain={() => {
+            // The notice stands over the form: with the quote gone meanwhile
+            // (a balance read since that no longer covers the amount, say)
+            // there is nothing to go on with, and the form says why. The
+            // button did nothing (review 2026-12-24).
+            setStep({ kind: 'form' })
+            handleContinue()
+          }}
         />
       )}
 
@@ -662,7 +673,7 @@ export default function SolSwapModal({
             </div>
             {step.prepared.accountDepositLamports > 0n && (
               <div className="review-row">
-                <dt>USDC account deposit (one-time)</dt>
+                <dt className="wraps">USDC account deposit (one-time)</dt>
                 <dd className="tnum">{formatSol(step.prepared.accountDepositLamports)} SOL</dd>
               </div>
             )}

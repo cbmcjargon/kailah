@@ -252,13 +252,32 @@ class FailoverClientImpl implements FailoverClient {
     return this.lastFromBackup
   }
 
+  /**
+   * When a provider's pause ends, or 0 once it is over. None is longer than
+   * the longest backoff, so one that would end later than that was dated
+   * before the device's clock was put back, and is over: it stood until the
+   * clock caught up, and every lookup failed meanwhile (2.9.3). A success
+   * never ends a pause: with eight lookups out, one that succeeds would end
+   * it for the other seven.
+   */
+  private pauseEnd(i: number, now: number): number {
+    const until = this.pauseUntil[i] ?? 0
+    return until > now && until - now <= Math.max(...this.backoffMs) ? until : 0
+  }
+
+  /** Whether a provider is cooling down after an outage; one dated too far ahead is over, as for a pause. */
+  private isCooling(i: number, now: number): boolean {
+    const left = (this.downUntil[i] ?? 0) - now
+    return left > 0 && left <= FailoverClientImpl.DOWN_COOLDOWN_MS
+  }
+
   /** Active provider first, then healthy rest, then cooled-down last. */
   private order(): number[] {
     const now = Date.now()
     const all = this.providers.map((_, i) => i)
     const ranked = [this.activeIndex, ...all.filter((i) => i !== this.activeIndex)]
-    const healthy = ranked.filter((i) => (this.downUntil[i] ?? 0) <= now)
-    const cooling = ranked.filter((i) => (this.downUntil[i] ?? 0) > now)
+    const healthy = ranked.filter((i) => !this.isCooling(i, now))
+    const cooling = ranked.filter((i) => this.isCooling(i, now))
     return [...healthy, ...cooling]
   }
 
@@ -279,11 +298,12 @@ class FailoverClientImpl implements FailoverClient {
   /** Push-back from a burstLimited provider: pause it for every request. */
   private pause(i: number): void {
     // Concurrent requests caught in one burst all report it; count it once.
-    if ((this.pauseUntil[i] ?? 0) > Date.now()) return
+    const now = Date.now()
+    if (this.pauseEnd(i, now) > 0) return
     const strike = this.strikes[i] ?? 0
     this.strikes[i] = strike + 1
     const delay = this.backoffMs[Math.min(strike, this.backoffMs.length - 1)] ?? 0
-    this.pauseUntil[i] = Math.max(this.pauseUntil[i] ?? 0, Date.now() + delay)
+    this.pauseUntil[i] = now + delay
   }
 
   /**
@@ -303,6 +323,8 @@ class FailoverClientImpl implements FailoverClient {
     await this.ensureProbed()
     let lastErr: unknown
     let allowanceOut = false // a provider was passed over, or cut short, for its hourly allowance
+    let hourOut = false // one with a budget of its own (ProviderApi.budgetLimited) failed as it does once that is spent
+    let answered = false // a service gave this lookup an HTTP answer, whatever it said
     const giveUpAt = Date.now() + this.maxWaitMs
     const done = new Set<number>() // answered with an error, or down: not retried in this request
     const timedOut = new Set<number>()
@@ -320,18 +342,18 @@ class FailoverClientImpl implements FailoverClient {
       // minute isn't asked again for every lookup: a scan of 70 used addresses
       // waited out its 10 s deadline for over three minutes. Once its cooldown
       // ends it is asked first, as ever.
-      if (allowanceOut && candidates.every((c) => (this.downUntil[c] ?? 0) > now)) break
+      if (allowanceOut && candidates.every((c) => this.isCooling(c, now))) break
       // A backup steps in only once no regular provider can serve this
       // request (each has failed it or is cooling down); one that is merely
       // paused for a rate limit is waited for instead.
-      const regularLeft = candidates.some((c) => !this.isBackup(c) && (this.downUntil[c] ?? 0) <= now)
+      const regularLeft = candidates.some((c) => !this.isBackup(c) && !this.isCooling(c, now))
       const eligible = regularLeft ? candidates.filter((c) => !this.isBackup(c)) : candidates
-      const i = eligible.find((c) => (this.pauseUntil[c] ?? 0) <= now)
+      const i = eligible.find((c) => this.pauseEnd(c, now) === 0)
       // A provider with an hourly budget (BlockCypher) isn't spent to dodge
       // the active provider's brief pause: wait for the pause instead (bug
       // audit 2026-10-27, BM6).
       const a = this.activeIndex
-      const activeWake = this.pauseUntil[a] ?? 0
+      const activeWake = this.pauseEnd(a, now)
       if (
         i !== undefined &&
         i !== a &&
@@ -344,7 +366,7 @@ class FailoverClientImpl implements FailoverClient {
         continue
       }
       if (i === undefined) {
-        const wake = Math.min(...eligible.map((c) => this.pauseUntil[c] ?? 0))
+        const wake = Math.min(...eligible.map((c) => this.pauseEnd(c, now)))
         if (wake > giveUpAt) break
         await new Promise((r) => setTimeout(r, wake - now))
         continue
@@ -396,8 +418,20 @@ class FailoverClientImpl implements FailoverClient {
         const burst = provider.burstLimited === true
         const visible429 = (err as { rateLimited?: unknown } | null)?.rateLimited === true
         const networkLevel = FailoverClientImpl.isNetworkLevel(err)
-        const recentlyOk = Date.now() - (this.lastOkAt[i] ?? -Infinity) < FailoverClientImpl.RECENT_OK_MS
+        // by the kind of error, never its words: a 504 whose page says
+        // "timeout" is an answer too
+        const silent = err instanceof TypeError || /^(?:Timeout|Abort)Error$/.test(err instanceof Error ? err.name : '')
+        if (!silent || visible429) answered = true
+        // An answer dated ahead came before the clock was put back: by more
+        // than this, it says nothing of now. Clocks are put right by a second
+        // or two all the time, and an answer just before that is a recent one.
+        const recentlyOk = Math.abs(Date.now() - (this.lastOkAt[i] ?? -Infinity)) < FailoverClientImpl.RECENT_OK_MS
         const timeout = networkLevel && FailoverClientImpl.isTimeout(err)
+        // A spent hour answers at once, with a 429 the browser may show only
+        // as a failed request: never as a timeout, and not to a device that is
+        // offline, whose every request fails so.
+        const refused = networkLevel && !timeout && globalThis.navigator?.onLine !== false
+        if (provider.budgetLimited === true && (visible429 || refused)) hourOut = true
         // A visible 429 is push-back from any provider (Bitcore's limiter
         // answers 429 with CORS: it was handled as an outage and sent the
         // scan to BlockCypher's budget; bug audit 2026-10-27, BM6) except
@@ -429,14 +463,38 @@ class FailoverClientImpl implements FailoverClient {
     // are also what a CORS-less rate-limit response looks like from a browser —
     // BlockCypher's 429s carry no CORS headers. Say something a human can act on.
     const detail = lastErr instanceof Error ? lastErr.message : String(lastErr)
+    // No error at all: it waited out other requests' pauses until its time was
+    // up, and asked nobody (the clock put forward meanwhile does that). Nor is
+    // a web page an answer: it is what stands before the service saying it is
+    // down or busy, and a card showed its source (2.9.3). Sent as a success it
+    // is no JSON, which each browser says in words of its own.
     const networky =
+      lastErr === undefined ||
+      lastErr instanceof SyntaxError ||
       (lastErr as { rateLimited?: unknown } | null)?.rateLimited === true ||
-      /load failed|failed to fetch|networkerror|timed? ?out|abort/i.test(detail)
+      /load failed|failed to fetch|networkerror|timed? ?out|abort|malformed response|<(?:!doctype|html|head|body)\b/i.test(detail) ||
+      // a page needn't open with one of those: "<h1>Service Unavailable</h1>"
+      /^(?:[\w.-]+: )?</.test(detail)
+    // A spent hour is said whatever the service asked after it answered: with
+    // BlockCypher's gone, Dogecoin's card showed Bitcore's error page.
+    if (!networky && !hourOut) throw new Error(`All providers failed for ${label}: ${detail}`)
+    // Not one service answered. With Wi-Fi on and no internet behind it, that
+    // is what every request does, at once, and so does BlockCypher's spent
+    // hour (its 429 carries no CORS headers): the wallet can't tell the two
+    // apart, so it names the connection first, which the person can check
+    // (review 2026-12-24: it blamed the hour alone).
+    if (!answered && lastErr !== undefined) {
+      throw new Error(
+        `Couldn't reach the network data service. Check your internet connection and try again. If the connection works, ` +
+          `the service may be ${hourOut ? 'busy or at its hourly limit, which can take up to an hour to clear' : 'busy: try again in a few minutes'}. ` +
+          `Your coins are safe.`,
+      )
+    }
+    // BlockCypher's hour comes back when the hour is over, not in a few
+    // minutes (2.9.3): the words the send and swap forms have for it.
     throw new Error(
-      networky
-        ? `Couldn't reach the network data service — it may be busy or rate-limited. ` +
-          `Your coins are safe; try again in a few minutes.`
-        : `All providers failed for ${label}: ${detail}`,
+      `Couldn't reach the network data service — it may be busy or ${hourOut ? 'at its hourly limit' : 'rate-limited'}. ` +
+        `Your coins are safe; try again in a few minutes.${hourOut ? ' It can take up to an hour.' : ''}`,
     )
   }
 

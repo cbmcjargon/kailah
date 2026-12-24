@@ -23,11 +23,18 @@
 //      that reads as a thousands grouping on this device ("1,234" in the US)
 //      or carries two marks is refused, and every amount the wallet fills
 //      in (a scanned request, Max) reads back exactly in every locale;
+//   D. what the wallet says of an EVM error, a small fee and money that
+//      arrived: the library's errors in plain words, a card's balance that no
+//      server gave in the wallet's own (D1f), and "Received" for payments,
+//      not for what its own swap has just brought in (D5b to D5e);
 //   E. UTXO fee rates from any service are clamped to 1-1,000 sat/vB.
 //   F. Solana staking: when SOL someone sent to the wallet's stake addresses
 //      leaves no slot free, the refusal says so (never "Withdraw a finished
 //      stake" while nothing is staked), and a slot answer that isn't one
-//      entry per slot is a failed read (audit 2026-12-16, engines-2).
+//      entry per slot is a failed read (audit 2026-12-16, engines-2), for the
+//      list of stakes too (F5b); one that couldn't be read is never "Nothing
+//      staked" (F6c); and the USDC is read as of the same moment as the SOL
+//      beside it (F8, review 2026-12-23).
 //   G. every symbol a card draws a 7-day sparkline for (as Dashboard hands
 //      them out, and App asks for them) has a price-history source: SOL and
 //      BNB had none (audit 2026-12-16, engines-7).
@@ -39,6 +46,7 @@ globalThis.localStorage = {
 }
 const { bytesToHex, hexToBytes } = await import('@noble/hashes/utils')
 const { sha256 } = await import('@noble/hashes/sha2')
+const { onVirtualClock } = await import('./virtual-clock.mjs')
 const { unlockSecureStore } = await import('../src/lib/securestore.ts')
 const evm = await import('../src/lib/evm.ts')
 const tron = await import('../src/lib/tron.ts')
@@ -82,7 +90,7 @@ const evmFetch = async (_url, init) => {
     case 'eth_maxPriorityFeePerGas': return ok('0x' + (net.priority ?? 10_000_000n).toString(16))
     case 'eth_getTransactionCount': return ok('0x3')
     case 'eth_getCode': return net.codeErr ? err('mock: getCode down') : ok(net.code)
-    case 'eth_estimateGas': return net.estimateErr === 'revert' ? err('execution reverted') : net.estimateErr ? err('header not found') : ok('0x' + net.estimate.toString(16))
+    case 'eth_estimateGas': return net.estimateErr === 'revert' ? err('execution reverted') : net.estimateErr ? err(net.estimateErr === true ? 'header not found' : net.estimateErr) : ok('0x' + net.estimate.toString(16))
     case 'eth_chainId': return ok('0x1')
     default: return err(`mock: no ${method}`)
   }
@@ -112,6 +120,13 @@ console.log('--- A. EVM fees ---')
   const ra = await rejects(() => send(arbitrum))
   check('A3c a test run the recipient reverts says the contract refused ETH, on any chain (it read "try again in a moment"; review 2026-10-28)',
     /refused ETH in a test run/.test(er?.message ?? '') && /refused ETH in a test run/.test(ra?.message ?? ''), er?.message?.slice(0, 60))
+  const inWords = {}
+  for (const said of ['out of gas: gas required exceeds: 16777216', 'gas required exceeds allowance (16777216)', 'invalid opcode: INVALID', 'EVM error: InvalidFEOpcode', 'invalid jump destination', 'stack underflow (0 <=> 1)', 'return data out of bounds', 'no backend is currently healthy to serve traffic', 'Internal error', 'EVM error: OutOfFunds']) {
+    net.estimateErr = said
+    inWords[said] = (await rejects(() => send(arbitrum)))?.message ?? 'ready'
+  }
+  check('A3d ...so does one the contract ends by burning all its gas or in a bad instruction, which no server calls a revert (review 2026-12-24), while a server\'s own trouble, or one that has yet to see the coins arrive, is still "try again"',
+    Object.entries(inWords).every(([said, t]) => (/backend|Internal|OutOfFunds/.test(said) ? /Couldn't work out the network fee/ : /refused ETH in a test run/).test(t)), JSON.stringify(inWords).slice(0, 500))
   net.estimateErr = false
 
   net.estimate = 21000n
@@ -205,6 +220,18 @@ console.log('--- A. EVM fees ---')
     globalThis.fetch = (url) => Promise.resolve(json({ items: [] }))
     const whole = await evm.fetchEvmHistory(base, key.address)
     check('A12d a list read whole isn\'t', whole.partial === undefined)
+    // JSON of its own with a 200 holds no list: it was read as one with nothing in it (review 2026-12-24)
+    const row = { hash: '0x' + 'ab'.repeat(32), value: '5', from: { hash: key.address }, to: { hash: '0x' + '11'.repeat(20) }, timestamp: '2026-10-30T00:00:00Z', status: 'ok' }
+    const noList = []
+    for (const [what, answer] of Object.entries({ 'words of its own': { message: 'Too many requests' }, 'no items': {}, 'items that are no list': { items: 'none' }, null: null })) {
+      globalThis.fetch = (url) => Promise.resolve(json(String(url).includes('/token-transfers') ? answer : { items: [row] }))
+      const one = await evm.fetchEvmHistory(base, key.address).catch((e) => e)
+      globalThis.fetch = () => Promise.resolve(json(answer))
+      const both = await evm.fetchEvmHistory(base, key.address).catch((e) => e)
+      const tokens = await evm.fetchDetectedTokens(base, key.address).catch((e) => e)
+      if (!(one.length === 1 && one.partial === true && both instanceof Error && tokens instanceof Error)) noList.push(`${what}: ${one.length ?? one.message} rows, partial ${one.partial}; both ${both.length ?? 'refused'}; tokens ${tokens.length ?? 'refused'}`)
+    }
+    check('A12e an answer of the explorer\'s with no list in it is a lookup that failed, for the activity and for the other tokens: read as an empty one it emptied the card with no word of it', noList.length === 0, noList.join(' | '))
     evm.evmTuning.explorerTimeoutMs = savedDeadline
     globalThis.fetch = realFetch
   }
@@ -216,11 +243,13 @@ console.log('--- A. EVM fees ---')
   evm.evmTuning.rpcTimeoutMs = 150
   evm.evmTuning.rpcDownMs = 5_000
   const realFetch = globalThis.fetch
+  // Node lets the program end while only a deadline's own timer is left; a page has no such end
+  const awake = setInterval(() => {}, 50)
   const asked = []
   globalThis.fetch = (url, init) => {
     asked.push(String(url))
     if (String(url).includes('hang.invalid')) {
-      return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))))
+      return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal.reason)))
     }
     const body = JSON.parse(init.body)
     return Promise.resolve(new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x10' }), { status: 200, headers: { 'content-type': 'application/json' } }))
@@ -242,6 +271,102 @@ console.log('--- A. EVM fees ---')
   const n = asked.length
   await solo.getBalance({ address: ADDR }).catch(() => null)
   check('A8c a chain whose only RPC hung still asks it (nothing else to try)', asked.length > n && asked.at(-1).includes('hang'))
+
+  // One that sends its headers and then nothing: viem stops its clock at the
+  // headers, so the wallet waited for the rest without end, the next RPC was
+  // never asked, and the card and the send form stood still (review
+  // 2026-12-24). A browser says the deadline ran out in the middle of an
+  // answer in one of two ways: newer Chrome with the deadline's own
+  // TimeoutError, Safari and older Chrome with an AbortError.
+  const stalled = []
+  for (const [browser, cut] of [['Chrome', (signal) => signal.reason], ['Safari', () => new DOMException('Fetch is aborted', 'AbortError')]]) {
+    const stalls = []
+    const STALL = `https://stall.invalid/${browser}`
+    globalThis.fetch = async (url, init) => {
+      stalls.push(String(url))
+      const body = JSON.parse(init.body)
+      if (!String(url).includes('stall.invalid')) return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x10' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0",'))
+          init?.signal?.addEventListener('abort', () => controller.error(cut(init.signal)))
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const within = (p, ms) => Promise.race([p.catch((e) => e), new Promise((r) => setTimeout(() => r('still waiting'), ms))])
+    const pair = evm.getEvmClient({ ...evm.EVM_CHAINS.base, id: `stall-test-${browser}`, rpcs: [STALL, 'https://ok.invalid'] })
+    t = Date.now()
+    const s1 = await within(pair.getBalance({ address: ADDR }), 3_000)
+    const took = Date.now() - t
+    const at = stalls.length
+    const s2 = await within(pair.getBalance({ address: ADDR }), 3_000)
+    const passed = !stalls.slice(at).some((u) => u.includes('stall'))
+    const alone = await within(evm.getEvmClient({ ...evm.EVM_CHAINS.base, id: `stall-solo-${browser}`, rpcs: [STALL] }).getBalance({ address: ADDR }), 3_000)
+    const says = evm.evmErrorText(alone, evm.EVM_CHAINS.base)
+    stalled.push({ browser, next: s1 === 16n && took >= 140 && took < 2_000 && s2 === 16n, passed, says: alone instanceof Error ? says : String(alone), card: alone instanceof Error ? evm.evmBalanceErrorText(alone, evm.EVM_CHAINS.base) : '', saw: `${browser}: ${s1?.message ?? s1} in ${took} ms, then ${s2?.message ?? s2}` })
+  }
+  check('A8d a server that sends its headers and then nothing is given up at the same deadline, and the next answers, whichever of the two errors the browser makes of it', stalled.length === 2 && stalled.every((x) => x.next), stalled.map((x) => x.saw).join(' | '))
+  check('A8e ...and is passed over like one that hung, in either (Safari\'s wasn\'t: every request waited the whole deadline again, about 75 seconds before a USDC send could be reviewed)', stalled.every((x) => x.passed), stalled.filter((x) => !x.passed).map((x) => x.browser).join())
+  check('A8f ...and where it is the only one, the wallet says it couldn\'t reach the network, on the form and on the card, in either ("Fetch is aborted" stood there)',
+    stalled.every((x) => /^Couldn't reach the Base network right now\. Your coins are safe/.test(x.says) && x.card.startsWith("Couldn't reach the Base network")), stalled.map((x) => `${x.browser}: ${x.says.slice(0, 80)} / ${x.card.slice(0, 80)}`).join(' | '))
+
+  // A browser with no AbortSignal.timeout (Safari before 16): viem's own clock
+  // gives a hung server up, and it is passed over all the same.
+  {
+    const deadline = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout')
+    delete AbortSignal.timeout
+    try {
+      const seen = []
+      globalThis.fetch = (url, init) => {
+        seen.push(String(url).includes('old-hang') ? 'hung' : 'good')
+        if (String(url).includes('old-hang')) return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(new DOMException('Fetch is aborted', 'AbortError'))))
+        const body = JSON.parse(init.body)
+        return Promise.resolve(new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x10' }), { status: 200, headers: { 'content-type': 'application/json' } }))
+      }
+      const older = evm.getEvmClient({ ...evm.EVM_CHAINS.base, id: 'old-safari', rpcs: ['https://old-hang.invalid', 'https://ok.invalid'] })
+      const limit = (p) => Promise.race([p.catch((e) => e), new Promise((r) => setTimeout(() => r('still waiting'), 3_000))])
+      t = Date.now()
+      const o1 = await limit(older.getBalance({ address: ADDR }))
+      const took = Date.now() - t
+      const o2 = await limit(older.getBalance({ address: ADDR }))
+      check('A8h in a browser that has no such deadline to give (Safari before 16) a hung server is given up by viem\'s own clock, the next answers, and it is passed over after that', !('timeout' in AbortSignal) && o1 === 16n && took >= 140 && o2 === 16n && seen.join() === 'hung,good,good', `${o1?.message ?? o1} in ${took} ms, then ${o2?.message ?? o2}: ${seen.join()}`)
+    } finally {
+      Object.defineProperty(AbortSignal, 'timeout', deadline)
+    }
+  }
+
+  // A server passed over when the device's clock is put back: its minute
+  // would have lasted until the clock caught up, and with the other one
+  // refusing (a limit, an outage) the chain couldn't be read at all.
+  {
+    const realNow = Date.now
+    let offset = 24 * 3600_000 // past any pause an earlier check left
+    Date.now = () => realNow() + offset
+    try {
+      const seen = []
+      let firstDown = true
+      globalThis.fetch = async (url, init) => {
+        seen.push(String(url).includes('first') ? 'first' : 'second')
+        if (String(url).includes('first') && firstDown) throw new TypeError('Failed to fetch')
+        const body = JSON.parse(init.body)
+        const answer = String(url).includes('first') ? { result: '0x10' } : { error: { code: -32005, message: 'limit exceeded' } }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, ...answer }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      const c2 = evm.getEvmClient({ ...evm.EVM_CHAINS.base, id: 'clock-back', rpcs: ['https://first.invalid', 'https://second.invalid'] })
+      await c2.getBalance({ address: ADDR }).catch(() => null)
+      firstDown = false
+      seen.length = 0
+      const resting = await c2.getBalance({ address: ADDR }).then((v) => v, () => 'failed')
+      const restingAsked = seen.includes('first')
+      offset -= 3600_000
+      seen.length = 0
+      const after = await c2.getBalance({ address: ADDR }).then((v) => v, () => 'failed')
+      check('A8g a server that dropped out when the clock is put back an hour is asked again, not in an hour: the chain couldn\'t be read for as long, with the other server refusing', resting === 'failed' && !restingAsked && after === 16n && seen[0] === 'first', `resting: ${resting}; after: ${after}, asked ${seen.join(' ')}`)
+    } finally {
+      Date.now = realNow
+    }
+  }
+  clearInterval(awake)
   globalThis.fetch = realFetch
   evm.evmTuning.rpcTimeoutMs = 15_000
   evm.evmTuning.rpcDownMs = 60_000
@@ -279,11 +404,12 @@ const tn = {
   energyFee: 100,
   resources: {},
   bodies: [],
+  stamp: Date.now, // when a request went out (B12: the virtual clock's)
 }
 const tronFetch = async (url, init) => {
   const path = new URL(String(url)).pathname
   const body = init?.body ? JSON.parse(String(init.body)) : {}
-  tn.bodies.push({ path, body, at: Date.now() })
+  tn.bodies.push({ path, body, at: tn.stamp() })
   if (path === '/wallet/getaccount') {
     const a = tn.accounts[body.address]
     return json(a ? { address: body.address, ...a } : {})
@@ -313,10 +439,12 @@ const tronFetch = async (url, init) => {
   }
   if (path.endsWith('/transactions/trc20')) {
     if (tn.trc20 === 'fail') return new Response('{"Error":"request rate exceeded"}', { status: 429 })
+    if (tn.trc20 === 'odd') return json({ message: 'Service degraded' })
     return json({ data: tn.trc20 ?? [] })
   }
   if (path.endsWith('/transactions')) {
     if (tn.native === 'fail') return new Response('{"Error":"request rate exceeded"}', { status: 429 })
+    if (tn.native === 'odd') return json({ message: 'Service degraded' })
     return json({ data: tn.native ?? [] })
   }
   return json({ Error: `mock: unhandled ${path}` })
@@ -325,6 +453,7 @@ const tronFetch = async (url, init) => {
 console.log('--- B. TRON balances and fees ---')
 {
   globalThis.fetch = tronFetch
+  const appPace = { ...tron.tronTuning } // B12
   tron.tronTuning.gapMs = 0
   tron.tronTuning.v1GapMs = 0
   const CH = tron.TRON_CHAINS.tron
@@ -396,6 +525,10 @@ console.log('--- B. TRON balances and fees ---')
   const NEWBIE = 'TXtrbmfwZ2LxtoCveEhZT86fTss1w8rwJE'
   const t1 = await trx(NEWBIE).catch((e) => e)
   check('B8 TRX to an address that does not exist yet costs the account-creation fees (1.1 TRX)', t1?.createsAccount === true && t1?.estimatedFeeSun === 1_100_000n, String(t1?.estimatedFeeSun ?? t1?.message))
+  tn.accounts[NEWBIE] = { address: undefined, message: 'Service degraded' }
+  const t1b = await trx(NEWBIE).catch((e) => e)
+  delete tn.accounts[NEWBIE]
+  check('B8e ...while an answer that says nothing of it is no word that it doesn\'t exist: the review isn\'t made, and nothing calls a used address new (review 2026-12-24)', t1b instanceof Error && /^Couldn't read an account on TRON right now\./.test(t1b.message), t1b instanceof Error ? t1b.message : `creates an account: ${t1b.createsAccount}`)
   tn.resources[ME] = { freeNetLimit: 600, freeNetUsed: 100 }
   const t2 = await trx(TO).catch((e) => e)
   check('B8b TRX to an existing account with spare free bandwidth costs nothing', t2?.estimatedFeeSun === 0n)
@@ -437,6 +570,21 @@ console.log('--- B. TRON balances and fees ---')
   check('B11a ...and the other way round: TRX rows survive while USDT is re-read', h2b.map((t) => t.id.slice(0, 2)).sort().join() === 'a1,b1', h2b.map((t) => t.id).join())
   check('B11e ...and either way the list says it is partial: a new payment in the half that failed can be missing, so the card says some activity couldn\'t load and the next poll reads it again (audit 2026-12-16, engines-3); a list read whole is not partial',
     h2.partial === true && h2b.partial === true && h1.partial === undefined, `${h2.partial} / ${h2b.partial} / ${h1.partial}`)
+  tn.trc20 = 'odd'
+  tn.native = [nat('b1', TO, ME, 2_000_000)]
+  const h2c = await tron.fetchTronHistory(CH, ME, h1).catch((e) => e)
+  tn.trc20 = [trc('a1', ME, TO, '5000000')]
+  tn.native = 'odd'
+  const h2d = await tron.fetchTronHistory(CH, ME, h1).catch((e) => e)
+  tn.trc20 = 'odd'
+  const h2e = await tron.fetchTronHistory(CH, ME, h1).catch((e) => e)
+  delete tn.trc20
+  delete tn.native
+  const h2f = await tron.fetchTronHistory(CH, ME, h1)
+  const ids = (h) => (h instanceof Error ? 'refused' : `${h.map((t) => t.id.slice(0, 2)).sort().join()}${h.partial === true ? ' partial' : ''}`)
+  check('B11g an answer with no list in it is a half that failed, not one with nothing in it: its rows stand, and the card says some activity couldn\'t load (review 2026-12-24); an empty list is one read whole',
+    ids(h2c) === 'a1,b1 partial' && ids(h2d) === 'a1,b1 partial' && ids(h2e) === 'refused' && ids(h2f) === '', [h2c, h2d, h2e, h2f].map(ids).join(' / '))
+  tn.native = 'fail'
   tn.trc20 = 'fail'
   const h3 = await tron.fetchTronHistory(CH, ME, h1).catch((e) => e)
   check('B11b both halves failing is an error (the caller keeps what it had)', h3 instanceof Error)
@@ -483,25 +631,48 @@ console.log('--- B. TRON balances and fees ---')
     /setStep\(\{ kind: 'loading' \}\)\n    Promise\.all\(\[fetchTronStake/.test(stakeModal) && /cur\.kind === 'loading' \? \{ kind: 'overview' \} : cur/.test(stakeModal))
   check('B16c a TRON review left open past TRON_REVIEW_FRESH_MS is built again before signing — send and stake (BL32); the send form has MAX (BL33)',
     tron.TRON_REVIEW_FRESH_MS === 45_000 && /Date\.now\(\) - step\.at > TRON_REVIEW_FRESH_MS \? handleContinue\(true\)/.test(modal) && /Date\.now\(\) - step\.at > TRON_REVIEW_FRESH_MS \? runPrepare\(step\.redo, true\)/.test(stakeModal) && /setSendMax\(\(v\) => !v\)/.test(modal))
-  // BM22: /v1 history requests one a second (here 200 ms), the rest at their own pace
-  tron.tronTuning.v1GapMs = 200
-  tn.bodies.length = 0
-  await Promise.all([tron.fetchTronHistory(CH, ME), tron.getTronUsdtBalance(CH, ME)])
-  const v1 = tn.bodies.filter((b) => b.path.startsWith('/v1/'))
-  const gaps = v1.slice(1).map((b, k) => b.at - v1[k].at)
-  const other = tn.bodies.find((b) => !b.path.startsWith('/v1/'))
-  check('B12 TronGrid\'s /v1 history endpoints are paced apart (one a second in the app), other calls don\'t wait for them',
-    v1.length === 2 && gaps.every((g) => g >= 190) && other !== undefined && other.at - v1[0].at < 150, `${gaps.join(', ')} ms; other after ${other?.at - v1[0]?.at} ms`)
-  tron.tronTuning.v1GapMs = 0
-  // the stake view's requests go through the same pacing (they skipped it)
+  // BM22: the app's own pace, on a clock that moves only when a wait ends, so
+  // a busy machine changes nothing: /v1 history requests one a second (alone
+  // here, B12), and every request 350 ms after the last one.
   const tronstake = await import('../src/lib/tronstake.ts')
-  tron.tronTuning.gapMs = 150
-  tn.bodies.length = 0
-  await tronstake.fetchTronStake(CH, ME).catch(() => null)
-  const st = tn.bodies.filter((b) => b.path === '/wallet/getaccount' || b.path === '/wallet/getReward')
+  const paced = await onVirtualClock(async (clock) => {
+    const sentBy = async (ask) => {
+      const from = clock.elapsed()
+      tn.bodies.length = 0
+      tn.stamp = () => clock.elapsed() - from
+      await ask()
+      return tn.bodies.map((b) => ({ path: b.path, at: b.at }))
+    }
+    const reads = () => Promise.all([tron.fetchTronHistory(CH, ME), tron.getTronUsdtBalance(CH, ME)])
+    tron.tronTuning.v1GapMs = appPace.v1GapMs
+    await new Promise((r) => setTimeout(r, 5_000)) // every queue is free
+    const together = await sentBy(reads)
+    tron.tronTuning.gapMs = appPace.gapMs
+    await new Promise((r) => setTimeout(r, 5_000))
+    const stake = await sentBy(() => tronstake.fetchTronStake(CH, ME).catch(() => null))
+    await reads()
+    clock.put(-30 * 60_000) // the device's clock is put back half an hour
+    const after = await sentBy(reads)
+    return { together, stake, after }
+  })
+  tn.stamp = Date.now
+  Object.assign(tron.tronTuning, { gapMs: 0, v1GapMs: 0 })
+  const v1At = (rows) => rows.filter((r) => r.path.startsWith('/v1/')).map((r) => r.at)
+  const otherAt = (rows) => rows.filter((r) => !r.path.startsWith('/v1/')).map((r) => r.at)
+  check('B12 TronGrid\'s /v1 history endpoints are paced a second apart, and other calls don\'t wait for them',
+    appPace.gapMs === 350 && appPace.v1GapMs === 1_000 && v1At(paced.together).join(' ') === '0 1000' && otherAt(paced.together).join(' ') === '0',
+    `history at ${v1At(paced.together).join(', ')} ms; the other call at ${otherAt(paced.together).join(', ')} ms`)
+  const stakeAt = paced.stake.map((r) => r.at)
   check('B12b TRON stake requests are paced with every other TRON request (review 2026-10-28; they went out together)',
-    st.length === 2 && st[1].at - st[0].at >= 140, `${st.length} requests, ${st[1]?.at - st[0]?.at} ms apart`)
-  tron.tronTuning.gapMs = 0
+    ['/wallet/getaccount', '/wallet/getReward'].every((path) => paced.stake.some((r) => r.path === path)) && stakeAt.slice(1).every((t, k) => t - stakeAt[k] === 350), `sent at ${stakeAt.join(', ')} ms`)
+  check('B12c with the device\'s clock put back half an hour while the wallet is open, no TRON request waits longer than its pace: every one waited half an hour more (2.9.3)',
+    paced.after.length === 3 && v1At(paced.after)[0] <= 1_350 && v1At(paced.after)[1] <= 2_350 && otherAt(paced.after)[0] <= 1_050, `sent at ${paced.after.map((r) => r.at).join(', ')} ms`)
+  const between = (at) => {
+    const sorted = [...at].sort((a, b) => a - b)
+    return sorted.slice(1).map((t, k) => t - sorted[k])
+  }
+  check('B12d ...and none sooner than it either: history a second apart, and everything 350 ms apart, as before the change',
+    between(v1At(paced.after)).join() === '1000' && between(paced.after.map((r) => r.at)).every((ms) => ms >= 350), `sent at ${paced.after.map((r) => r.at).join(', ')} ms`)
 
   // Audit 2026-12-16 (r2money2-2): a phrase restored from another wallet can hold Stake 1.0
   // and TRX it delegated to another account. The stake screen took voting power from the
@@ -638,6 +809,61 @@ console.log('--- D. EVM: errors, history, display, alerts ---')
       evm.evmErrorText(lost, base) === lost.message && evm.evmErrorText(waiting, base) === waiting.message && waiting.message.length > 200 && evm.evmErrorText(landed, base) === landed.message)
   }
 
+  {
+    // Review 2026-12-23: with no server answering, the cards showed viem's own message: 213
+    // characters with the request in them, one word of 92, which left a 375 px screen at 536.
+    // Every way two servers can fail a balance read, on made-up servers, all at once.
+    const realFetch = globalThis.fetch
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status })
+    const says = (code, message) => (init) => {
+      const asked = JSON.parse(init.body)
+      const one = (q) => ({ jsonrpc: '2.0', id: q.id, error: { code, message } })
+      return json(Array.isArray(asked) ? asked.map(one) : one(asked))
+    }
+    const down = () => { throw new TypeError('Failed to fetch') }
+    const busy = () => json({ message: 'Too Many Requests' }, 429)
+    const page = () => new Response('<html>busy</html>', { status: 200 })
+    const nothing = () => new Response('', { status: 200 })
+    const onlyCalls = (code) => (init) => (JSON.parse(init.body).method === 'eth_getBalance' ? json({ jsonrpc: '2.0', id: JSON.parse(init.body).id, result: '0x0' }) : says(code, 'Internal error')(init))
+    const ways = {
+      'both down': [down, down], 'busy, down': [busy, down], 'down, busy': [down, busy], 'both busy': [busy, busy], 'a page, down': [page, down], 'both a page': [page, page], 'both an empty answer': [nothing, nothing],
+      'over its limit, down': [says(-32005, 'rate limited'), down], 'both over their limit': [says(-32005, 'x'), says(-32005, 'x')], 'both busy by code': [says(429, 'Too many requests'), says(-32016, 'over rate limit')],
+      'both an internal error': [says(-32603, 'Internal error'), says(-32603, 'Internal error')], 'both behind the chain': [says(-32000, 'header not found'), says(-32000, 'header not found')],
+      'both without the block': [says(-32001, 'x'), says(-32002, 'x')], 'both invalid params': [says(-32602, 'x'), says(-32602, 'x')], 'the token call alone': [onlyCalls(-32603), onlyCalls(-32603)],
+    }
+    const chainFor = (i) => ({ ...base, id: `made-up-${i}`, rpcs: [`https://a${i}.invalid`, `https://b${i}.invalid`] })
+    const list = Object.entries(ways)
+    globalThis.fetch = async (url, init) => {
+      const [, side, i] = String(url).match(/^https:\/\/([ab])(\d+)\.invalid/)
+      return list[Number(i)][1][side === 'a' ? 0 : 1](init)
+    }
+    const shown = await Promise.all(list.map(async ([way], i) => {
+      const e = await evm.getEvmBalances(chainFor(i), OTHER_ADDR).then((b) => ({ read: b }), (x) => x)
+      return [way, e instanceof Error ? evm.evmBalanceErrorText(e, chainFor(i)) : `read as ${e.read?.gas} and ${e.read?.token}`]
+    }))
+    globalThis.fetch = realFetch
+    // two sentences, both the wallet's own: nobody answered, or what came back was no balance
+    const reached = "Couldn't reach the Base network right now. Your coins are safe; try again in a moment."
+    const read = "Couldn't read your balance on Base right now. Your coins are safe; try again in a moment."
+    const raw = shown.filter(([, text]) => text !== reached && text !== read)
+    check('D1f a balance no server gave says so on the card in the wallet\'s own plain words, however the two of them failed (15 ways): never the library\'s "An unknown RPC error occurred.", "Missing or invalid parameters." or "Cannot convert undefined to a BigInt"',
+      shown.length === 15 && raw.length === 0 && Object.fromEntries(shown)['both down'] === reached && Object.fromEntries(shown)['both an internal error'] === read, raw.map((x) => x.join(': ')).join(' | '))
+    // On the send form the same words of the library's can be about the payment
+    // or the token: a contract that won't say what you hold, a server's test run
+    // that the transfer failed. "Couldn't reach the network" was wrong there.
+    const ofThePayment = [
+      'The total cost (gas * gas fee + value) of executing this transaction exceeds the balance of the account.',
+      'An error occurred while executing: Missing or invalid parameters.',
+      'The fee cap (`maxFeePerGas` = 1 gwei) cannot be lower than the block base fee.',
+      'The contract function "balanceOf" reverted.',
+      'The contract function "balanceOf" returned no data ("0x").',
+      'An internal error was received.',
+      'Missing or invalid parameters.',
+      'An unknown RPC error occurred.',
+    ].map((m) => evm.evmErrorText({ shortMessage: m, message: m }, base)).filter((said) => /Couldn't (?:reach|read)/.test(said))
+    check('D1g ...and only there: on the send form the library\'s words can be about the payment itself or a token\'s contract, and never read as the network being out of reach', ofThePayment.length === 0, ofThePayment.join(' | '))
+  }
+
   // BL15: a reverted send is not a completed one
   const ME = '0x9858EfFD232B4033E47d90003D41EC34EcaEda94'
   const OTHER = '0x1111111111111111111111111111111111111111'
@@ -666,7 +892,7 @@ console.log('--- D. EVM: errors, history, display, alerts ---')
   const read = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8')
   const app = read('App.tsx')
   check('D4 an EVM history is read again for a few polls after its balance changed (the explorer can lag; BL17)',
-    /if \(changed\) evmHistoryDueRef\.current\[chain\.id\] = 3/.test(app) && /prev\.txs\.length === 0 \|\| due > 0 \|\| unread\)/.test(app))
+    /if \(changed\) historyDueRef\.current\[chain\.id\] = 3/.test(app) && /prev\.txs\.length === 0 \|\| due > 0 \|\| unread\)/.test(app))
   check('D5 payment alerts: the gas coin too, through lib/alerts.ts, practice marked (BL18)',
     /alertGrowth\(chain, chain\.gas\.symbol, prev\.gas, b\.gas/.test(app) && /receivedAmount\(alertBookRef\.current, `\$\{chain\.id\}:\$\{asset\}`, shown, now, Date\.now\(\)\)/.test(app) && /chain\.mainnet \? '' : ' \(practice\)'/.test(app))
   {
@@ -695,6 +921,12 @@ console.log('--- D. EVM: errors, history, display, alerts ---')
     expectCredit(book, K, 10_000_000n, t0)
     check('D5e a credit nobody saw arrive expires: a payment after the window alerts in full',
       receivedAmount(book, K, 0n, 10_000_000n, t0 + OWN_CREDIT_MS + 1) === 10_000_000n)
+    book = newAlertBook()
+    expectCredit(book, K, 10_000_000n, t0)
+    const putBack = receivedAmount(book, K, 0n, 10_000_000n, t0 - 3_600_000)
+    expectCredit(book, K, 1_000_000n, t0 - 3_600_000)
+    check('D5e2 ...and with the device\'s clock put back an hour since it was said it is over too, and adds nothing to a new one: payments of that coin were silent until the clock had caught up (review 2026-12-24)',
+      putBack === 10_000_000n && receivedAmount(book, K, 10_000_000n, 20_000_000n, t0 - 3_600_000 + 5_000) === 10_000_000n - 1_050_000n, String(putBack))
     check('D5f a swap, a SOL stake withdrawal and a TRON claim / withdrawal / unstake each say what they may credit BEFORE they broadcast',
       /onOwnCredit\(prepared\.direction === 'sol-to-usdc' \? chain\.usdc\.symbol : 'SOL', prepared\.outAmount\)\n    broadcastSwap\(/.test(read('components/SolSwapModal.tsx')) &&
         /if \(prepared\.kind === 'withdraw'\) onOwnCredit\('SOL', prepared\.amount\)\n    broadcastStakeAction\(/.test(read('components/SolStakeModal.tsx')) &&
@@ -752,6 +984,13 @@ console.log('--- D. EVM: errors, history, display, alerts ---')
   check('D6 the BNB card names BNB, rows have unique keys, and a refresh the user asked for shows its error even when a poll superseded it (BL23)',
     /chain\.gasPrimary === true \? chain\.gas\.symbol : chain\.token\.symbol/.test(card) && /\$\{t\.direction\}-\$\{i\}/.test(card) && (app.match(/const manualFailed = manualWaitingRef\.current\[chain\.id\] === true/g) ?? []).length === 3)
   check('D7 the EVM send form shows errors through evmErrorText (BL13)', (read('components/EvmSendModal.tsx').match(/evmErrorText\(e, chain\)/g) ?? []).length === 2)
+  const evmRefresh = app.slice(app.indexOf('const refreshEvm = useCallback('), app.indexOf('const refreshSol = useCallback('))
+  // every rule for an element of that class, one under a longer selector or in a media query included
+  const boxRules = [...read('styles.css').replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter((m) => m[1].split(',').some((one) => one.trim().split(/[\s>+~]+/).at(-1).split(/(?=[.:#[])/).includes('.chain-error'))).map((m) => m[2]).join('')
+  const breaking = [...boxRules.matchAll(/(overflow-wrap|word-break|word-wrap|white-space):\s*([^;]+);/g)].map((m) => `${m[1]} ${m[2]}`).join()
+  check('D7b ...and the EVM cards show a failed refresh in the wallet\'s own words (evmBalanceErrorText), and the box an error stands in breaks a word too long for the screen',
+    /error: opts\?\.silent === true && !manualFailed \? s\[chain\.id\]\.error : lib\.evmBalanceErrorText\(e, chain\),/.test(evmRefresh) && !/errMessage\(/.test(evmRefresh) && breaking === 'overflow-wrap anywhere', breaking)
 }
 
 console.log('--- E. UTXO fee rates from any service are clamped (review 2026-10-29) ---')
@@ -861,14 +1100,48 @@ console.log('--- F. Solana stake slots someone sent SOL to (audit 2026-12-16) --
     f4?.kind === 'create' && f4.stakeAccount === slotAddr[7] && f4.amount === 1_000_000_000n, f4?.message ?? f4?.stakeAccount)
 
   slots = Array(8).fill('dust')
+  const list = () => solstake.fetchStakeAccounts(CH, key.address).then((l) => `${l.length} listed`, (e) => e.message)
   answer = 'short'
   const short = (await stakeNow())?.message ?? ''
+  const shortList = await list()
   answer = 'none'
   const none = (await stakeNow())?.message ?? ''
+  const noList = await list()
   answer = 'whole'
   check('F5 an answer with fewer than eight entries, or none, is a failed read, never "in use"',
     [short, none].every((m) => /^Couldn't read your stake accounts from the Solana network\. Your coins are safe/.test(m) && !blamesStakes(m)),
     `${short.slice(0, 60)} / ${none.slice(0, 60)}`)
+  check('F5b ...nor "nothing staked": the list of stakes fails on it too, so the card, the Stake screen and the total say it wasn\'t read (it came back empty, and passed for a wallet with no stake)',
+    [shortList, noList].every((m) => /^Couldn't read your stake accounts from the Solana network\./.test(m)), `${shortList.slice(0, 60)} / ${noList.slice(0, 60)}`)
+
+  // Second look, 2026-12-23: a server answers a read that names no commitment
+  // with the finalized state, a dozen seconds behind the confirmed one. The
+  // USDC's named none and the SOL's did, so for a check after a swap the card
+  // held both sides of it: 109 SOL and the 990 USDC they had been bought with.
+  {
+    const ofStakes = globalThis.fetch
+    const usdcAccount = (units) => {
+      const data = new Uint8Array(165)
+      new DataView(data.buffer).setBigUint64(64, units, true)
+      return { owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', lamports: 2_039_280, executable: false, rentEpoch: 0, space: 165, data: [Buffer.from(data).toString('base64'), 'base64'] }
+    }
+    const own = sol.solUsdcAta(CH, key.address)
+    globalThis.fetch = async (url, init) => {
+      const { id, method, params } = JSON.parse(init.body)
+      const swapped = params?.at(-1)?.commitment === 'confirmed'
+      const ok = (value) => json({ jsonrpc: '2.0', id, result: { context: { slot: 1 }, value } })
+      if (method === 'getBalance') return ok(swapped ? 109_000_000_000 : 10_000_000_000)
+      if (method === 'getAccountInfo') return ok(params[0] === own ? usdcAccount(swapped ? 0n : 990_000_000n) : null)
+      return ofStakes(url, init)
+    }
+    const [coin, token] = [await sol.getSolBalance(CH, key.address), await sol.getSolUsdcBalance(CH, key.address)]
+    const { base58 } = await import('@scure/base')
+    const payee = base58.encode(new Uint8Array(32).fill(7)) // made up
+    const max = await sol.prepareSolSend({ chain: CH, key, asset: 'usdc', to: payee, amount: 0n, sendMax: true }).then((p) => `${p.amount} prepared`, (e) => e.message)
+    globalThis.fetch = ofStakes
+    check('F8 the USDC is read as of the same moment as the SOL beside it, so no total counts both sides of a swap just made; and a MAX send of USDC just spent is refused here, not made and refused by the network',
+      coin === 109_000_000_000n && token === 0n && max === 'Enter a USDC amount to send.', `${coin} lamports beside ${token} USDC units; MAX: ${max}`)
+  }
 
   // Audit 2026-12-16 (r2money2-4): the list reads only the eight addresses this wallet
   // opens stakes at, so a Phantom or Solflare user's stakes for the same phrase were
@@ -897,6 +1170,23 @@ console.log('--- F. Solana stake slots someone sent SOL to (audit 2026-12-16) --
       chain: CH, address: key.address, state: solState([ownStake]), price: undefined, usdcPrice: undefined, history: undefined,
       onRefresh: noop, onReceive: noop, onSend: noop, onBuy: noop, onSwap: noop, onStake: noop, onTxClick: noop,
     })))
+    // Review 2026-12-23: with the lookup failed, the screen said "Nothing staked in Kailah
+    // yet." to someone who had staked. Never read (null) is its own state now.
+    const unreadList = (o) =>
+      text(renderToStaticMarkup(createElement(SolStakeModal, { chain: CH, solKey: key, state: { ...solState(null), ...o }, price: undefined, onClose: noop, onChanged: noop, onOwnCredit: noop })))
+    const failedList = unreadList({ lookupFailed: true })
+    const comingList = [unreadList({ historyPending: true, stakesPending: true }), unreadList({ loading: true })]
+    const activityOut = unreadList({ historyPending: true, stakesPending: false, lookupFailed: true })
+    check('F6c a stake the wallet couldn\'t read is said to be unread, never "Nothing staked": while its first lookup is under way the screen says it is checking, and after one that failed, the activity still being read or not, that it will try again',
+      [failedList, activityOut].every((t) => t.includes('Stakes made in Kailah couldn’t be read just now. The wallet will try again.')) && comingList.every((t) => t.includes('Checking for stakes made in Kailah…')) &&
+        [failedList, activityOut, ...comingList].every((t) => !t.includes('Nothing staked') && t.includes(NOTE)),
+      `${failedList.slice(300, 700)} | ${comingList[0].slice(300, 600)}`)
+    const outage = { error: 'Couldn\u2019t reach the Solana network.' }
+    const [oldEmpty, oldFilled] = [unreadList({ stakeAccounts: [], ...outage }), unreadList({ stakeAccounts: [ownStake], ...outage })]
+    check('F6d ...nor after a refresh that failed altogether, which only the card behind the screen said: a list from before it is marked, and an empty one is never "Nothing staked"',
+      oldEmpty.includes('Stakes made in Kailah couldn’t be read just now. The wallet will try again.') && !oldEmpty.includes('Nothing staked') &&
+        oldFilled.includes('0.003282 SOL') && oldFilled.includes('This list couldn’t be read again just now, so it may be out of date. The wallet will try again.'),
+      `${oldEmpty.slice(300, 700)} | ${oldFilled.slice(300, 700)}`)
     check('F6b ...and the card\'s stake row counts them as "SOL staked in Kailah"', /0\.003282 SOL staked in Kailah Manage/.test(card), card.slice(0, 300))
 
     // Audit 2026-12-16 (r2money2-5): the form picks the same validator first every time, so

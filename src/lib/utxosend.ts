@@ -12,6 +12,9 @@
 //     may have taken the bytes (review 2026-10-28);
 //   - "already in the mempool / chain" is the network saying it HAS it:
 //     that is a success;
+//   - a success names the transaction: an answer with anything but this
+//     transaction's own id (a maintenance page sent as a 200, say) is no
+//     word on whether the network has it (review 2026-12-24);
 //   - anything else (a timeout, a lost connection, a 5xx) leaves the record
 //     marked failed: if the network shows it later, the next send says so;
 //   - a Speed up that went out supersedes the transaction it replaces, whose
@@ -71,6 +74,17 @@ export function utxoBroadcastOutcome(err: unknown): UtxoBroadcastOutcome {
   if ((err as { afterNetworkError?: unknown } | null)?.afterNetworkError === true) return 'ambiguous'
   if (REJECTED.test(msg)) return 'rejected'
   return 'ambiguous'
+}
+
+/**
+ * An answer to a broadcast that doesn't hold this transaction's id. Its text
+ * is the service's and is never shown, nor read for what it might mean.
+ */
+class AnswerWithoutId extends Error {
+  constructor() {
+    super("A data service answered, but not with this transaction's id, so the wallet can't tell whether the network has it.")
+    this.name = 'AnswerWithoutId'
+  }
 }
 
 /** A broadcast that did not go out cleanly. `definite`: the network refused it, so a new send is safe. */
@@ -170,7 +184,8 @@ export async function broadcastUtxo(
     for (const p of pendingUtxo(chain.id)) if (p.txid === opts.replaces) await dropPending(p)
   }
   try {
-    await client.broadcast(built.hex)
+    const answer: unknown = await client.broadcast(built.hex)
+    if (typeof answer !== 'string' || answer.trim().toLowerCase() !== built.txid.toLowerCase()) throw new AnswerWithoutId()
     trust()
     await supersede()
     if (retry) await markPendingSent(entry)
@@ -181,7 +196,7 @@ export async function broadcastUtxo(
     return built.txid
   } catch (e) {
     const detail = e instanceof Error ? e.message : String(e)
-    const outcome = utxoBroadcastOutcome(e)
+    const outcome = e instanceof AnswerWithoutId ? 'ambiguous' : utxoBroadcastOutcome(e)
     if (outcome === 'known') {
       trust()
       await supersede()

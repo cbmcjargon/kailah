@@ -78,6 +78,11 @@ interface EsploraRecommendedFees {
   hourFee: number
 }
 
+/** Whether a service's answer about a transaction names the one asked about. */
+export function namesTx(id: unknown, txid: string): boolean {
+  return typeof id === 'string' && id.toLowerCase() === txid.toLowerCase()
+}
+
 // ---------------------------------------------------------------------------
 // Fee-rate normalization: round up, floor at 1, and clamp to an anti-tamper
 // ceiling so a compromised/MITM'd fee endpoint can't build an absurd-fee tx.
@@ -188,8 +193,11 @@ export class EsploraProvider implements ProviderApi {
       // /tx/:txid, not /tx/:txid/status: mempool.space and blockstream answer
       // the status path with 200 {"confirmed":false} for a txid that never
       // existed, which made every attempt "seen" and switched the double-pay
-      // guard off (bug audit 2026-10-27, BH1). /tx/:txid 404s instead.
-      await this.getText(`/tx/${encodeURIComponent(txid)}`)
+      // guard off (bug audit 2026-10-27, BH1). /tx/:txid 404s instead. And a
+      // 200 counts only when it holds the transaction itself: a maintenance
+      // page sent as one read as "it went through" (review 2026-12-24).
+      const tx = await this.getJson<{ txid?: unknown } | null>(`/tx/${encodeURIComponent(txid)}`)
+      if (!namesTx(tx?.txid, txid)) throw new Error(`${this.providerName}: malformed response (transaction)`)
       return true
     } catch (e) {
       if ((e as { notFound?: unknown } | null)?.notFound === true) return false
@@ -299,7 +307,8 @@ export class EsploraProvider implements ProviderApi {
     const text = await this.getText('/blocks/tip/height')
     const height = Number.parseInt(text.trim(), 10)
     if (!Number.isFinite(height)) {
-      throw new Error(`${this.providerName}: bad tip height "${text.trim().slice(0, 40)}"`)
+      // a page sent as a success: its text is never shown (check-failover C7g)
+      throw new Error(`${this.providerName}: malformed response (tip height)`)
     }
     return height
   }

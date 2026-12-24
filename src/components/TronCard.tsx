@@ -36,6 +36,8 @@ export default function TronCard({
   const { balance, usdtBalance, txs, lookupFailed, loading, error } = state
   // staked or unstaking TRX: the holder's, not spendable (bug audit 2026-10-27, BM9)
   const staked = state.staked ?? 0n
+  // never read, or read before something moved: neither says "none"
+  const usdtUnread = usdtBalance === null || state.usdtUnread === true
   const usd =
     balance !== null && price !== undefined && chain.mainnet
       ? evmToUsd(balance, chain.decimals, price)
@@ -94,7 +96,16 @@ export default function TronCard({
                 {usdtUsd !== null ? ` (${formatUsd(usdtUsd)})` : ''}
               </div>
             )}
-            {balance === 0n && (usdtBalance ?? 0n) === 0n && staked === 0n && (
+            {usdtUnread && (
+              // it is read together with the TRX above, so its lookup failed:
+              // with no word here, that read as "no USDT" (review 2026-12-23)
+              <p className="zero-state">
+                The {chain.usdt.symbol} balance couldn&rsquo;t be read just now; the wallet will try again.
+              </p>
+            )}
+            {/* only once every figure has been read (the USDT lookup can fail alone), and never
+                over a payment listed below, which can be newer than they are */}
+            {balance === 0n && usdtBalance === 0n && !usdtUnread && txs.length === 0 && staked === 0n && (
               <p className="zero-state">Nothing here yet — tap Receive to get your address.</p>
             )}
           </>
@@ -110,9 +121,10 @@ export default function TronCard({
         </div>
       )}
 
-      {lookupFailed === true && !loading && (
+      {/* never beside an error, which says as much of the whole refresh */}
+      {lookupFailed === true && error === null && !loading && (
         <p className="zero-state" role="status">
-          {/* the TRX alone: a USDT read that failed too leaves no line for it */}
+          {/* the TRX alone: the USDT is read apart, and says so above when it couldn't be */}
           Some activity couldn&rsquo;t load just now; the wallet will try again. The TRX balance above
           isn&rsquo;t affected.
         </p>

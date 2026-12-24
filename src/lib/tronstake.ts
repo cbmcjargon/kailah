@@ -27,6 +27,7 @@ import {
   assertTronEnvelope,
   decodeTronRawTx,
   hexAddrToBase58,
+  tronAccountJson,
   tronCall,
   tronOwnStake,
   type PreparedTronSend,
@@ -38,11 +39,15 @@ import {
 // Through tron.ts's tronCall, paced with every other TRON request: a local
 // fetch here skipped the pacing that keeps TronGrid's keyless limit from
 // suspending the wallet (bug audit 2026-10-27, BM22; review 2026-10-28).
-async function stakeCall<T>(chain: TronChainConfig, path: string, body: unknown): Promise<T> {
+function stakeCall<T>(chain: TronChainConfig, path: string, body: unknown): Promise<T> {
+  return reasonAlone(tronCall<T>(chain, path, body))
+}
+
+/** Node validation errors are long Java class names + reason — keep the reason. */
+async function reasonAlone<T>(asked: Promise<T>): Promise<T> {
   try {
-    return await tronCall<T>(chain, path, body)
+    return await asked
   } catch (e) {
-    // Node validation errors are long Java class names + reason — keep the reason.
     if (e instanceof Error && /^class [^:]+:/.test(e.message)) throw new Error(e.message.replace(/^class [^:]+:\s*/, ''))
     throw e
   }
@@ -88,7 +93,7 @@ export async function fetchTronStake(
   address: string,
 ): Promise<TronStakeView> {
   const [acc, reward] = await Promise.all([
-    stakeCall<GetAccountStake>(chain, '/wallet/getaccount', { address, visible: true }),
+    reasonAlone(tronAccountJson<GetAccountStake>(chain, address)),
     stakeCall<{ reward?: number }>(chain, '/wallet/getReward', { address, visible: true }).catch(
       () => ({ reward: 0 }),
     ),

@@ -126,7 +126,7 @@ export default function TxDetailModal({ chain, tx, price, onClose, onBump }: TxD
           {tx.fee !== null && (
             <div className="review-row">
               {/* an incoming payment's fee was the sender's, not yours (BL2) */}
-              <dt>{tx.direction === 'in' ? 'Network fee (paid by the sender)' : 'Network fee'}</dt>
+              <dt className="wraps">{tx.direction === 'in' ? 'Network fee (paid by the sender)' : 'Network fee'}</dt>
               <dd className="tnum">{fmt(tx.fee)}</dd>
             </div>
           )}

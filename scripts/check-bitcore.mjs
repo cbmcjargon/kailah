@@ -47,6 +47,7 @@ const { BlockcypherProvider } = await import('../src/lib/blockcypher.ts')
 const { buildProviders, createFailoverClient } = await import('../src/lib/api.ts')
 const { CHAINS } = await import('../src/lib/networks.ts')
 const { cachedRawTx, clearRawTxCache, txidOfRawHex } = await import('../src/lib/rawtxcache.ts')
+const { onVirtualClock } = await import('./virtual-clock.mjs')
 
 let failures = 0
 const check = (name, cond, detail = '') => {
@@ -76,6 +77,7 @@ BitcoreProvider.requestGapMs = 0
 // Each host gets a handler (path, init) → Response, or throws like a browser's
 // CORS-less refusal. Every request is logged.
 const log = []
+let elapsed = () => 0 // the virtual clock's, while a check runs on one (G)
 let hosts = {}
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status })
 const text = (body, status) => new Response(body, { status })
@@ -87,7 +89,7 @@ globalThis.fetch = async (url, init) => {
   for (const [prefix, handler] of Object.entries(hosts)) {
     if (u.startsWith(prefix)) {
       const path = u.slice(prefix.length)
-      log.push({ host: prefix, path, method: init?.method ?? 'GET', body: init?.body, at: Date.now() })
+      log.push({ host: prefix, path, method: init?.method ?? 'GET', body: init?.body, elapsed: elapsed() })
       return handler(path, init)
     }
   }
@@ -382,14 +384,46 @@ console.log('--- F. failover ---')
 
 console.log('--- G. one request gate per host ---')
 {
+  // on a clock that moves only when a wait ends, so a busy machine changes nothing
+  const { SochainProvider } = await import('../src/lib/sochain.ts')
+  const SO_HOST = 'https://sochain.com/api/v3'
+  const so = new SochainProvider(DOGE.providers.find((p) => p.kind === 'sochain'), DOGE)
+  const SO_GAP = SochainProvider.requestGapMs
   BitcoreProvider.requestGapMs = DEFAULT_GAP
-  reset({ [BC_DOGE]: () => json({ height: 5 }), [BC_LTC]: () => json({ height: 6 }) })
+  reset({ [BC_DOGE]: () => json({ height: 5 }), [BC_LTC]: () => json({ height: 6 }), [SO_HOST]: () => json({ status: 'fail' }, 404) })
   const d = doge()
   const l = ltc()
-  await Promise.all([d.getTipHeight(), l.getTipHeight(), d.getTipHeight(), l.getTipHeight()])
-  const gaps = log.slice(1).map((r, k) => r.at - log[k].at)
+  const together = async (...asks) => {
+    const from = log.length
+    await Promise.allSettled(asks.map((ask) => ask()))
+    return log.slice(from).map((r) => r.elapsed)
+  }
+  const apart = (at) => at.slice(1).map((t, k) => t - at[k])
+  const g = await onVirtualClock(async (clock) => {
+    elapsed = clock.elapsed
+    const four = await together(() => d.getTipHeight(), () => l.getTipHeight(), () => d.getTipHeight(), () => l.getTipHeight())
+    const raw = await together(() => so.getRawTxHex(tx(1)), () => so.getRawTxHex(tx(2)))
+    clock.put(-30 * 60_000) // the device's clock is put back half an hour
+    const t0 = clock.elapsed()
+    const bitcore = await together(() => d.getTipHeight(), () => l.getTipHeight())
+    const t1 = clock.elapsed()
+    const sochain = await together(() => so.getRawTxHex(tx(3)), () => so.getRawTxHex(tx(4)))
+    return { four, raw, bitcore: bitcore.map((t) => t - t0), sochain: sochain.map((t) => t - t1) }
+  })
+  elapsed = () => 0
   check('G1 concurrent Dogecoin and Litecoin requests to Bitcore queue 330 ms apart: under bitcore-node\'s 200 a minute (it was 250 ms, 240 a minute; bug audit 2026-10-27, BM6)',
-    DEFAULT_GAP >= 330 && log.length === 4 && gaps.every((g) => g >= DEFAULT_GAP - 10), `${DEFAULT_GAP} ms default; ` + gaps.join(', ') + ' ms')
+    DEFAULT_GAP >= 330 && apart(g.four).join(' ') === [DEFAULT_GAP, DEFAULT_GAP, DEFAULT_GAP].join(' ') && apart(g.raw).join(' ') === String(SO_GAP), `${apart(g.four).join(', ')} ms; SoChain's ${apart(g.raw).join(', ')} ms`)
+  check('G2 with the device\'s clock put back half an hour while the wallet is open, no request to Bitcore or SoChain waits longer than the gap: every one waited half an hour more (2.9.3)',
+    g.bitcore.join(' ') === `${DEFAULT_GAP} ${2 * DEFAULT_GAP}` && g.sochain.join(' ') === `${SO_GAP} ${2 * SO_GAP}`, `Bitcore after ${g.bitcore.join(', ')} ms, SoChain after ${g.sochain.join(', ')} ms`)
+  const idle = await onVirtualClock(async (clock) => {
+    elapsed = clock.elapsed
+    await together(() => d.getTipHeight(), () => so.getRawTxHex(tx(5)))
+    await new Promise((r) => setTimeout(r, 5_000))
+    const t0 = clock.elapsed()
+    return (await together(() => d.getTipHeight(), () => so.getRawTxHex(tx(6)))).map((t) => t - t0)
+  })
+  elapsed = () => 0
+  check('G3 ...and one to a service nobody has asked for five seconds goes at once', idle.join(' ') === '0 0', `after ${idle.join(' and ')} ms`)
   BitcoreProvider.requestGapMs = 0
 }
 

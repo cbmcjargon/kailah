@@ -11,7 +11,13 @@
 //   B. with two providers that both refuse, the request still finishes, and a
 //      healthy backup takes over during a pause without waiting;
 //   C. a provider that never answered is down, as before: immediate failover,
-//      no waiting, a 60 s cooldown, the plain-words message;
+//      no waiting, a 60 s cooldown, the plain-words message, which says it
+//      can take up to an hour where a spent hour can be the reason (C7),
+//      which a deadline passed, or a device offline, is not (C7d), whatever
+//      the service asked after it answered (C7e); and never a web page a
+//      service answered with (C7g); where not one service answered it names
+//      the internet connection first, which looks the same from here (C7h,
+//      review 2026-12-24);
 //   D. timeouts get one retry (a second means the host is down); BlockCypher
 //      (no burstLimited) and HTTP errors keep their old handling;
 //   E. a concurrent scan burst rides out the limit, and no request is sent to
@@ -32,8 +38,9 @@
 //      BlockCypher serves up to 500 inputs/outputs and marks a bigger
 //      transaction partial; its broadcast has a deadline.
 //   K. practice Bitcoin has a second service that serves address lookups,
-//      and background polls back off after a failed scan, while a test
-//      network's failed check reads as a calm note (review 2026-10-28);
+//      and background polls back off after a failed scan, never for longer
+//      because the device's clock was put back (K4c), while a test network's
+//      failed check reads as a calm note (review 2026-10-28);
 //   L. a source of raw transactions alone (SoChain, 2.9.1) is asked for
 //      nothing else, only behind the providers that failed the request or
 //      are cooling down; never raced, remembered or sent a broadcast; its
@@ -54,7 +61,17 @@
 //      with what the question threw: asked before every request, after a
 //      pause or a failure too, and, inside the providers, before each further
 //      page and each funding transaction. It marks no provider down.
+//   O. the device's clock put back while the wallet is open (2.9.3): from
+//      then on no pause lasts longer than the longest there is (8 s), nor a
+//      cooldown longer than its minute; an answer dated ahead by more than
+//      half a minute doesn't make a dead service look alive; and no request
+//      waits in BlockCypher's queue for longer than the gap (I12; check-bitcore
+//      G2 and check-amounts B12c hold the other queues). A success never ends a
+//      pause (O5). Put right by a second or two, it changes nothing (O4c), and
+//      put forward, a lookup that runs out of time having asked nobody still
+//      ends in plain words (O6).
 import { readFileSync } from 'node:fs'
+import { onVirtualClock } from './virtual-clock.mjs'
 const { createFailoverClient } = await import('../src/lib/api.ts')
 
 let failures = 0
@@ -84,9 +101,11 @@ const STATS = { balance: { confirmed: 0n, unconfirmed: 0n }, txCount: 0 }
 /**
  * A mock provider. `stats` is the outcome of each getAddressStats call in
  * order (the last repeats) or a function of the call number. Outcomes: 'ok';
- * 'rl' (a visible 429); 'net' (TypeError, which is how a browser reports a
+ * 'rl' (a visible 429; 'rl-words', one with a reason of the limiter's own);
+ * 'net' (TypeError, which is how a browser reports a
  * CORS-less 429 or a dead host); 'timeout' (AbortSignal.timeout's
- * DOMException); 'http' (the server answered with another error).
+ * DOMException); 'http' (the server answered with another error; 'late-words',
+ * one whose own words say timeout, as a gateway's 504 does).
  */
 function provider(name, log, { tip = 'ok', stats = ['ok'], burstLimited = true, backupOnly = false, budgetLimited = false, hourlyAllowance, logTip = false, push = 'ok', tipDelay = 0 } = {}) {
   let n = 0
@@ -95,8 +114,11 @@ function provider(name, log, { tip = 'ok', stats = ['ok'], burstLimited = true, 
     log.times?.push({ name, outcome, at: realNow() })
     if (outcome === 'ok') return { ...STATS, from: name }
     if (outcome === 'rl') throw Object.assign(new Error(`${name}: rate limited (HTTP 429)`), { rateLimited: true })
+    // Bitcore hands on the reason its limiter gives, which can read like a lost connection
+    if (outcome === 'rl-words') throw Object.assign(new Error(`${name}: request timed out, too many requests`), { rateLimited: true })
     if (outcome === 'net') throw new TypeError('Load failed')
     if (outcome === 'timeout') throw new DOMException('signal timed out', 'TimeoutError')
+    if (outcome === 'late-words') throw new Error(`${name}: HTTP 504: upstream request timeout`)
     throw new Error(`${name}: HTTP 503`)
   }
   return {
@@ -125,6 +147,7 @@ function provider(name, log, { tip = 'ok', stats = ['ok'], burstLimited = true, 
   }
 }
 const client = (providers) => createFailoverClient(providers, undefined, TUNING)
+const HALF_HOUR = 30 * 60_000
 const first = (log, from) => log.slice(from)[0]?.split(':')[0]
 // How long a call took, and the waits it asked for (the start-up probe's own
 // deadlines, 3.5 s each, aside: nothing waits those out, as C2 checks).
@@ -147,6 +170,30 @@ const timed = async (fn) => {
   }
 }
 const longest = (waits) => Math.max(0, ...waits)
+/** The deadline of each request `go` sends, in ms ('none' for one without); no answer comes. */
+const deadlinesOf = async (go) => {
+  const [realFetch, realTimeout] = [globalThis.fetch, AbortSignal.timeout]
+  const msOf = new Map()
+  const seen = []
+  AbortSignal.timeout = (ms) => {
+    const signal = realTimeout.call(AbortSignal, ms)
+    msOf.set(signal, ms)
+    return signal
+  }
+  globalThis.fetch = async (_, init) => {
+    seen.push(msOf.get(init?.signal) ?? 'none')
+    throw new TypeError('Failed to fetch')
+  }
+  try {
+    await go()
+  } catch {
+    // what it gives is not the question
+  } finally {
+    AbortSignal.timeout = realTimeout
+    globalThis.fetch = realFetch
+  }
+  return seen.join(' ')
+}
 // Each timing check gets its own client: trying a cooling provider as the
 // last resort (and seeing it fail again) rightly restarts its cooldown.
 async function firstTriedAfter(build, setup, waitMs) {
@@ -179,6 +226,19 @@ for (const [label, refusal] of [['a visible 429', 'rl'], ["the browser's bare ne
     ms >= 19 && longest(waits) <= 20 && log.length === 6, `waited ${waits.join(', ')} ms`)
 }
 
+{
+  const at = await onVirtualClock(async (clock) => {
+    const log = []
+    const sentAt = []
+    log.times = { push: () => sentAt.push(clock.elapsed()) }
+    const c = createFailoverClient([provider('P1', log, { stats: ['ok', 'rl', 'rl', 'rl', 'rl', 'ok'] })])
+    await c.getAddressStats('a')
+    await c.getAddressStats('a').catch(() => null)
+    return sentAt
+  })
+  check('A2 the app\'s own pauses for a rate limit: 1.5 s, 4 s, 8 s, and 8 s for each one after', at.join(' ') === '0 0 1500 5500 13500 21500', `sent at ${at.join(', ')} ms`)
+}
+
 console.log('--- B. two providers, both under pressure ---')
 {
   const log = []
@@ -195,6 +255,18 @@ console.log('--- B. two providers, both under pressure ---')
   const { waits, value } = await timed(() => c.getAddressStats('a'))
   check('B2 a healthy backup takes over during the pause, without waiting', value?.from === 'P2' && waits.length === 0, `${value?.from}, waited ${waits.length} times`)
 }
+{
+  const both = await onVirtualClock(async (clock) => {
+    const log = []
+    const c = createFailoverClient([provider('P1', log, { stats: ['rl', 'ok'] }), provider('P2', log, { stats: ['ok', 'rl', 'ok'] })])
+    await c.getAddressStats('a') // P1 refuses, and is paused for 1.5 s; P2 serves
+    await new Promise((r) => setTimeout(r, 1_000))
+    const [from, t0] = [log.length, clock.elapsed()]
+    await c.getAddressStats('a') // P2 refuses too
+    return `${log.slice(from).join(' ')} after ${clock.elapsed() - t0} ms`
+  })
+  check('B3 with both paused, the lookup goes on when the first of the two pauses ends', both === 'P2:rl P1:ok after 500 ms', both)
+}
 
 console.log('--- C. a provider that never answered: down, as before ---')
 {
@@ -207,10 +279,142 @@ console.log('--- C. a provider that never answered: down, as before ---')
   const build = (l) => client([provider('P1', l, { tip: 'net', stats: ['net'] }), provider('P2', l, { tip: 'net', stats: ['http'] })])
   const setup = (cl) => rejects(() => cl.getAddressStats('a'))
   check('C4 30 s later P1 is still down (60 s cooldown): P2 first', (await firstTriedAfter(build, setup, 30_000)) === 'P2')
+  check('C4b ...and 58 s later: the whole of its minute', (await firstTriedAfter(build, setup, 58_000)) === 'P2')
   check('C5 61 s later P1 is tried first again', (await firstTriedAfter(build, setup, 61_000)) === 'P1')
   const dead = client([provider('P1', [], { tip: 'net', stats: ['net'] })])
   const de = await rejects(() => dead.getAddressStats('a'))
   check('C6 all-network failure keeps the plain-words message', /Couldn't reach the network data service/.test(de?.message ?? ''), de?.message?.slice(0, 60))
+}
+
+{
+  // What a card says when nothing answered, by which services were asked. A
+  // browser can't read BlockCypher's 429 (no CORS headers): it looks like silence.
+  const said = async (...providers) => (await rejects(() => client(providers).getAddressStats('a')))?.message ?? ''
+  const silent = { tip: 'net', stats: ['net'] }
+  const budget = { burstLimited: false, budgetLimited: true }
+  const HOUR = "Couldn't reach the network data service — it may be busy or at its hourly limit. Your coins are safe; try again in a few minutes. It can take up to an hour."
+  const MINUTES = "Couldn't reach the network data service — it may be busy or rate-limited. Your coins are safe; try again in a few minutes."
+  // the same two where not one service answered: a device with no internet
+  // behind its Wi-Fi sees just that, so the connection comes first
+  const NOBODY = "Couldn't reach the network data service. Check your internet connection and try again. If the connection works, the service may be busy: try again in a few minutes. Your coins are safe."
+  const NOBODY_HOUR = "Couldn't reach the network data service. Check your internet connection and try again. If the connection works, the service may be busy or at its hourly limit, which can take up to an hour to clear. Your coins are safe."
+  const spent = [
+    [await said(provider('BC', [], { ...silent, ...budget }), provider('P2', [], silent)), NOBODY_HOUR],
+    [await said(provider('BC', [], { ...budget, stats: ['rl'] }), provider('P2', [], silent)), HOUR],
+    [await said(provider('P1', [], silent), provider('BK', [], { ...silent, ...budget, backupOnly: true })), NOBODY_HOUR],
+  ]
+  check('C7 where a service with an hourly budget gave no answer, or said its hour is spent, the message says it can take up to an hour, as the send form does ("a few minutes" was all it said, and Dogecoin\'s hour can take the hour)',
+    spent.every(([m, want]) => m === want), (spent.find(([m, want]) => m !== want) ?? [HOUR.slice(0, 80)])[0])
+  const others = [
+    [await said(provider('P1', [], silent), provider('P2', [], silent)), NOBODY],
+    [await said(provider('BC', [], { ...budget, stats: ['http'] }), provider('P2', [], silent)), MINUTES],
+    // a 429 the wallet can read is an answer, whatever its words: the connection works
+    [await said(provider('P1', [], silent), provider('P2', [], { burstLimited: false, stats: ['rl-words'] })), MINUTES],
+    // and so is a gateway's 504, though its words say "timeout": "check your internet connection" was wrong (review 2026-12-24)
+    [await said(provider('P1', [], silent), provider('P2', [], { stats: ['late-words'] })), MINUTES],
+  ]
+  check('C7b ...and "a few minutes" alone where none did: no service with such a budget was asked, or it answered with an error of its own',
+    others.every(([m, want]) => m === want), (others.find(([m, want]) => m !== want) ?? [''])[0])
+  {
+    // a spent hour is refused at once: not a deadline passed, nor the failure of every request a device makes while it is offline
+    const both = () => [provider('BC', [], { ...silent, ...budget }), provider('P2', [], silent)]
+    const own = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const device = (onLine) => Object.defineProperty(globalThis, 'navigator', { value: { onLine }, configurable: true })
+    device(false)
+    const offline = await said(...both())
+    device(true)
+    const online = await said(...both())
+    if (own === undefined) delete globalThis.navigator
+    else Object.defineProperty(globalThis, 'navigator', own)
+    const hung = await said(provider('BC', [], { ...budget, tip: 'net', stats: ['timeout'] }), provider('P2', [], silent))
+    check('C7d ...nor where the hour can\'t be the reason: the device is offline, or the service hung past its deadline (offline, the Litecoin and Dogecoin cards said "at its hourly limit")',
+      offline === NOBODY && hung === NOBODY && online === NOBODY_HOUR, JSON.stringify({ offline, hung, online }))
+  }
+  // BlockCypher refused, and then Bitcore answered with an error page
+  const order = []
+  const overtaken = await said(provider('BC', order, { ...budget, stats: ['net'] }), provider('P2', order, { stats: ['http'] }))
+  check('C7e ...and where the service asked after it answered with an error of its own: the Dogecoin card showed that answer, "All providers failed for getTipHeight: bitcore: <html>…", and no word of the hour',
+    overtaken === HOUR && order.join(' ') === 'BC:net P2:http', `${order.join(' ')}: ${overtaken}`)
+  // A web page is no answer either: it is what stands before a service saying it is down (second look, 2026-12-23)
+  {
+    const { buildProviders } = await import('../src/lib/api.ts')
+    const { CHAINS } = await import('../src/lib/networks.ts')
+    const realFetch = globalThis.fetch
+    const PAGE = '<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center></body></html>'
+    const shown = {}
+    // what each service does, by its host: hangs past its deadline, or answers
+    // with that page, or with words of its own; `ok` as a success, which no
+    // browser can read as JSON (and Safari's words for that don't quote the page)
+    const cards = {
+      dogecoin: ['doge', (host) => (/blockcypher/.test(host) ? 'hang' : PAGE)],
+      litecoin: ['ltc', () => PAGE],
+      doctype: ['ltc', () => '<!doctype html><title>Down for maintenance</title><p>Back soon.'],
+      practice: ['btc-testnet', () => PAGE],
+      // a page needn't open with <html> (review 2026-12-24)
+      fragment: ['ltc', () => '<h1>Service Unavailable</h1>\n<p>Try again later.'],
+      commented: ['btc-testnet', () => '<!-- edge 12 --><p>Service Unavailable'],
+      words: ['ltc', () => 'Service is being upgraded'],
+      esploraOk: ['ltc', () => 'Down for maintenance', 200],
+      bitcoreOk: ['doge', (host) => (/blockcypher/.test(host) ? 'hang' : PAGE), 200],
+      // the tip's height is a bare number, no JSON: read by a restored wallet's first scan
+      tipOk: ['btc-testnet', () => 'Down for maintenance', 200, 'getTipHeight'],
+      tipPage: ['btc-testnet', () => `<!-- served by the load balancer in front of it -->\n${PAGE}`, 200, 'getTipHeight'],
+    }
+    for (const [name, [id, does, status = 502, ask = status === 200 ? 'getAddressStats' : 'getTipHeight']] of Object.entries(cards)) {
+      globalThis.fetch = async (url) => {
+        const what = does(new URL(url).host)
+        if (what === 'hang') throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+        return new Response(what, { status, headers: { 'content-type': 'text/html' } })
+      }
+      const chain = CHAINS[id]
+      const from = await onVirtualClock(() => rejects(() => {
+        const client = createFailoverClient(buildProviders(chain))
+        return ask === 'getTipHeight' ? client.getTipHeight() : client.getAddressStats('made-up')
+      }))
+      shown[name] = from?.message ?? 'answered?'
+    }
+    globalThis.fetch = realFetch
+    check('C7g ...nor does a card ever show a service\'s error page, whatever became of the one asked before it: with BlockCypher hanging, the Dogecoin card still showed Bitcore\'s, "bitcore: <html>…"; a service\'s own words stand as before',
+      ['dogecoin', 'litecoin', 'doctype', 'practice', 'fragment', 'commented', 'esploraOk', 'bitcoreOk', 'tipOk', 'tipPage'].every((n) => shown[n] === MINUTES) && /^All providers failed for getTipHeight: \w[^<]*Service is being upgraded$/.test(shown.words), JSON.stringify(shown).slice(0, 700))
+  }
+  // Practice Bitcoin's backup has a budget for the hour too, and its silence just after an answer is waited out as a rate limit first.
+  const waitedOut = await onVirtualClock(async () => {
+    const c = createFailoverClient([provider('P1', [], silent), provider('BS', [], { backupOnly: true, budgetLimited: true, burstLimited: true, stats: ['ok', 'net'] })])
+    await c.getAddressStats('a')
+    return (await rejects(() => c.getAddressStats('a')))?.message ?? ''
+  })
+  check('C7f ...and where that service, blockstream.info, had just answered, so that its silence was waited out as a rate limit first', waitedOut === NOBODY_HOUR, waitedOut)
+  // the wallet's own Dogecoin services, none of them answering
+  const { buildProviders } = await import('../src/lib/api.ts')
+  const { CHAINS } = await import('../src/lib/networks.ts')
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new TypeError('Failed to fetch') }
+  const noInternet = async (id) => (await onVirtualClock(() => rejects(() => createFailoverClient(buildProviders(CHAINS[id])).getAddressStats('DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC'))))?.message ?? 'answered?'
+  // Wi-Fi on and nothing behind it: the browser calls that online, and every request fails at once, as a spent hour's does
+  const byChain = {}
+  for (const id of ['btc', 'btc-testnet', 'doge', 'ltc']) byChain[id] = await noInternet(id)
+  globalThis.fetch = realFetch
+  const doge = { message: byChain.doge }
+  check('C7h with the device connected to nothing, Bitcoin\'s, Dogecoin\'s and Litecoin\'s cards name the internet connection first, and a spent hour only after it: they blamed the hour alone, and said to wait up to an hour (new in 2.9.3; review 2026-12-24)',
+    Object.values(byChain).every((m) => /^Couldn't reach the network data service\. Check your internet connection and try again\. If the connection works, the service may be busy/.test(m) && / Your coins are safe\.$/.test(m)), JSON.stringify(byChain))
+  check('C7c the Dogecoin card says so: its first service is BlockCypher, and a scan passes on, word for word, a message that says the coins are safe',
+    doge?.message === NOBODY_HOUR && CHAINS.doge.providers[0].kind === 'blockcypher' && /if \(r\.err instanceof Error && \/coins are safe\/i\.test\(r\.err\.message\)\) \{\n\s+throw r\.err\n/.test(readFileSync('src/lib/scanner.ts', 'utf8')), doge?.message)
+}
+
+{
+  // a service that answered `age` ms ago, and now gives no answer
+  const silentAfter = (age) => onVirtualClock(async (clock) => {
+    const log = []
+    const c = client([provider('P1', log, { stats: ['ok', 'net'] }), provider('BK', log, { backupOnly: true })])
+    await c.getAddressStats('a')
+    await new Promise((r) => setTimeout(r, age))
+    const from = clock.elapsed()
+    const value = await c.getAddressStats('a').catch(() => null)
+    return { log: log.join(' '), took: clock.elapsed() - from, from: value?.from ?? null }
+  })
+  const [old, recent] = [await silentAfter(30_000), await silentAfter(29_000)]
+  check('C8 a service whose last answer is half a minute old and that now gives none is down: its backup is asked at once; one that answered since is waited for',
+    old.log === 'P1:ok P1:net BK:ok' && old.took === 0 && recent.took > 0 && !/^P1:ok P1:net BK/.test(recent.log), `${JSON.stringify(old)} ${JSON.stringify(recent)}`)
 }
 
 console.log('--- D. timeouts, BlockCypher, HTTP errors ---')
@@ -269,35 +473,15 @@ console.log('--- E. a concurrent scan burst ---')
 {
   // The same burst on a clock that moves only when a wait the client asked for
   // ends, so nothing a busy machine does shows in it.
-  const log = []
-  const sentAt = []
-  let t = 1_760_000_000_000
-  const from = t
-  const waiting = []
-  log.times = { push: () => sentAt.push(t - from) }
-  const clock = Date.now
-  const timer = globalThis.setTimeout
-  Date.now = () => t
-  globalThis.setTimeout = (run, ms = 0) => (waiting.push({ at: t + ms, run }), 0)
-  try {
+  const sentAt = await onVirtualClock(async (clock) => {
+    const log = []
+    const at = []
+    log.times = { push: () => at.push(clock.elapsed()) }
     const c = client([provider('P1', log, { stats: (n) => (n >= 1 && n <= 6 ? 'rl' : 'ok') })])
     await c.getAddressStats('a')
-    let left = 4
-    const all = Promise.allSettled(Array.from({ length: 4 }, () => c.getAddressStats('a').finally(() => left--)))
-    for (let turn = 0; left > 0 && turn < 1_000; turn++) {
-      await new Promise((r) => setImmediate(r)) // whatever waits for no timer runs
-      waiting.sort((a, b) => a.at - b.at)
-      const next = waiting.shift()
-      if (next !== undefined) {
-        t = Math.max(t, next.at)
-        next.run()
-      }
-    }
-    await all
-  } finally {
-    globalThis.setTimeout = timer
-    Date.now = clock
-  }
+    await Promise.allSettled(Array.from({ length: 4 }, () => c.getAddressStats('a')))
+    return at
+  })
   check('E2 no request is sent while the provider is paused: the burst at 0 ms, then one lookup tries again after 20 ms, one 40 ms later, and 80 ms after that all four go on',
     sentAt.join(' ') === '0 0 0 0 0 20 60 140 140 140 140', `sent at ${sentAt.join(', ')} ms`)
 }
@@ -324,6 +508,14 @@ console.log('--- F. a provider that never stops refusing ---')
   await slow.getAddressStats('a')
   const { ms } = await timed(() => slow.getAddressStats('a'))
   check('F4 it never waits past the request\'s wait limit', ms < 500, `${ms} ms`)
+  const app = await onVirtualClock(async (clock) => {
+    const log2 = []
+    const c2 = createFailoverClient([provider('P1', log2, { stats: ['rl'] })])
+    const e = await rejects(() => c2.getAddressStats('a'))
+    return { took: clock.elapsed(), tries: log2.length, message: e?.message ?? null }
+  })
+  check('F5 in the app a lookup gives up as soon as the next pause would end past its 30 s, not after waiting it out: six tries, 29.5 s',
+    app.tries === 6 && app.took === 29_500 && /busy or rate-limited/.test(app.message ?? ''), `${app.tries} tries, ${app.took} ms`)
 }
 
 console.log('--- G. the esplora client reports what it saw ---')
@@ -347,6 +539,56 @@ console.log('--- G. the esplora client reports what it saw ---')
   globalThis.fetch = respond(200, '157564')
   check('G5 a normal answer still parses', (await ep.getTipHeight()) === 157564)
   check('G6 esplora providers are burst-limited; the client relies on it', ep.burstLimited === true)
+
+  // a made-up host: `n` transactions, `first` on the first page and 25 on each after
+  const HOST = 'https://esplora.invalid/api'
+  const sent = []
+  const hosted = (answer) => async (url) => {
+    const path = String(url).slice(HOST.length)
+    sent.push(path)
+    return answer(path)
+  }
+  const history = (n, first) => hosted((path) => {
+    const after = /^\/address\/[^/]+\/txs(?:\/chain\/([0-9a-f]{64}))?$/.exec(path)[1]
+    const from = after === undefined ? 0 : Number.parseInt(after, 16) + 1
+    const rows = Array.from({ length: Math.max(0, Math.min(after === undefined ? first : 25, n - from)) }, (_, k) => ({
+      txid: (from + k).toString(16).padStart(64, '0'), vin: [], vout: [], fee: 1, status: { confirmed: true, block_height: 10_000 - from - k, block_time: 1_760_000_000 },
+    }))
+    return new Response(JSON.stringify(rows))
+  })
+  const mem = new EsploraProvider({ name: 'M', kind: 'esplora', base: HOST, pageSize: 50 }, {})
+  const read = async (n) => {
+    sent.length = 0
+    globalThis.fetch = history(n, 50)
+    return (await mem.getAddressTxs('a')).length
+  }
+  const rows = await read(130)
+  check('G7 a mempool-style host\'s history is read past its second page: 50 rows, then 25 at a time', rows === 130 && sent.length === 5, `${rows} of 130 rows, ${sent.length} requests`)
+  const many = await read(900)
+  check('G8 ...five pages at most, and no fewer', sent.length === 5 && many === 150, `${sent.length} requests, ${many} rows`)
+  sent.length = 0
+  const deadlines = []
+  const realTimeout = AbortSignal.timeout
+  AbortSignal.timeout = (ms) => (deadlines.push(ms), realTimeout.call(AbortSignal, ms))
+  globalThis.fetch = hosted((path) => (path === '/fee-estimates' ? new Response(JSON.stringify({ 1: 3, 3: 2, 6: 1 })) : new Response('not found', { status: 404 })))
+  const es = new EsploraProvider({ name: 'E', kind: 'esplora', base: HOST, pageSize: 25 }, {})
+  try {
+    await es.getFeeOptions()
+    await es.getFeeOptions()
+  } finally {
+    AbortSignal.timeout = realTimeout
+  }
+  check('G9 the fee page a host has is looked for once: the second estimate asks for that one alone', sent.join(' ') === '/v1/fees/recommended /fee-estimates /fee-estimates', sent.join(' '))
+  check('G10 every one of those requests has a deadline of ten seconds', deadlines.length === 3 && deadlines.every((ms) => ms === 10_000), deadlines.join(', '))
+  const limits = { stats: await deadlinesOf(() => es.getAddressStats('a')), coins: await deadlinesOf(() => es.getAddressUtxos('a')), history: await deadlinesOf(() => es.getAddressTxs('a')), broadcast: await deadlinesOf(() => es.broadcast('00')) }
+  check('G11 ...and so has every other read, and a broadcast one of twenty: without it a scan, or a Confirm, hangs for as long as the browser lets it',
+    JSON.stringify(limits) === JSON.stringify({ stats: '10000', coins: '10000', history: '10000', broadcast: '20000' }), JSON.stringify(limits))
+  globalThis.fetch = async () => new Response(JSON.stringify([
+    { txid: 'ab'.repeat(32), vout: 0, value: 5, status: { confirmed: false } },
+    { txid: 'cd'.repeat(32), vout: 0, value: 6, status: { confirmed: true, block_height: 9 } },
+  ]))
+  const coins = (await es.getAddressUtxos('a')).map((u) => `${u.txid.slice(0, 2)} ${u.value} ${u.confirmed}`).join(', ')
+  check('G12 a coin still unconfirmed is marked so: a swap and Speed up spend confirmed coins alone', coins === 'ab 5 false, cd 6 true', coins)
   globalThis.fetch = realFetch
 }
 
@@ -424,6 +666,15 @@ console.log('--- H. a backup-only provider ---')
     const e = await rejects(() => c.getAddressStats('a'))
     check('H12 both down: the plain-words message, no guess', /Couldn't reach the network data service/.test(e?.message ?? ''), e?.message?.slice(0, 60))
   }
+  {
+    const log = []
+    const c = client([provider('P1', log, { tip: 'net', stats: ['net', 'ok'] }), provider('BK', log, { backupOnly: true, budgetLimited: true, stats: ['ok', 'http', 'ok'] })])
+    await c.getAddressStats('a') // P1 is down, the backup serves
+    await c.getAddressStats('a') // the backup errs; P1, asked as the last resort, answers
+    const m = log.length
+    await c.getAddressStats('a')
+    check('H13 a host that answers again within its minute is up: the next lookup goes to it, not to its backup', log.slice(m).join(' ') === 'P1:ok' && c.onBackup() === false, log.join(' '))
+  }
   delete globalThis.localStorage
 }
 
@@ -478,10 +729,45 @@ console.log('--- I. BlockCypher as the Litecoin backup ---')
   const utxos = await ltcBc.getAddressUtxos(A)
   check('I10 Litecoin (segwit) UTXOs cost one request: no raw-hex fetches', calls.length === 1 && utxos.length === 1 && utxos[0].rawTxHex === undefined, `${calls.length} request(s)`)
 
-  calls.length = 0
-  await Promise.all([ltcBc.getTipHeight(), dogeBc.getTipHeight(), ltcBc.getTipHeight(), dogeBc.getTipHeight()])
-  const gaps = calls.slice(1).map((c, k) => c.at - calls[k].at)
-  check('I11 concurrent Litecoin and Dogecoin requests queue behind one gate, 500 ms apart', calls.length === 4 && gaps.every((g) => g >= 480), gaps.join(', ') + ' ms')
+  const historyTakes = async (hasMore) => {
+    replies.set(`/addrs/${A}/full`, { txs: [{ hash: 'ab'.repeat(32), block_height: 90, inputs: [], outputs: [] }], hasMore })
+    calls.length = 0
+    await ltcBc.getAddressTxs(A)
+    return calls.length
+  }
+  const [ended, goesOn] = [await historyTakes(false), await historyTakes(true)]
+  check('I13 a history with nothing more to it takes one request, and one with more a second', ended === 1 && goesOn === 2, `${ended} and ${goesOn}`)
+  replies.set(`/addrs/${A}?unspentOnly`, { txrefs: [{ tx_hash: 'bb'.repeat(32), tx_output_n: 0, value: 5000 }], unconfirmed_txrefs: [{ tx_hash: 'cc'.repeat(32), tx_output_n: 1, value: 700 }] })
+  const both = (await ltcBc.getAddressUtxos(A)).map((u) => `${u.txid.slice(0, 2)} ${u.value} ${u.confirmed}`)
+  check('I14 coins still unconfirmed are listed, and marked so', both.join(', ') === 'bb 5000 true, cc 700 false', both.join(', '))
+
+  const queued = await onVirtualClock(async (clock) => {
+    const at = []
+    const answers = globalThis.fetch
+    globalThis.fetch = (url) => (at.push(clock.elapsed()), answers(url))
+    await Promise.all([ltcBc.getTipHeight(), dogeBc.getTipHeight(), ltcBc.getTipHeight(), dogeBc.getTipHeight()])
+    const together = at.slice(1).map((t, k) => t - at[k])
+    // the device's clock is put back half an hour, and two more requests go out
+    const from = at.at(-1)
+    clock.put(-HALF_HOUR)
+    await Promise.all([dogeBc.getTipHeight(), ltcBc.getTipHeight()])
+    return { together, after: at.slice(4).map((t) => t - from) }
+  })
+  check('I11 concurrent Litecoin and Dogecoin requests queue behind one gate, 500 ms apart', queued.together.join(' ') === '500 500 500', queued.together.join(', ') + ' ms')
+  check('I12 with the device\'s clock put back half an hour, the next request still waits 500 ms, not half an hour: a Dogecoin payment left 1,795 s after its Confirm (2.9.3)',
+    queued.after.join(' ') === '500 1000', queued.after.join(', ') + ' ms after the last one before the change')
+  const idle = await onVirtualClock(async (clock) => {
+    const answers = globalThis.fetch
+    await dogeBc.getTipHeight()
+    await new Promise((r) => setTimeout(r, 5_000))
+    const from = clock.elapsed()
+    let at = null
+    globalThis.fetch = (url) => ((at = clock.elapsed() - from), answers(url))
+    await dogeBc.getTipHeight()
+    globalThis.fetch = answers
+    return at
+  })
+  check('I12b ...and one to a BlockCypher nobody has asked for five seconds goes at once', idle === 0, `after ${idle} ms`)
   globalThis.fetch = realFetch
 }
 
@@ -514,6 +800,14 @@ console.log('--- J. after the 2026-10-27 audit: rate limits, start-up order, bac
   const c2 = client([provider('P1', log2, { tip: 'net', stats: ['net'] }), provider('P2', log2, { tipDelay: 30 })])
   await c2.getAddressStats('a')
   check('J2b a first provider that doesn\'t answer the probe is passed over', c2.activeProvider() === 'P2' && log2[0] === 'P2:ok', `${c2.activeProvider()} / ${log2.join(' ')}`)
+  const sentAt = await onVirtualClock(async (clock) => {
+    const log3 = []
+    const at = []
+    log3.times = { push: () => at.push(clock.elapsed()) }
+    await client([provider('P1', log3), provider('P2', log3, { tipDelay: 60_000 })]).getAddressStats('a')
+    return at
+  })
+  check('J2c the probe goes by the first in the configured order that answers, not by all of them: with a later one silent, the first lookup goes out at once, not after the probe\'s 3.5 s', sentAt.join(' ') === '0', `sent at ${sentAt.join(', ')} ms`)
 }
 {
   // BL7: the client says when a backup is answering, so polls slow down
@@ -553,6 +847,21 @@ console.log('--- J. after the 2026-10-27 audit: rate limits, start-up order, bac
   check('J4 a failover remembers the provider that answered (control)', (await gated(false)) === 'P2')
   store.clear()
   check('J4b ...but not when the wallet locked or was erased while the request was out (BL9)', (await gated(true)) === undefined)
+  store.clear()
+  const { getClient } = await import('../src/lib/api.ts')
+  const { CHAINS } = await import('../src/lib/networks.ts')
+  const services = CHAINS.btc.providers
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith(services[0].base)) throw new TypeError('Load failed')
+    if (String(url).endsWith('/height')) return new Response('900000')
+    const none = { funded_txo_sum: 0, spent_txo_sum: 0, tx_count: 0 }
+    return new Response(JSON.stringify({ chain_stats: none, mempool_stats: none }))
+  }
+  await getClient(CHAINS.btc).getAddressStats('a').catch(() => null)
+  globalThis.fetch = realFetch
+  const remembered = JSON.parse(store.get('kailah.provider.v1') ?? '{}').btc
+  check('J4c the wallet\'s own client does it under its chain\'s id, for the next load', remembered === services[1].name, String(remembered))
   delete globalThis.localStorage
 }
 {
@@ -582,6 +891,8 @@ console.log('--- J. after the 2026-10-27 audit: rate limits, start-up order, bac
   await bc.broadcast('00')
   check('J6 a BlockCypher broadcast has a deadline, so "Broadcasting…" can\'t hang forever (BL4)', seen[0]?.signal instanceof AbortSignal)
   globalThis.fetch = realFetch
+  const limits = await onVirtualClock(async () => ({ read: await deadlinesOf(() => bc.getAddressStats(D)), broadcast: await deadlinesOf(() => bc.broadcast('00')) }))
+  check('J6b ...of twenty seconds, and a read one of fifteen', JSON.stringify(limits) === JSON.stringify({ read: '15000', broadcast: '20000' }), JSON.stringify(limits))
 }
 
 console.log('\n--- K. practice Bitcoin: a second service, and polls that back off (review 2026-10-28) ---')
@@ -681,8 +992,14 @@ console.log('\n--- K. practice Bitcoin: a second service, and polls that back of
   const { pollMayStart, REFRESH_MAX_MS } = await import('../src/lib/pollbackoff.ts')
   check('K7 a poll leaves an EVM, Solana or TRON refresh under way alone; one that never ended stops holding it after three minutes (review 2026-10-30)',
     pollMayStart(undefined, t0) && !pollMayStart(t0, t0 + 59_000) && !pollMayStart(t0, t0 + REFRESH_MAX_MS - 1) && pollMayStart(t0, t0 + REFRESH_MAX_MS) && REFRESH_MAX_MS === 180_000)
+  check('K7b ...and with the device\'s clock put back since it started, at the next poll: one that never ended held them until the clock had caught up (review 2026-12-24)', pollMayStart(t0, t0 - 1) && pollMayStart(t0, t0 - 3_600_000))
   check('K4b no backoff → due; during the wait → not due; at its end → due',
     pollDue(undefined, t0) && !pollDue(one, t0 + 59_999) && pollDue(one, t0 + 60_000))
+  // `b` is the longest wait, just set
+  check('K4c the device\'s clock put back an hour ends the wait, it doesn\'t add the hour to it: background checks of that account stood still until the clock caught up, and the alert of a payment with them (second look, 2026-12-23)',
+    pollDue(one, t0 - 3_600_000) && pollDue(b, t0 - 3_600_000) && !pollDue(b, t0) && !pollDue(one, t0 - 1_000) &&
+      // the limit is the longest wait there is: 20 minutes back end it as well
+      pollDue(one, t0 - 1_200_000) && pollDue(b, t0 - 1_200_000))
 
   // App.tsx wiring: only background polls wait; a success clears the wait.
   const app = readFileSync('src/App.tsx', 'utf8')
@@ -800,6 +1117,32 @@ console.log('--- L. a source of raw transactions alone (2.9.1) ---')
     const c = client([withRaw('BC', log, ['net']), rawOnly('SO', log, { raw: ['rl', 'ok'] })])
     const e = await rejects(() => c.getRawTxHex('t'))
     check('L5 its 429 is final for the request: asked once, no pause and retry (its allowance is a day\'s)', e !== null && log.filter((x) => x === 'SO:raw-rl').length === 1 && !log.includes('SO:raw-ok'), log.join(' '))
+  }
+  {
+    // Dogecoin's own services: Bitcore lists the coin, BlockCypher has its funding transaction
+    const { buildProviders } = await import('../src/lib/api.ts')
+    const { BitcoreProvider } = await import('../src/lib/bitcore.ts')
+    const { CHAINS } = await import('../src/lib/networks.ts')
+    const { clearRawTxCache, txidOfRawHex } = await import('../src/lib/rawtxcache.ts')
+    const hex = `01000000${'01'}${'22'.repeat(32)}00000000${'00'}ffffffff${'01'}8813000000000000${'19'}76a914${'11'.repeat(20)}88ac00000000`
+    const id = txidOfRawHex(hex)
+    const ADDR = 'DH5yaieqoZN36fDVciNyRueRGvGLR3mr7L'
+    const seen = []
+    const realFetch = globalThis.fetch
+    clearRawTxCache()
+    globalThis.fetch = async (url) => {
+      const u = new URL(String(url))
+      seen.push(`${u.host}${u.pathname}`)
+      if (u.host === 'api.bitcore.io') return new Response(JSON.stringify(u.pathname.endsWith('/block/tip') ? { height: 900 } : [{ mintTxid: id, mintIndex: 0, mintHeight: 100, spentTxid: '', spentHeight: -2, address: ADDR, value: 5_000 }]))
+      if (u.host === 'api.blockcypher.com' && u.pathname.includes('/txs/')) return new Response(JSON.stringify({ hash: id, hex }))
+      throw new TypeError('Load failed')
+    }
+    const coins = await onVirtualClock(() => createFailoverClient(buildProviders(CHAINS.doge)).getAddressUtxos(ADDR)).catch((e) => e)
+    globalThis.fetch = realFetch
+    clearRawTxCache()
+    const tips = seen.filter((u) => u.endsWith('/block/tip') || u === 'api.blockcypher.com/v1/doge/main')
+    check('L6 the client Dogecoin\'s funding transactions come through asks nobody for a tip: two start-up requests in all, one to each data service (BlockCypher\'s hour counts them)',
+      BitcoreProvider.requestGapMs > 0 && coins?.length === 1 && coins[0].rawTxHex === hex && tips.length === 2, coins?.message ?? `${tips.length} tip requests of ${seen.length}`)
   }
 }
 
@@ -1377,6 +1720,156 @@ console.log('\n--- N. a lookup nobody waits for any more (2.9.2) ---')
     globalThis.fetch = realFetch
     BitcoreProvider.requestGapMs = gap
   }
+}
+
+console.log('--- O. the device\'s clock put back while the wallet is open (2.9.3) ---')
+{
+  // The app's own pauses (1.5, 4, then 8 s) and wait limit (30 s): no tuning.
+  const appClient = (providers) => createFailoverClient(providers)
+  /** One lookup: what it gave, what it asked, and how long it took. */
+  const lookup = async (c, log, clock) => {
+    const from = log.length
+    const t0 = clock.elapsed()
+    let value
+    const err = await rejects(async () => (value = await c.getAddressStats('a')))
+    return { asked: log.slice(from).join(' '), took: clock.elapsed() - t0, from: value?.from ?? null, error: err?.message ?? null }
+  }
+  // A service that refused for as long as one lookup lasts: 8 tries at most, the last pause 8 s.
+  const refusedAll = async (clock, change, more = 0) => {
+    const log = []
+    let refusals = Infinity
+    const c = appClient([provider('P1', log, { stats: () => (refusals-- > 0 ? 'rl' : 'ok') })])
+    const first = await lookup(c, log, clock)
+    refusals = more
+    clock.put(change)
+    return { first, next: await lookup(c, log, clock) }
+  }
+  const back = await onVirtualClock((clock) => refusedAll(clock, -HALF_HOUR))
+  check('O1 a rate-limit pause dated before the clock was put back half an hour is over: the next lookup asks at once, and is served. It failed without asking, "All providers failed for getAddressStats: undefined", until the clock caught up',
+    back.first.error !== null && back.next.from === 'P1' && back.next.asked === 'P1:ok' && back.next.took === 0, JSON.stringify(back.next))
+  const steady = await onVirtualClock((clock) => refusedAll(clock, 0))
+  check('O1b ...and with the clock left alone, the same lookup waits out what is left of the pause (8 s)',
+    steady.next.from === 'P1' && steady.next.asked === 'P1:ok' && steady.next.took === 8_000, JSON.stringify(steady.next))
+  const again = await onVirtualClock((clock) => refusedAll(clock, -HALF_HOUR, 1))
+  check('O1c ...and a service that refuses again after the change is paused again, by the clock as it now reads: nothing is sent for 8 s',
+    again.next.from === 'P1' && again.next.asked === 'P1:rl P1:ok' && again.next.took === 8_000, JSON.stringify(again.next))
+  const changes = [-1_000, -20_000, -5 * 60_000]
+  const paused = []
+  for (const change of changes) paused.push((await onVirtualClock((clock) => refusedAll(clock, change))).next)
+  check('O1d ...whether by a second, by twenty or by five minutes: whatever it is, the pause would now last longer than any can',
+    paused.every((p) => p.asked === 'P1:ok' && p.took === 0), JSON.stringify(paused))
+  const alittle = await onVirtualClock(async (clock) => {
+    const log = []
+    const at = []
+    log.times = { push: () => at.push(clock.elapsed()) }
+    const c = appClient([provider('P1', log, { stats: ['ok', 'rl', 'ok'] })])
+    await c.getAddressStats('a')
+    const refused = c.getAddressStats('a')
+    await new Promise((r) => setTimeout(r, 500))
+    clock.put(-2_000) // a correction of two seconds, 0.5 s into the first pause (1.5 s)
+    const during = c.getAddressStats('a')
+    await Promise.all([refused, during])
+    return at
+  })
+  check('O2 put back by two seconds during a pause, no lookup waits longer than the longest pause (8 s): both go on once the clock is past it, 3.5 s in',
+    alittle.join(' ') === '0 0 3500 3500', `sent at ${alittle.join(', ')} ms`)
+
+  // Practice Bitcoin's shape: one regular host, and a backup with an allowance for the hour.
+  const backed = (log, stats, tip = 'ok') => appClient([
+    provider('P1', log, { tip, stats }),
+    provider('BK', log, { backupOnly: true, budgetLimited: true, hourlyAllowance: 400 }),
+  ])
+  const cooled = (change) => onVirtualClock(async (clock) => {
+    const log = []
+    const c = backed(log, ['net', 'ok'], 'net')
+    const first = await lookup(c, log, clock)
+    clock.put(change)
+    return { first, next: await lookup(c, log, clock) }
+  })
+  const down = await cooled(-HALF_HOUR)
+  const stillDown = await cooled(0)
+  check('O3 a cooldown dated before the change is over too: the regular host is asked again, and serves, and its backup\'s allowance is left alone (on practice Bitcoin mempool.space went unasked, and three full refreshes spent the backup\'s 400)',
+    down.first.asked === 'P1:net BK:ok' && down.next.asked === 'P1:ok' && down.next.from === 'P1', JSON.stringify(down.next))
+  check('O3b ...while a host that has just failed, with the clock left alone, is still passed over for its minute',
+    stillDown.next.asked === 'BK:ok', JSON.stringify(stillDown.next))
+  const cooling = []
+  for (const change of [-1_000, -90_000, -15 * 60_000]) cooling.push((await cooled(change)).next)
+  check('O3c ...and a cooldown put past its minute by a second, by a minute and a half or by a quarter of an hour is over as well',
+    cooling.every((c) => c.asked === 'P1:ok'), JSON.stringify(cooling))
+
+  const died = (change) => onVirtualClock(async (clock) => {
+    const log = []
+    const c = backed(log, ['ok', 'net'])
+    await lookup(c, log, clock)
+    clock.put(change)
+    return lookup(c, log, clock)
+  })
+  const deadAfter = await died(-HALF_HOUR)
+  const deadBefore = await died(0)
+  check('O4 a host that answered before the change and is dead after it is passed over at once, for its backup: that last answer, dated ahead, read as "it answered just now", so its silence passed for a rate limit and every lookup waited 30 s for it',
+    deadAfter.asked === 'P1:net BK:ok' && deadAfter.took === 0 && deadAfter.from === 'BK', JSON.stringify(deadAfter))
+  check('O4b ...while one that did answer just now is waited for, as ever (a browser shows a rate limit as silence)',
+    /^P1:net P1:net/.test(deadBefore.asked) && deadBefore.took > 0, JSON.stringify(deadBefore))
+
+  const nudged = await died(-2_000)
+  check('O4c ...the clock put right by two seconds in between, too, as a device does all the time',
+    nudged.asked === deadBefore.asked && nudged.took === deadBefore.took, JSON.stringify(nudged))
+  const byMore = await died(-40_000)
+  check('O4d ...and from half a minute on it is a change: put back by forty seconds, the dead host is passed over at once',
+    byMore.asked === 'P1:net BK:ok' && byMore.took === 0, JSON.stringify(byMore))
+
+  // Eight lookups out: seven are refused at once, the eighth is answered 200 ms later.
+  const sent = await onVirtualClock(async (clock) => {
+    const at = []
+    let n = 0
+    const P1 = {
+      providerName: 'P1', burstLimited: true, getTipHeight: async () => 100,
+      getAddressStats: async () => {
+        at.push(clock.elapsed())
+        const k = n++
+        if (k >= 1 && k <= 7) throw Object.assign(new Error('P1: rate limited (HTTP 429)'), { rateLimited: true })
+        if (k === 8) await new Promise((r) => setTimeout(r, 200))
+        return { ...STATS, from: 'P1' }
+      },
+    }
+    const c = appClient([P1])
+    await c.getAddressStats('a')
+    const eight = Array.from({ length: 8 }, () => c.getAddressStats('a'))
+    await eight[7]
+    const next = c.getAddressStats('a')
+    await Promise.all([...eight, next])
+    return at
+  })
+  check('O5 one success never ends a pause: with eight lookups out and seven refused, the eighth\'s answer 200 ms later sends nothing; the seven and a new one go on when the 1.5 s are up',
+    sent.join(' ') === [0, ...Array(8).fill(0), ...Array(8).fill(1_500)].join(' '), `sent at ${sent.join(', ')} ms`)
+
+  // Put forward: a lookup waiting for a pause to end finds it over by the clock, but another
+  // has been refused since, and by the clock its own 30 s are over: it ends, having asked nobody.
+  const waited = await onVirtualClock(async (clock) => {
+    const log = []
+    const c = appClient([provider('P1', log, { stats: ['ok', 'rl'] })])
+    await c.getAddressStats('a')
+    const refused = rejects(() => c.getAddressStats('a'))
+    await new Promise((r) => setTimeout(r, 100))
+    const from = log.length
+    const waiting = rejects(() => c.getAddressStats('a'))
+    await new Promise((r) => setTimeout(r, 100))
+    const askedSoFar = log.length - from
+    clock.put(HALF_HOUR)
+    const since = rejects(() => c.getAddressStats('a'))
+    const error = await waiting
+    await Promise.all([refused, since])
+    return { askedSoFar, said: error?.message }
+  })
+  check('O6 the clock put forward half an hour while a lookup waits for a pause: one that runs out of time without having asked says so in plain words ("All providers failed for getAddressStats: undefined")',
+    waited.askedSoFar === 0 && waited.said === "Couldn't reach the network data service — it may be busy or rate-limited. Your coins are safe; try again in a few minutes.", JSON.stringify(waited))
+
+  // Read anywhere else, a pause or a cooldown is what it was before: a time to wait for, however far off.
+  const code = readFileSync('src/lib/api.ts', 'utf8').replace(/^\s*(?:\/\/|\/?\*).*$/gm, '')
+  const reads = (field) => (code.match(new RegExp(`this\\.${field}\\b(?!\\[\\w+\\] = )`, 'g')) ?? []).length
+  check('O7 nothing in the client reads a pause or a cooldown but pauseEnd and isCooling, which hold the two limits',
+    reads('pauseUntil') === 1 && reads('downUntil') === 1 && /pauseEnd\(i: number, now: number\): number \{\n\s+const until = this\.pauseUntil\[i\]/.test(code) && /isCooling\(i: number, now: number\): boolean \{\n\s+const left = \(this\.downUntil\[i\]/.test(code),
+    `pauseUntil read ${reads('pauseUntil')} times, downUntil ${reads('downUntil')}`)
 }
 
 Date.now = realNow

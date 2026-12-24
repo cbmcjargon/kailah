@@ -322,7 +322,8 @@ export default function SolSendModal({
               >
                 <span className="fee-pill-label">{chain.usdc.symbol}</span>
                 <span className="fee-pill-eta tnum">
-                  {state.usdcBalance !== null
+                  {/* one that couldn't be read is not known, whatever was read before */}
+                  {state.usdcBalance !== null && state.usdcUnread !== true
                     ? `${formatSolUsdc(chain, state.usdcBalance)} available`
                     : '—'}
                 </span>

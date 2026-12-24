@@ -3,6 +3,7 @@ import type { HardwareAccountRecord, NetMode } from '../lib/types'
 import { CHAINS, chainsForMode } from '../lib/networks'
 import { NETWORK_LABELS, PRACTICE_TWINS, REAL_NETWORKS, type RealNetworkId } from '../lib/netprefs'
 import { shortAddress } from '../lib/format'
+import { stopwatch } from '../lib/elapsed'
 import { csvExportHint, csvExportScope } from '../lib/csvexport'
 import { unlockVault } from '../lib/vault'
 import Modal from './Modal'
@@ -201,10 +202,10 @@ export default function SettingsModal({
   useEffect(() => {
     if (phrase === null) return
     setSecondsLeft(REVEAL_SECONDS)
-    const started = Date.now()
+    const shownFor = stopwatch()
     let warned = false
     const iv = window.setInterval(() => {
-      const left = REVEAL_SECONDS - Math.floor((Date.now() - started) / 1000)
+      const left = REVEAL_SECONDS - Math.floor(shownFor() / 1000)
       if (left <= 0) {
         setPhrase(null)
         setPhraseShown(false)

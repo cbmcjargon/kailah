@@ -27,7 +27,7 @@ import type {
 import { CHAINS, chainsForMode } from './lib/networks'
 import { deriveAccount } from './lib/keys'
 import { expectCredit, newAlertBook, receivedAmount, utxoAlertBaseline, utxoReceived, type UtxoScan } from './lib/alerts'
-import { ScanStopped, scanAccount } from './lib/scanner'
+import { scanErrorText, ScanStopped, scanAccount } from './lib/scanner'
 import {
   afterScanFailure,
   partialRescanDue,
@@ -96,7 +96,6 @@ import RealModeConfirm from './components/RealModeConfirm'
 import ChunkBoundary, { ModalFailed, ModalPending } from './components/ChunkBoundary'
 import {
   downloadTextFile,
-  errMessage,
   initialChainStates,
   MODE_STORAGE_KEY, STORAGE_NUDGE_KEY,
   REAL_ACK_STORAGE_KEY,
@@ -131,7 +130,7 @@ const initialSolStates = (chains: Record<SolChainId, SolChainConfig>): Record<So
     out[id] = {
       balance: null,
       usdcBalance: null,
-      stakeAccounts: [],
+      stakeAccounts: null,
       txs: [],
       loading: false,
       error: null,
@@ -258,9 +257,12 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   // Polls left that re-read an EVM history after its balance changed: the
   // explorer can lag the balance by a block or two, and a quick poll that
   // saw no further change never asked again (bug audit 2026-10-27, BL17).
-  const evmHistoryDueRef = useRef<Partial<Record<string, number>>>({})
+  // Solana's stake accounts too, which a server a moment behind the balance
+  // listed without the stake just made, for good (review 2026-12-23).
+  const historyDueRef = useRef<Partial<Record<string, number>>>({})
   // A refresh the user asked for that a poll then superseded: the poll's
-  // error is theirs to see, not swallowed as a quiet poll's (BL23).
+  // error is theirs to see, not swallowed as a quiet poll's (BL23). On Solana
+  // and TRON one that failed stands here too, until a refresh gets through.
   const manualWaitingRef = useRef<Partial<Record<string, boolean>>>({})
 
   // Derive HD accounts for ALL chains once per unlock so mode switching is
@@ -416,6 +418,19 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   const pollBackoffRef = useRef<Partial<Record<string, PollBackoff>>>({})
   // when each EVM, Solana or TRON refresh under way started (pollMayStart)
   const accountRefreshAtRef = useRef<Partial<Record<string, number>>>({})
+  // those whose last refresh failed, or couldn't read the USDC or USDT: a
+  // background one leaves no error (a UTXO slot's failure is in pollBackoffRef)
+  const refreshFailedRef = useRef<Partial<Record<string, boolean>>>({})
+  // Checks of any network that have ended, counted here at once and in the
+  // state with whatever they found. The automatic pick of networks goes by
+  // both, so it counts only while there is no choice.
+  const checksEndedRef = useRef(0)
+  const [checksEnded, setChecksEnded] = useState(0)
+  const checkEnded = useCallback(() => {
+    if (netPrefsRef.current !== null) return
+    checksEndedRef.current += 1
+    setChecksEnded(checksEndedRef.current)
+  }, [])
   // The wallet has locked or been erased: this session refreshes nothing any
   // more. A send whose answer came after the lock still asked for a refresh,
   // and up to 46 requests went out for a wallet nobody had open (review
@@ -505,7 +520,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           pendingManualScanRef.current[key] = { quick: opts?.quick === true && (queued === undefined || queued.quick) }
           setChainStates((s) => ({
             ...s,
-            [key]: { ...(s[key] ?? EMPTY_SLOT), loading: true, error: null },
+            [key]: { ...(s[key] ?? EMPTY_SLOT), loading: true },
           }))
         }
         return
@@ -517,7 +532,10 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
       if (opts?.silent !== true) {
         setChainStates((s) => ({
           ...s,
-          [key]: { ...(s[key] ?? EMPTY_SLOT), loading: true, error: null },
+          // An error stands until a refresh gets through, in all four (2.9.3):
+          // no card shows it while it loads, and the total and the Stake screen,
+          // which go by it, called old figures whole while a Retry was out.
+          [key]: { ...(s[key] ?? EMPTY_SLOT), loading: true },
         }))
       }
       // Background polls run in quick mode: a cheap change check that reuses
@@ -641,7 +659,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           }
           setChainStates((s) => ({
             ...s,
-            [key]: { ...(s[key] ?? EMPTY_SLOT), loading: false, error: errMessage(e) },
+            [key]: { ...(s[key] ?? EMPTY_SLOT), loading: false, error: scanErrorText(e, chain) },
           }))
         })
         .finally(() => {
@@ -650,6 +668,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           // guard object (lock/erase installs a new one via orphanBalanceFetches).
           if (isCurrent()) {
             scanInFlightRef.current[key] = false
+            checkEnded()
             // A refresh arrived mid-scan: honor it now, as asked (a tap is a
             // real full scan, so it always produces fresh data) — unless the
             // network has been hidden meanwhile, or its mode left: then the
@@ -663,7 +682,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           }
         })
     },
-    [pushToast, resolveSlot, putSlot, takeFullAsked],
+    [pushToast, resolveSlot, putSlot, takeFullAsked, checkEnded],
   )
   refreshSlotRef.current = refreshSlot
 
@@ -692,7 +711,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
         manualWaitingRef.current[chain.id] = true
         setEvmStates((s) => ({
           ...s,
-          [chain.id]: { ...s[chain.id], loading: true, error: null },
+          [chain.id]: { ...s[chain.id], loading: true },
         }))
       }
       lib.getEvmBalances(chain, key.address)
@@ -704,8 +723,8 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           alertGrowth(chain, chain.gas.symbol, prev.gas, b.gas, (v) => formatEvmAmount(v, 18))
           // Quick + unchanged → keep the current history (no extra requests),
           // unless a recent change may not have reached the explorer yet.
-          if (changed) evmHistoryDueRef.current[chain.id] = 3
-          const due = evmHistoryDueRef.current[chain.id] ?? 0
+          if (changed) historyDueRef.current[chain.id] = 3
+          const due = historyDueRef.current[chain.id] ?? 0
           let txs = prev.txs
           let others = prev.others
           let lookupFailed = prev.lookupFailed
@@ -713,7 +732,8 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           // read again: the balance it was for no longer counts as a change
           const unread = prev.lookupFailed === true || prev.historyPending === true
           if (opts?.quick !== true || changed || prev.txs.length === 0 || due > 0 || unread) {
-            if (!changed && due > 0) evmHistoryDueRef.current[chain.id] = due - 1
+            // the user's own refreshes, taps a second apart, don't count
+            if (!changed && due > 0 && opts?.quick === true) historyDueRef.current[chain.id] = due - 1
             // The balance is known: show it now, and let a slow explorer hold
             // up only the activity under it (review 2026-10-30).
             setEvmStates((s) => ({
@@ -732,6 +752,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
               txsRes.status === 'rejected' || othersRes.status === 'rejected' || txsRes.value.partial === true
           }
           if (!isCurrent()) return
+          refreshFailedRef.current[chain.id] = false
           manualWaitingRef.current[chain.id] = false
           setEvmStates((s) => ({
             ...s,
@@ -740,6 +761,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
         })
         .catch((e: unknown) => {
           if (!isCurrent()) return
+          refreshFailedRef.current[chain.id] = true
           const manualFailed = manualWaitingRef.current[chain.id] === true
           manualWaitingRef.current[chain.id] = false
           setEvmStates((s) => ({
@@ -748,15 +770,20 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
               ...s[chain.id],
               loading: false,
               historyPending: false,
-              error: opts?.silent === true && !manualFailed ? s[chain.id].error : errMessage(e),
+              lookupFailed: s[chain.id].lookupFailed === true || s[chain.id].historyPending === true,
+              // in plain words: the library's own ran to a page, its request's
+              // address in one long word that left a phone's screen (review 2026-12-23)
+              error: opts?.silent === true && !manualFailed ? s[chain.id].error : lib.evmBalanceErrorText(e, chain),
             },
           }))
         })
         .finally(() => {
-          if (isCurrent()) delete accountRefreshAtRef.current[chain.id]
+          if (!isCurrent()) return
+          delete accountRefreshAtRef.current[chain.id]
+          checkEnded()
         })
     },
-    [pushToast, alertGrowth],
+    [pushToast, alertGrowth, checkEnded],
   )
 
   // ---- Solana refresh ------------------------------------------------------
@@ -775,7 +802,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
         manualWaitingRef.current[chain.id] = true
         setSolStates((s) => ({
           ...s,
-          [chain.id]: { ...s[chain.id], loading: true, error: null },
+          [chain.id]: { ...s[chain.id], loading: true },
         }))
       }
       Promise.all([
@@ -785,8 +812,22 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
         .then(async ([balance, usdcBalance]) => {
           if (!isCurrent()) return
           const prev = solStatesRef.current[chain.id]
-          const changed =
-            prev.balance !== balance || (usdcBalance !== null && prev.usdcBalance !== usdcBalance)
+          const moved = prev.balance !== balance
+          const changed = moved || (usdcBalance !== null && prev.usdcBalance !== usdcBalance)
+          // After a change the next polls read the lists too: a server can be a
+          // moment behind the one that gave the balance (see refreshEvm). A
+          // figure's first reading is no change: with its lists asked for four
+          // times over, an unlock took up to twice the requests
+          if (changed && prev.balance !== null && (moved || prev.usdcBalance !== null)) historyDueRef.current[chain.id] = 3
+          const due = historyDueRef.current[chain.id] ?? 0
+          // What was read before may be out of date, and never passes for
+          // nothing (review 2026-12-23): USDC whose lookup failed though the
+          // user had asked, or something had moved; stakes, since the SOL moved.
+          // Nor does an answer from the poll that saw the change, while those
+          // polls are due: that server may not have seen it yet
+          const asked = manualWaitingRef.current[chain.id] === true
+          const usdcUnread = usdcBalance === null && (asked || due > 0 || prev.usdcUnread === true)
+          let stakesUnread = moved || prev.stakesUnread === true
           alertGrowth(chain, 'SOL', prev.balance, balance, lib.formatSol)
           alertGrowth(chain, chain.usdc.symbol, prev.usdcBalance, usdcBalance, (v) => lib.formatSolUsdc(chain, v))
           let txs = prev.txs
@@ -794,9 +835,11 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           let lookupFailed = prev.lookupFailed
           // a stake that is activating or winding down changes at an epoch's
           // end with no balance moving: keep its view current (BL26)
-          const stakeMoving = prev.stakeAccounts.some((a) => a.state === 'activating' || a.state === 'deactivating')
+          const stakeMoving = (prev.stakeAccounts ?? []).some((a) => a.state === 'activating' || a.state === 'deactivating')
           const unread = prev.lookupFailed === true || prev.historyPending === true
-          if (opts?.quick !== true || changed || prev.txs.length === 0 || stakeMoving || unread) {
+          if (opts?.quick !== true || changed || prev.txs.length === 0 || stakeMoving || due > 0 || unread) {
+            // the user's own refreshes, taps a second apart, don't count
+            if (!changed && due > 0 && opts?.quick === true) historyDueRef.current[chain.id] = due - 1
             // the balance is known: show it now (see refreshEvm)
             setSolStates((s) => ({
               ...s,
@@ -804,33 +847,53 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
                 ...s[chain.id],
                 balance,
                 usdcBalance: usdcBalance ?? s[chain.id].usdcBalance,
+                usdcUnread,
+                stakesUnread,
                 historyPending: true,
+                stakesPending: true,
                 error: null,
               },
             }))
-            const [txsRes, stakeRes] = await Promise.allSettled([
-              lib.fetchSolHistory(chain, key.address),
-              lib.fetchStakeAccounts(chain, key.address),
-            ])
+            const activity = Promise.allSettled([lib.fetchSolHistory(chain, key.address)])
+            const [stakeRes] = await Promise.allSettled([lib.fetchStakeAccounts(chain, key.address)])
             // both are best-effort; balances stand on their own, but a failure
             // is remembered: "nothing here" can't be told then (BM8)
+            if (stakeRes.status === 'fulfilled') {
+              stakeAccounts = stakeRes.value
+              stakesUnread = false
+            } else {
+              if (due > 0) stakesUnread = true
+              lookupFailed = true
+            }
+            // The stakes count in the total, so they never wait for the
+            // activity: with the servers silent on that alone, 90 staked SOL
+            // stayed out of the total, unsaid, for as long as it took (last
+            // look, 2026-12-23)
+            if (!isCurrent()) return
+            setSolStates((s) => ({
+              ...s,
+              [chain.id]: { ...s[chain.id], stakeAccounts, stakesUnread, stakesPending: false, lookupFailed },
+            }))
+            const [txsRes] = await activity
             if (txsRes.status === 'fulfilled') txs = txsRes.value
             // the servers couldn't be read: show what this wallet has seen
             // before, rather than nothing (they prune after a few days anyway)
             else if (txs.length === 0) txs = lib.rememberedSolHistory(chain, key.address)
-            if (stakeRes.status === 'fulfilled') stakeAccounts = stakeRes.value
             // a list with rows missing (the USDC account's couldn't be read) is one too
             lookupFailed =
               txsRes.status === 'rejected' || stakeRes.status === 'rejected' || txsRes.value.partial === true
           }
           if (!isCurrent()) return
+          refreshFailedRef.current[chain.id] = usdcBalance === null
           manualWaitingRef.current[chain.id] = false
           setSolStates((s) => ({
             ...s,
             [chain.id]: {
               balance,
               usdcBalance: usdcBalance ?? s[chain.id].usdcBalance,
+              usdcUnread,
               stakeAccounts,
+              stakesUnread,
               txs,
               lookupFailed,
               loading: false,
@@ -840,23 +903,29 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
         })
         .catch((e: unknown) => {
           if (!isCurrent()) return
+          refreshFailedRef.current[chain.id] = true
+          // and stays asked for: the next check to get through may read the SOL
+          // and not the USDC, with this error gone
           const manualFailed = manualWaitingRef.current[chain.id] === true
-          manualWaitingRef.current[chain.id] = false
           setSolStates((s) => ({
             ...s,
             [chain.id]: {
               ...s[chain.id],
               loading: false,
               historyPending: false,
-              error: opts?.silent === true && !manualFailed ? s[chain.id].error : errMessage(e),
+              stakesPending: false,
+              lookupFailed: s[chain.id].lookupFailed === true || s[chain.id].historyPending === true,
+              error: opts?.silent === true && !manualFailed ? s[chain.id].error : lib.solBalanceErrorText(e, chain),
             },
           }))
         })
         .finally(() => {
-          if (isCurrent()) delete accountRefreshAtRef.current[chain.id]
+          if (!isCurrent()) return
+          delete accountRefreshAtRef.current[chain.id]
+          checkEnded()
         })
     },
-    [pushToast, alertGrowth],
+    [pushToast, alertGrowth, checkEnded],
   )
 
   // ---- TRON refresh --------------------------------------------------------
@@ -874,7 +943,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
         manualWaitingRef.current[chain.id] = true
         setTronStates((s) => ({
           ...s,
-          [chain.id]: { ...s[chain.id], loading: true, error: null },
+          [chain.id]: { ...s[chain.id], loading: true },
         }))
       }
       Promise.all([
@@ -887,6 +956,10 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
           const prev = tronStatesRef.current[chain.id]
           const changed =
             prev.balance !== balance || (usdtBalance !== null && prev.usdtBalance !== usdtBalance)
+          // as Solana's USDC: what was read before may be out of date
+          const asked = manualWaitingRef.current[chain.id] === true
+          const moved = prev.balance !== balance || prev.staked !== staked
+          const usdtUnread = usdtBalance === null && (asked || moved || prev.usdtUnread === true)
           alertGrowth(chain, 'TRX', prev.balance, balance, lib.formatTron)
           alertGrowth(chain, chain.usdt.symbol, prev.usdtBalance, usdtBalance, (v) => lib.formatTronUsdt(chain, v))
           let txs = prev.txs
@@ -900,6 +973,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
                 ...s[chain.id],
                 balance,
                 usdtBalance: usdtBalance ?? s[chain.id].usdtBalance,
+                usdtUnread,
                 staked,
                 activated,
                 historyPending: true,
@@ -917,12 +991,14 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
             }
           }
           if (!isCurrent()) return
+          refreshFailedRef.current[chain.id] = usdtBalance === null
           manualWaitingRef.current[chain.id] = false
           setTronStates((s) => ({
             ...s,
             [chain.id]: {
               balance,
               usdtBalance: usdtBalance ?? s[chain.id].usdtBalance,
+              usdtUnread,
               staked,
               activated,
               txs,
@@ -934,23 +1010,27 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
         })
         .catch((e: unknown) => {
           if (!isCurrent()) return
+          refreshFailedRef.current[chain.id] = true
+          // and stays asked for, as Solana's does: the USDT may be what isn't read next
           const manualFailed = manualWaitingRef.current[chain.id] === true
-          manualWaitingRef.current[chain.id] = false
           setTronStates((s) => ({
             ...s,
             [chain.id]: {
               ...s[chain.id],
               loading: false,
               historyPending: false,
-              error: opts?.silent === true && !manualFailed ? s[chain.id].error : errMessage(e),
+              lookupFailed: s[chain.id].lookupFailed === true || s[chain.id].historyPending === true,
+              error: opts?.silent === true && !manualFailed ? s[chain.id].error : lib.tronBalanceErrorText(e, chain),
             },
           }))
         })
         .finally(() => {
-          if (isCurrent()) delete accountRefreshAtRef.current[chain.id]
+          if (!isCurrent()) return
+          delete accountRefreshAtRef.current[chain.id]
+          checkEnded()
         })
     },
-    [pushToast, alertGrowth],
+    [pushToast, alertGrowth, checkEnded],
   )
 
   const refreshAll = useCallback(() => {
@@ -1070,23 +1150,26 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   // above have just started show as loading only in the next one, and until
   // then the states are the last visit's. One with 5 LTC found since hid
   // Litecoin (review 2026-12-23).
-  // Nor while a background check of a UTXO network is under way: that one
-  // never shows as loading, and may have just seen coins arrive. Picked by the
-  // answer before, Litecoin was hidden, which stopped the very scan that was
-  // reading them, and nothing said so (review 2026-12-23). Nor by a render that
-  // check's answer has overtaken: it is written at once (putSlot), and on a slow
-  // phone this effect can still be the one before's; the next render brings it.
+  // Nor while a background check of any network is under way: that one never
+  // shows as loading, and may have just seen coins arrive. Picked by the answer
+  // before, Litecoin was hidden, which stopped the very scan that was reading
+  // them, and nothing said so; Solana was hidden beside "Received 1 SOL"
+  // (review 2026-12-23). Nor by a render that a check's end has overtaken: on a
+  // slow phone this effect can still be the one before's. The render with what
+  // it found brings its count too, and runs this again, also where it failed
+  // and nothing else changed.
   const pickedRef = useRef(false)
   const pickModeRef = useRef<NetMode | null>(null)
   useEffect(() => {
     const arrived = pickModeRef.current !== mode
     pickModeRef.current = mode
     if (mode !== 'real' || netPrefs !== null || pickedRef.current || arrived) return
-    if (chainsForMode('real').some((c) => scanInFlightRef.current[c.id] === true)) return
-    if (chainStatesRef.current !== chainStates) return
+    if (REAL_NETWORKS.some((id) => scanInFlightRef.current[id] === true || accountRefreshAtRef.current[id] !== undefined)) return
+    if (checksEndedRef.current !== checksEnded) return
     const activity = realNetworkActivity(
       { utxo: chainStates, evm: evmStates, sol: solStates, tron: tronStates },
       { evm: evm.failed, sol: sol.failed, tron: tron.failed },
+      (id) => pollBackoffRef.current[id] !== undefined || refreshFailedRef.current[id] === true,
     )
     const shown = decideShown(activity)
     if (shown === null) return
@@ -1102,6 +1185,7 @@ export default function App({ mnemonic, sessionRef, derivedKeys, onLock, onErase
   }, [
     mode,
     netPrefs,
+    checksEnded,
     chainStates,
     evmStates,
     solStates,

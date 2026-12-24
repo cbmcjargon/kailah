@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import type { SolChainConfig, SolTx, SolUiState } from '../lib/sol'
 import { formatSol, formatSolUsdc } from '../lib/sol'
 import { evmToUsd } from '../lib/units'
@@ -39,12 +40,20 @@ export default function SolCard({
   onStake,
   onTxClick,
 }: SolCardProps) {
-  const { balance, usdcBalance, stakeAccounts, txs, lookupFailed, loading, error } = state
-  const stakedTotal = stakeAccounts.reduce((sum, a) => sum + a.lamports, 0n)
+  const { balance, usdcBalance, stakeAccounts, txs, lookupFailed, historyPending, stakesPending, loading, error } = state
+  const stakedTotal = (stakeAccounts ?? []).reduce((sum, a) => sum + a.lamports, 0n)
+  // never read, or read before something moved: neither says "none"
+  const usdcUnread = usdcBalance === null || state.usdcUnread === true
+  const stakesUnread = stakeAccounts === null || state.stakesUnread === true
   // An account that holds or has done anything gets the Activity block, even
   // with no rows: the servers keep only a few days, so an empty list there is
   // not "nothing ever happened", and the explorer link is how to see the rest.
   const hasFunds = (balance ?? 0n) > 0n || (usdcBalance ?? 0n) > 0n || stakedTotal > 0n
+  // Whether a read of the activity has ended since the card came up. Until one
+  // has, an empty list says nothing: at every unlock it said "No recent
+  // activity" of a wallet that had some (review 2026-12-24).
+  const activityReadRef = useRef(false)
+  if (balance !== null && historyPending !== true) activityReadRef.current = true
   const usd =
     balance !== null && price !== undefined && chain.mainnet
       ? evmToUsd(balance, chain.decimals, price)
@@ -106,7 +115,16 @@ export default function SolCard({
                 {usdcUsd !== null ? ` (${formatUsd(usdcUsd)})` : ''}
               </div>
             )}
-            {balance === 0n && (usdcBalance ?? 0n) === 0n && stakedTotal === 0n && (
+            {usdcUnread && (
+              // it is read together with the SOL above, so its lookup failed:
+              // with no word here, that read as "no USDC" (review 2026-12-23)
+              <p className="zero-state">
+                The {chain.usdc.symbol} balance couldn&rsquo;t be read just now; the wallet will try again.
+              </p>
+            )}
+            {/* only once every figure has been read (the USDC and stake lookups can fail alone),
+                and never over a payment listed below, which can be newer than they are */}
+            {balance === 0n && usdcBalance === 0n && !usdcUnread && !stakesUnread && stakedTotal === 0n && txs.length === 0 && (
               <p className="zero-state">Nothing here yet — tap Receive to get your address.</p>
             )}
           </>
@@ -122,9 +140,11 @@ export default function SolCard({
         </div>
       )}
 
-      {lookupFailed === true && !loading && (
+      {/* never beside an error, which says as much of the whole refresh */}
+      {lookupFailed === true && error === null && !loading && (
         <p className="zero-state" role="status">
-          {/* the SOL alone: staked SOL or USDC may be what couldn't be read, and is then missing here */}
+          {/* the SOL alone: the stake may be what couldn't be read, and is then as last read, or
+              said below never to have been (the USDC says so above) */}
           Some activity couldn&rsquo;t load just now; the wallet will try again. The SOL balance above
           isn&rsquo;t affected.
         </p>
@@ -157,7 +177,19 @@ export default function SolCard({
             )}
           </span>
           <span className="stake-row-hint">
-            {stakedTotal > 0n ? 'Manage' : 'Earn network rewards'}
+            {/* a stake not read yet, or that couldn't be, is never "none", nor a figure from before for sure */}
+            {!stakesUnread
+              ? stakedTotal > 0n
+                ? 'Manage'
+                : 'Earn network rewards'
+              : // only while someone is: their own lookup can fail, and the activity's go on
+                stakesPending === true || (loading && historyPending !== true)
+                ? stakedTotal > 0n
+                  ? 'Manage'
+                  : 'Checking what’s staked…'
+                : stakedTotal > 0n
+                  ? 'May be out of date'
+                  : 'Couldn’t read what’s staked'}
           </span>
         </button>
       )}
@@ -254,7 +286,11 @@ export default function SolCard({
           <p className="activity-note">
             {txs.length > 0
               ? 'Older activity may be missing here.'
-              : 'No recent activity. Earlier activity isn\u2019t listed here.'}{' '}
+              : !activityReadRef.current
+                ? 'Checking for recent activity\u2026'
+                : lookupFailed === true
+                  ? 'Recent activity may be missing here.'
+                  : 'No recent activity. Earlier activity isn\u2019t listed here.'}{' '}
             <a href={chain.explorerAddr(address)} target="_blank" rel="noopener noreferrer">
               See all of it on the explorer
               <IconExternal size={12} />

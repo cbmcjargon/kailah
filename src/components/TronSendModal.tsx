@@ -218,7 +218,8 @@ export default function TronSendModal({
               >
                 <span className="fee-pill-label">{chain.usdt.symbol}</span>
                 <span className="fee-pill-eta tnum">
-                  {state.usdtBalance !== null
+                  {/* one that couldn't be read is not known, whatever was read before */}
+                  {state.usdtBalance !== null && state.usdtUnread !== true
                     ? `${formatTronUsdt(chain, state.usdtBalance)} available`
                     : '—'}
                 </span>

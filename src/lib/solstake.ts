@@ -189,6 +189,21 @@ interface ParsedStakeAccount {
 
 const U64_MAX_DEC = '18446744073709551615'
 
+/**
+ * A getMultipleAccounts answer about the seed slots, one entry each. Any other
+ * is a failed read, never "nothing there": a short one would list no stake,
+ * and refuse a new one with "all in use".
+ */
+function slotEntries(res: { value?: unknown } | null | undefined, chain: SolChainConfig): unknown[] {
+  const slots = res?.value
+  if (!Array.isArray(slots) || slots.length !== MAX_STAKE_ACCOUNTS) {
+    throw new Error(
+      `Couldn't read your stake accounts from the ${chain.networkName} network. Your coins are safe; try again in a few minutes.`,
+    )
+  }
+  return slots
+}
+
 export async function fetchStakeAccounts(
   chain: SolChainConfig,
   owner: string,
@@ -197,7 +212,7 @@ export async function fetchStakeAccounts(
     stakeAccountAddress(owner, i),
   )
   const [accountsRes, epochRes] = await Promise.all([
-    solRpc<{ value: (ParsedStakeAccount | null)[] }>(chain, 'getMultipleAccounts', [
+    solRpc<{ value?: unknown } | null>(chain, 'getMultipleAccounts', [
       addresses,
       { encoding: 'jsonParsed', commitment: 'confirmed' },
     ]),
@@ -205,7 +220,8 @@ export async function fetchStakeAccounts(
   ])
   const epoch = BigInt(epochRes.epoch)
   const out: StakeAccountView[] = []
-  accountsRes.value.forEach((acc, index) => {
+  const slots = slotEntries(accountsRes, chain) as (ParsedStakeAccount | null)[]
+  slots.forEach((acc, index) => {
     if (acc == null) return
     // Slot addresses derive from public seeds, so anyone can dust them with
     // a plain transfer; a system-owned account there is not a stake and
@@ -306,8 +322,7 @@ export async function getMinimumStake(chain: SolChainConfig): Promise<bigint> {
  * many hold a stake, and how many hold an account that isn't one (`blocked`).
  * A slot someone dusted with a plain transfer is system-owned (so it isn't a
  * stake and fetchStakeAccounts hides it) but createAccountWithSeed can't be
- * run over a funded address either — such slots are skipped, not reused. An
- * answer that isn't one entry per slot is a failed read, never "all in use".
+ * run over a funded address either — such slots are skipped, not reused.
  */
 async function readStakeSlots(
   chain: SolChainConfig,
@@ -320,12 +335,7 @@ async function readStakeSlots(
     addresses,
     { encoding: 'base64', commitment: 'confirmed' },
   ])
-  const slots = res?.value
-  if (!Array.isArray(slots) || slots.length !== MAX_STAKE_ACCOUNTS) {
-    throw new Error(
-      `Couldn't read your stake accounts from the ${chain.networkName} network. Your coins are safe; try again in a few minutes.`,
-    )
-  }
+  const slots = slotEntries(res, chain)
   const isStake = (v: unknown) =>
     typeof v === 'object' && v !== null && (v as { owner?: unknown }).owner === STAKE_PROGRAM
   const stakes = slots.filter(isStake).length

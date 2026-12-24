@@ -34,7 +34,7 @@ import type {
   Utxo,
   XpubApi,
 } from './types'
-import { toRate } from './esplora'
+import { namesTx, toRate } from './esplora'
 import { cachedRawTx, rememberRawTx } from './rawtxcache'
 
 // ---------------------------------------------------------------------------
@@ -127,13 +127,16 @@ function sleep(ms: number): Promise<void> {
 
 // One queue per host: callers take turns, so concurrent requests (a Litecoin
 // failover scan, a Dogecoin poll) never fire together and blow the per-second
-// limit, and Dogecoin and Litecoin spend the same budget at one pace.
+// limit, and Dogecoin and Litecoin spend the same budget at one pace. No turn
+// waits longer than the gap itself: with the device's clock put back 30 minutes
+// while the wallet was open, every request waited that much longer, and a
+// payment left half an hour after its Confirm (2.9.3).
 const lastRequestAt = new Map<string, number>()
 const queues = new Map<string, Promise<void>>()
 
 function throttle(host: string): Promise<void> {
   const turn = (queues.get(host) ?? Promise.resolve()).then(async () => {
-    const wait = (lastRequestAt.get(host) ?? 0) + MIN_REQUEST_GAP_MS - Date.now()
+    const wait = Math.min(MIN_REQUEST_GAP_MS, (lastRequestAt.get(host) ?? 0) + MIN_REQUEST_GAP_MS - Date.now())
     if (wait > 0) await sleep(wait)
     lastRequestAt.set(host, Date.now())
   })
@@ -204,7 +207,9 @@ export class BlockcypherProvider implements ProviderApi {
 
   async txSeen(txid: string): Promise<boolean> {
     try {
-      await this.getJson<BcTxHex>(`/txs/${encodeURIComponent(txid)}?limit=1&instart=0&outstart=0`)
+      const tx = await this.getJson<{ hash?: unknown } | null>(`/txs/${encodeURIComponent(txid)}?limit=1&instart=0&outstart=0`)
+      // a 200 counts only when it holds the transaction itself (review 2026-12-24)
+      if (!namesTx(tx?.hash, txid)) throw new Error('blockcypher: malformed response (transaction)')
       return true
     } catch (e) {
       if ((e as { notFound?: unknown } | null)?.notFound === true) return false
@@ -355,16 +360,25 @@ export class BlockcypherProvider implements ProviderApi {
     if (!res.ok) {
       let message = text.trim()
       try {
-        const parsed = JSON.parse(text) as { error?: string }
-        if (parsed.error) message = parsed.error
+        const parsed = JSON.parse(text) as { error?: unknown } | null
+        if (typeof parsed?.error === 'string' && parsed.error !== '') message = parsed.error
       } catch {
         // keep raw body text
       }
+      // Bounded, as the others' are: the failure card shows it. The fee a
+      // replacement must beat stands past the cut once the node names a
+      // transaction, so it is kept on its own (review 2026-12-24).
+      const floor = /less fees than conflicting txs;\s*\d{1,12}(?:\.\d{1,12})?\s*<\s*\d{1,12}(?:\.\d{1,12})?(?![\d.])/i.exec(message)
+      if (message.length > 300) message = floor !== null ? `insufficient fee, rejecting replacement; ${floor[0]}` : message.slice(0, 300)
       throw new Error(message || `Broadcast failed (HTTP ${res.status})`)
     }
-    const result = JSON.parse(text) as BcPushResult
-    const hash = result.tx?.hash
-    if (!hash) throw new Error('Broadcast response did not include a transaction hash')
+    let hash: unknown
+    try {
+      hash = (JSON.parse(text) as BcPushResult | null)?.tx?.hash
+    } catch {
+      hash = undefined
+    }
+    if (typeof hash !== 'string' || hash === '') throw new Error('Broadcast response did not include a transaction hash')
     return hash
   }
 }

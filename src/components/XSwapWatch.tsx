@@ -112,6 +112,14 @@ export default function XSwapWatch({ mode, shown, onSettled }: XSwapWatchProps) 
     let timer: number | null = null
     // when the next check is due (ms). 0: at once. Infinity: not until something wakes this
     let dueAt = 0
+    // how long the wait until then was when it was set. A clock put back since
+    // makes it no longer: put back an hour, a swap's status went unasked for
+    // that hour once the page had been left and shown again (review 2026-12-24)
+    let wait = 0
+    const due = (inMs: number): void => {
+      wait = inMs
+      dueAt = Date.now() + inMs
+    }
 
     // One status check. Resolves when to come back, as pollXSwaps says it.
     const check = async (): Promise<number | null> => {
@@ -142,13 +150,17 @@ export default function XSwapWatch({ mode, shown, onSettled }: XSwapWatchProps) 
       timer = null
       if (stopped || document.visibilityState !== 'visible') return
       if (dueAt === Infinity) return
+      // Further off than it was ever set for: the clock was put back. Counted
+      // from now, or a page looked at for less than `wait` at a time would
+      // start that wait over at every look until the clock caught up.
+      if (dueAt - Date.now() > wait) due(wait)
       timer = window.setTimeout(turn, Math.min(LONGEST_WAIT_MS, Math.max(0, dueAt - Date.now())))
     }
     const turn = (): void => {
       timer = null
       if (stopped || document.visibilityState !== 'visible') return
       if (busyRef.current) {
-        dueAt = Date.now() + BUSY_RETRY_MS
+        due(BUSY_RETRY_MS)
         arm()
         return
       }
@@ -157,16 +169,16 @@ export default function XSwapWatch({ mode, shown, onSettled }: XSwapWatchProps) 
       // while it is out sets `dueAt` again (wake), and that is kept below.
       dueAt = Infinity
       check()
-        .then((next) => (next === null ? Infinity : Date.now() + next))
-        .catch(() => Date.now() + FAILED_RETRY_MS)
-        .then((due) => {
+        .then((next) => next ?? Infinity)
+        .catch(() => FAILED_RETRY_MS)
+        .then((next) => {
           busyRef.current = false
-          dueAt = Math.min(dueAt, due)
+          if (Date.now() + next < dueAt) due(next)
           arm()
         })
     }
     wakeRef.current = () => {
-      dueAt = 0
+      due(0)
       arm()
     }
 

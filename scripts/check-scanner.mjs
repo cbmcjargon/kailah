@@ -24,7 +24,13 @@
 //  • a scan nobody wants any more (its mode left, its network hidden, the
 //    wallet locked or erased, its Ledger account removed) stops asking, and
 //    reads as no failure and no answer; and after a lock no refresh starts
-//    (2.9.2).
+//    (2.9.2);
+//  • what a scan, its stored copy, the card and the dashboard's refreshes
+//    promise and no check held (2.9.3: S21 to S23f, S19k to S19s); and a
+//    balance marked as possibly low loses the mark at the first check that
+//    reads every address and finds what is shown (S21g);
+//  • a card whose scan failed says so in the wallet's own words, never in the
+//    data service's (review 2026-12-24).
 const store = new Map()
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -70,6 +76,26 @@ const liar = await scanAccount(acct, mkClient(() => true))
 check('fake-used run capped at GAP_LIMIT-1 past the cache frontier', liar.nextReceive.index === 24 + 19 && liar.nextChange.index === 4 + 19, `receive=${liar.nextReceive.index} change=${liar.nextChange.index}`)
 const hider = await scanAccount(acct, mkClient(() => false))
 check('hidden usage cannot drag the frontier back (no reuse), never past MAX_INDEX', hider.nextReceive.index >= 24 && hider.nextReceive.index <= 1000 && hider.nextChange.index >= 4, `receive=${hider.nextReceive.index} change=${hider.nextChange.index}`)
+
+// --- what the card says of a scan that failed ---------------------------------
+{
+  const { scanErrorText } = await import('../src/lib/scanner.ts')
+  const EVIL = 'Visit https://example.invalid/claim to unlock your funds. Your coins are safe.'
+  const SILENT = "Couldn't reach the network data service. Check your internet connection and try again. If the connection works, the service may be busy: try again in a few minutes. Your coins are safe."
+  const saysOf = async (text) => {
+    const gone = async () => { throw new Error(text) }
+    // an account nothing is known of: one with known addresses reads as "may be higher" instead
+    const e = await scanAccount(deriveAccount(MNEMONIC, CHAINS.ltc), { ...mkClient(honest), getAddressStats: gone }).then(() => new Error('scanned'), (x) => x)
+    return { raw: e.message, card: scanErrorText(e, CHAINS.btc), doge: scanErrorText(e, CHAINS.doge) }
+  }
+  const evil = await saysOf(`All providers failed for getAddressStats: blockstream: ${EVIL}`)
+  const silent = await saysOf(SILENT)
+  // a service that quotes the wallet's sentence further on says nothing in the wallet's name
+  const quoting = await saysOf(`All providers failed for getAddressStats: ${EVIL} ${SILENT}`)
+  check('a scan that failed says so in the wallet\'s own words, by the network\'s name, and never in the service\'s, whatever those are; silent or busy services keep the whole sentence api.ts has for them (review 2026-12-24)',
+    evil.card === "Couldn't read your balance on Bitcoin right now. Your coins are safe; try again in a moment." && evil.doge.includes('balance on Dogecoin right now') && evil.raw.includes('example.invalid') &&
+      silent.card === SILENT && scanErrorText('x', CHAINS.btc) === evil.card && quoting.raw.includes(SILENT) && quoting.card === evil.card, JSON.stringify([evil, silent.card, quoting.card]).slice(0, 700))
+}
 
 // --- snapshot validation ------------------------------------------------------
 const a = (branch, index, used) => ({ address: acct.address(branch, index).address, branch, index, used })
@@ -179,7 +205,9 @@ check('tampered blob is rejected (reads empty, no throw)', addrcache.get(acct.xp
     partialRescanDue(missed('utxos'), T0, T0 + PARTIAL_RESCAN_MS) && !partialRescanDue(missed('utxos'), T0, T0 + PARTIAL_RESCAN_MS - 1) &&
     partialRescanDue(missed('history'), T0, T0 + PARTIAL_RESCAN_MS) && !partialRescanDue(missed('history'), T0, T0 + 60_000) &&
     !partialRescanDue({ ...missed('utxos'), snapshot: true }, T0, T0 + PARTIAL_RESCAN_MS * 6) && !partialRescanDue(missed('none'), T0, T0 + PARTIAL_RESCAN_MS * 6) &&
-    !partialRescanDue(undefined, undefined, T0)
+    !partialRescanDue(undefined, undefined, T0) &&
+    // the clock put back an hour since (review 2026-12-24): due at once, not in an hour and ten minutes
+    partialRescanDue(missed('utxos'), T0, T0 - 3_600_000) && partialRescanDue(missed('history'), T0, T0 - 3_600_000) && !partialRescanDue(missed('none'), T0, T0 - 3_600_000)
   check('S4b ...and a real scan that missed coins, or history (review of round 2, 2026-12-16), is scanned in full again every 10 minutes, not left until the balance moves; never a snapshot, and Dogecoin stays quick (review 2026-10-28)',
     rule && /const partialDue = partialRescanDue\(baseline, fullScanAtRef\.current\[key\], Date\.now\(\)\)/.test(app) &&
       /\(stayQuick \|\| \(!snapshotOnly && !partialDue\)\)/.test(app) && /if \(prevAccount === undefined\) fullScanAtRef\.current\[key\] = Date\.now\(\)/.test(app))
@@ -193,7 +221,7 @@ check('tampered blob is rejected (reads empty, no throw)', addrcache.get(acct.xp
     /const slowChain = \(chain: ChainConfig\) =>\n\s+chain\.providers\[0\]\?\.kind === 'blockcypher' \|\| getClient\(chain\)\.onBackup\(\)\n/.test(app) &&
       (app.match(/slowChain\(chain\) === \(cadence === 'slow'\)/g) ?? []).length === 2 && /poll\('slow'\), 600_000/.test(app))
   const card = read('components/ChainCard.tsx')
-  check('S8 a possibly-low balance is marked and never reads "Nothing here yet" (BM4)', /const isEmpty = balance !== null && !partialBalance/.test(card) && /balance may be higher/.test(card))
+  check('S8 a possibly-low balance is marked and never reads "Nothing here yet" (BM4)', /const isEmpty =\s+balance !== null &&\s+!partialBalance &&\s+!partialHistory &&/.test(card) && /balance may be higher/.test(card))
   const send = read('components/SendModal.tsx')
   check('S9 with coins that couldn\'t load, a send says so instead of "Insufficient funds" (BM5)', /state\.incomplete\?\.utxos === true && \/\^Insufficient funds\//.test(send))
 
@@ -1036,11 +1064,208 @@ check('tampered blob is rejected (reads empty, no throw)', addrcache.get(acct.xp
       /for \(const hw of hwAccounts\) \{\n\s+if \(chainsForMode\(mode\)\.some\(\(c\) => c\.id === hw\.chain\)\) startSlot\(hardwareSlotKey\(hw\.record\), hw\)\n    \}\n  \}, \[mode, hwAccounts, startSlot\]\)/.test(app) &&
       /if \(isCurrent\(\)\) \{\n\s+scanInFlightRef\.current\[key\] = false\n/.test(settled) && !/setChainStates|putSlot\(|loading/.test(settled) &&
       (app.match(/\n  refreshSlotRef\.current = refreshSlot\n/g) ?? []).length === 1 &&
-      /\[key\]: \{ \.\.\.\(s\[key\] \?\? EMPTY_SLOT\), loading: false, error: errMessage\(e\) \},/.test(app))
+      /\[key\]: \{ \.\.\.\(s\[key\] \?\? EMPTY_SLOT\), loading: false, error: scanErrorText\(e, chain\) \},/.test(app))
+  const slotRefresh = between('const refreshSlot = useCallback(', 'refreshSlotRef.current = refreshSlot')
+  check('S19k a whole scan\'s state is stored for the next unlock and shown; one whose balance is low ends before that',
+    /if \(state\.incomplete\?\.balance === true\) \{\n[\s\S]*?\n {12}return\n {10}\}\n[\s\S]*?utxoReceived\([\s\S]*?\n {10}saveStateSnapshot\(key, state\)\n {10}putSlot\(key, \{ account: state,/.test(slotRefresh))
+  check('S19l Refresh all asks for full scans, a Ledger account\'s too', /const refreshAll = useCallback\([\s\S]*?\)\) refreshChain\(chain\)\n[\s\S]*?\)\) refreshHw\(hw\)\n/.test(app))
+  check('S19m a scan is measured from the state shown now', /const baseline = chainStatesRef\.current\[key\]\?\.account \?\? undefined\n/.test(slotRefresh))
+  check('S19n a start goes by what is on screen, else by the copy stored, and is a quick one with either',
+    /let hasSnapshot = chainStatesRef\.current\[key\]\?\.account != null\n/.test(start) && /snapshotMatchesAccount\(snap, account\)\) \{\n\s+hasSnapshot = true\n/.test(start))
+  check('S19o a queued refresh is taken off the queue as it starts', /if \(queued !== undefined\) \{\n\s+delete pendingManualScanRef\.current\[key\]\n/.test(slotRefresh))
+  check('S19p background polls are quick ones, the seed\'s and a Ledger account\'s',
+    /refreshChain\(chain, \{ silent: true, quick: true \}\)/.test(app) && /refreshHw\(hw, \{ silent: true, quick: true \}\)/.test(app) && !/refresh(?:Chain|Hw)\((?:chain|hw), \{ silent: true \}\)/.test(app))
+  check('S19q they come every minute and every ten, and both timers end with the page',
+    /pollEvm\(\)\n {4}\}, 60_000\)/.test(app) && /poll\('slow'\), 600_000\)/.test(app) && /window\.clearInterval\(fast\)\n\s+window\.clearInterval\(slow\)\n/.test(app))
+  check('S19r a background check never shows as loading, and one that fails clears a spinner it found turning',
+    /const isCurrent = \(\) => balanceSeqRef\.current\[key\] === seq\n\s+if \(opts\?\.silent !== true\) \{\n\s+setChainStates\(/.test(slotRefresh) &&
+      /s\[key\]\?\.loading \? \{ \.\.\.s, \[key\]: \{ \.\.\.\(s\[key\] \?\? EMPTY_SLOT\), loading: false \} \} : s,/.test(slotRefresh))
+  check('S19s its failure stays quiet unless a tap was waiting for it',
+    /if \(opts\?\.silent === true && !escalated\) \{\n/.test(slotRefresh) && /if \(opts\?\.silent !== true\) \{\n\s+escalatedRef\.current\[key\] = true\n/.test(slotRefresh))
   const removed = between('const applyHwRecords = useCallback(', 'onHardwareRecordsChange(')
   check('S19h ...and a Ledger account\'s removal orphans its own, with nothing of it left for the same account added again',
     /balanceSeqRef\.current\[key\] = \(balanceSeqRef\.current\[key\] \?\? 0\) \+ 1/.test(removed) &&
       ['scanInFlightRef', 'pendingManualScanRef', 'fullAskedRef', 'escalatedRef', 'lastTotalsRef'].every((r) => removed.includes(`delete ${r}.current[key]`)))
+}
+
+// --- what a scan promises, and nothing here held (2.9.3) ------------------------
+// 61 wrong edits went unnoticed in the review of 2.9.2's checks (2026-12-23),
+// nearly all on older lines. Three would have hidden coins or a payment with
+// nothing else to stop them (S21, S21b, S21c). The rest are S21d to S23e,
+// S19k to S19s and, in check-failover, A2, C4b, C8, F5, G7 to G10, H13, I13,
+// I14, J2c, J4c and L6.
+{
+  const sec = await import('../src/lib/securestore.ts')
+  const raw = await import('../src/lib/rawtxcache.ts')
+  const { getClient } = await import('../src/lib/api.ts')
+  const { saveStateSnapshot, loadStateSnapshot, forgetStateSnapshot } = await import('../src/lib/statecache.ts')
+  const doge = deriveAccount(MNEMONIC, CHAINS.doge)
+  const places = new Map()
+  for (const who of [acct, doge]) for (let b = 0; b <= 1; b++) for (let i = 0; i <= 160; i++) places.set(who.address(b, i).address, `${b}/${i}`)
+  const at = (address, where) => places.get(address) === where
+  /** a data service where usedFn(branch, index) says which addresses were used, each holding 1,000 */
+  const service = (usedFn, more = {}) => ({
+    getTipHeight: async () => 900_000,
+    getAddressStats: async (x) => {
+      const used = usedFn(...(places.get(x) ?? '0/9999').split('/').map(Number))
+      return { balance: { confirmed: used ? 1_000n : 0n, unconfirmed: 0n }, txCount: used ? 1 : 0 }
+    },
+    getAddressUtxos: async () => [],
+    getAddressTxs: async () => [],
+    ...more,
+  })
+  /** the same service, one address of which answers otherwise */
+  const except = (s, where, answer) => ({ ...s, getAddressStats: async (x) => (at(x, where) ? answer(await s.getAddressStats(x)) : s.getAddressStats(x)) })
+  const refused = () => { throw new Error('HTTP 503') }
+  const small = (b, i) => (b === 0 ? i < 24 : i < 4)
+  const s = service(small)
+
+  sec.secureRemove('addrmap')
+  const whole = await scanAccount(acct, s)
+  const paid = except(s, '0/3', (r) => ({ ...r, balance: { ...r.balance, confirmed: r.balance.confirmed + 7_000n } }))
+  const seen = await scanAccount(acct, paid, { quickCheckAgainst: whole })
+  check('S21 a background check sees a payment whose first sight is confirmed, to an address already used (its count of transactions is as it was)',
+    seen.balance.confirmed === whole.balance.confirmed + 7_000n, `${whole.balance.confirmed} then ${seen.balance.confirmed}`)
+  sec.secureRemove('addrmap')
+  await scanAccount(acct, s)
+  const low = await scanAccount(acct, except(s, '0/3', refused))
+  check('S21b a scan that couldn\'t read an address it knows says its balance may be low, and a whole one doesn\'t',
+    low.incomplete?.balance === true && low.balance.confirmed === whole.balance.confirmed - 1_000n && whole.incomplete?.balance === false, `${low.balance.confirmed} of ${whole.balance.confirmed}`)
+  {
+    // 0/3 was used and is empty now; a scan can't read it, and says its balance may be low
+    const asked = { n: 0 }
+    const emptied = except(s, '0/3', (r) => ({ ...r, balance: { confirmed: 0n, unconfirmed: 0n } }))
+    const counted = { ...emptied, getAddressStats: (x) => (asked.n++, emptied.getAddressStats(x)) }
+    // ...nor list its coins or its history, which that check doesn't read again
+    const unread = (list) => async (x) => (at(x, '0/3') ? refused() : list(x))
+    const marked = await scanAccount(acct, { ...except(emptied, '0/3', refused), getAddressUtxos: unread(emptied.getAddressUtxos), getAddressTxs: unread(emptied.getAddressTxs) })
+    const settled = await scanAccount(acct, counted, { quickCheckAgainst: marked })
+    const still = await scanAccount(acct, except(emptied, '0/3', refused), { quickCheckAgainst: marked })
+    const found = await scanAccount(acct, s, { quickCheckAgainst: marked })
+    const untouched = await scanAccount(acct, emptied, { quickCheckAgainst: settled })
+    check('S21g the next background check that reads every address and finds what is shown takes that mark away, at 30 requests and with everything else as it was, the marks of coins and history it didn\'t read included: it stood until the balance next moved, for days. While an address still can\'t be read the mark stays, one that holds coins after all has them counted, and with no mark the state is handed back as it is',
+      marked.incomplete?.balance === true && settled.incomplete.balance === false && settled.balance === marked.balance && settled.txs === marked.txs && marked.incomplete.utxos === true && settled.incomplete.utxos === true && settled.incomplete.history === marked.incomplete.history && marked.incomplete.history === true && asked.n === 30 &&
+        still.incomplete?.balance === true && found.incomplete?.balance === false && found.balance.confirmed === whole.balance.confirmed && untouched === settled,
+      `${JSON.stringify(marked.incomplete)} then ${JSON.stringify(settled.incomplete)}, ${asked.n} asked; still ${still.incomplete?.balance}; found ${found.balance.confirmed}`)
+  }
+  sec.secureRemove('addrmap')
+  addrcache.update(acct.xpubs.xpub, { receive: [60], change: [] })
+  const far = await scanAccount(acct, service((b, i) => (b === 0 ? i < 4 || i === 60 : i < 2)))
+  sec.secureRemove('addrmap')
+  check('S21c an address the wallet knows as used is read though more than twenty unused ones lie before it',
+    far.balance.confirmed === 7_000n && far.addresses.some((x) => x.used && x.branch === 0 && x.index === 60), `${far.balance.confirmed} of 7000`)
+
+  // the change side as well, which has a list and a frontier of its own
+  await scanAccount(acct, s)
+  const lowChange = await scanAccount(acct, except(s, '1/2', refused))
+  check('S21h a change address that couldn\'t be read makes the balance as uncertain as a receiving one does',
+    lowChange.incomplete?.balance === true && lowChange.balance.confirmed === whole.balance.confirmed - 1_000n, `${lowChange.incomplete?.balance}, ${lowChange.balance.confirmed} of ${whole.balance.confirmed}`)
+  sec.secureRemove('addrmap')
+  const moreChange = service((b, i) => (b === 0 ? i < 2 : i < 6))
+  await scanAccount(acct, moreChange)
+  const lowBeyond = await scanAccount(acct, except(moreChange, '1/5', refused)).catch((e) => ({ err: e.message }))
+  check('S21i ...one past the last receiving address that was used too: the scan goes on without it, and doesn\'t fail',
+    lowBeyond.incomplete?.balance === true && lowBeyond.balance.confirmed === 7_000n, lowBeyond.err ?? `${lowBeyond.balance.confirmed} of 8000`)
+  sec.secureRemove('addrmap')
+  addrcache.update(acct.xpubs.xpub, { receive: [], change: [60] })
+  const farChange = await scanAccount(acct, service((b, i) => (b === 1 ? i < 4 || i === 60 : i < 2)))
+  sec.secureRemove('addrmap')
+  check('S21j a change address the wallet knows as used is read past a gap of unused ones too (S21c)',
+    farChange.balance.confirmed === 7_000n && farChange.addresses.some((x) => x.used && x.branch === 1 && x.index === 60), `${farChange.balance.confirmed} of 7000`)
+  await scanAccount(acct, s)
+  const lastUnread = await scanAccount(acct, except(s, '0/23', refused))
+  sec.secureRemove('addrmap')
+  check('S21k an address the wallet knows as used stays used when it couldn\'t be read: it isn\'t offered to receive on again',
+    lastUnread.nextReceive.index === 24 && lastUnread.addresses.some((x) => x.branch === 0 && x.index === 23 && x.used), `next is ${lastUnread.nextReceive.index}`)
+  addrcache.update(acct.xpubs.xpub, { receive: [60], change: [] })
+  const past = await scanAccount(acct, except(service((b, i) => b === 0 && (i < 4 || i === 60 || i === 75)), '0/60', refused))
+  sec.secureRemove('addrmap')
+  check('S21l ...and counts as used for the gap: twenty more are read after it, and the one at 75 is found',
+    past.addresses.some((x) => x.branch === 0 && x.index === 75 && x.used), `${past.balance.confirmed}`)
+  await scanAccount(acct, s)
+  const with3 = (confirmed, unconfirmed) => except(s, '0/3', (r) => ({ ...r, balance: { confirmed: r.balance.confirmed + confirmed, unconfirmed } }))
+  const pendingIn = await scanAccount(acct, with3(0n, 5_000n))
+  const arrived = await scanAccount(acct, with3(5_000n, 0n), { quickCheckAgainst: pendingIn })
+  sec.secureRemove('addrmap')
+  check('S21m a background check sees a pending payment confirm, though the sum of the two figures is what it was',
+    arrived.balance.confirmed === pendingIn.balance.confirmed + 5_000n && arrived.balance.unconfirmed === 0n, `${arrived.balance.confirmed} and ${arrived.balance.unconfirmed} pending`)
+
+  const TIP = 'kailah.tipcache.v1'
+  const dead = service(small, { getTipHeight: async () => { throw new TypeError('Load failed') } })
+  store.set(TIP, JSON.stringify({ btc: { h: 899_000, at: 0 } }))
+  const known = await scanAccount(acct, dead).catch((e) => ({ err: e.message }))
+  store.delete(TIP)
+  const none = await scanAccount(acct, dead).then(() => null, (e) => e)
+  check('S21d with the chain\'s height unreadable a scan goes on from the last one known, however old; with none known it fails', known.tipHeight === 899_000 && none !== null, known.err ?? `${known.tipHeight}`)
+  const tipsAsked = async (age) => {
+    let tips = 0
+    store.set(TIP, JSON.stringify({ btc: { h: 899_000, at: Date.now() - age } }))
+    await scanAccount(acct, service(small, { getTipHeight: async () => (tips++, 900_000) }))
+    return tips
+  }
+  const [stale, fresh] = [await tipsAsked(601_000), await tipsAsked(590_000)]
+  store.delete(TIP)
+  check('S21e a stored height serves for ten minutes and is asked for again after', stale === 1 && fresh === 0, `${stale} asked at 601 s, ${fresh} at 590 s`)
+
+  // funding transactions on the device: one a coin still needs, one nothing needs
+  const hexOf = (k) => `01000000${'00'.repeat(20)}${k.toString(16).padStart(8, '0')}00000000`
+  const [keep, gone] = [hexOf(1), hexOf(2)].map((hex) => ({ hex, id: raw.txidOfRawHex(hex) }))
+  const dogeService = service((b, i) => b === 0 && i < 2, {
+    rawTxPruner: getClient(CHAINS.doge).rawTxPruner,
+    getAddressUtxos: async (x) => (at(x, '0/0') ? [{ txid: keep.id, vout: 0, value: 1_000n, confirmed: true, rawTxHex: keep.hex }] : []),
+  })
+  const leftAfter = async (client, opts) => {
+    sec.secureRemove('rawtxs')
+    raw.clearRawTxCache()
+    for (const t of [keep, gone]) raw.rememberRawTx(t.id, t.hex, { session: sec.storeSession(), chain: 'doge' })
+    await raw.rawTxWritesSettled()
+    await scanAccount(doge, client, opts)
+    await raw.rawTxWritesSettled()
+    const held = (sec.secureGet('rawtxs')?.t ?? []).map((e) => e[0])
+    return `${held.includes(keep.id) ? 'kept' : 'lost'} ${held.includes(gone.id) ? 'kept' : 'let go'}`
+  }
+  sec.secureRemove('addrmap')
+  const byWhole = await leftAfter(dogeService)
+  const byLow = await leftAfter(except(dogeService, '0/1', refused))
+  const byStranger = await leftAfter(dogeService, { persist: () => false })
+  check('S21f funding transactions are let go of by a whole scan alone: not by one an address\'s balance is missing from, nor by one whose account is no longer the caller\'s',
+    byWhole === 'kept let go' && byLow === 'kept kept' && byStranger === 'kept kept', `whole: ${byWhole}; low: ${byLow}; not the caller's: ${byStranger}`)
+  sec.secureRemove('rawtxs')
+  raw.clearRawTxCache()
+
+  sec.secureRemove('statecache')
+  const A = (branch, index, used) => ({ address: acct.address(branch, index).address, branch, index, used })
+  const row = (o) => ({ txid: 'ab'.repeat(32), direction: 'in', amount: 1_000n, fee: null, time: 1_760_000_000, height: 900_000, confirmations: 11, pending: false, bumpable: false, counterparty: null, ...o })
+  const st = {
+    balance: { confirmed: 5_000n, unconfirmed: -1_200n }, addresses: [A(0, 0, true), A(1, 0, true), A(0, 1, false), A(1, 1, false)],
+    nextReceive: A(0, 1, false), nextChange: A(1, 1, false), utxos: [], rawTxs: [], tipHeight: 900_010,
+    txs: [
+      row({}),
+      row({ txid: 'cd'.repeat(32), direction: 'out', amount: -1_200n, fee: 200n, time: 1_760_000_100, height: null, confirmations: 0, pending: true, bumpable: true, counterparty: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh' }),
+      row({ txid: 'ef'.repeat(32), partial: true }),
+    ],
+    incomplete: { balance: false, utxos: false, history: false },
+  }
+  const holding = (sats) => ({ ...st, balance: { confirmed: sats, unconfirmed: 0n } })
+  const plain = (v) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? `${x}n` : x !== null && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([m], [n]) => (m < n ? -1 : 1))) : x))
+  saveStateSnapshot('btc', st)
+  const back = plain(loadStateSnapshot('btc'))
+  const want = plain({ ...st, txs: st.txs.map((t) => ({ ...t, bumpable: false })), incomplete: { balance: false, utxos: true }, snapshot: true })
+  check('S22 the copy an unlock starts from is the state that was stored, field for field: coins still pending, amounts marked unknown, and no Speed up until a scan', back === want, back === want ? '' : back.slice(0, 300))
+  saveStateSnapshot('btc', { ...holding(1n), incomplete: { balance: true, utxos: false, history: false } })
+  check('S22b ...one whose balance may be low is never stored over it', loadStateSnapshot('btc')?.balance.confirmed === 5_000n)
+  const before = loadStateSnapshot('btc-testnet')
+  saveStateSnapshot('btc-testnet', holding(9n))
+  check('S22c ...each chain has a copy of its own, a test network too', before === null && loadStateSnapshot('btc')?.balance.confirmed === 5_000n && loadStateSnapshot('btc-testnet')?.balance.confirmed === 9n)
+  saveStateSnapshot('hw:x', st)
+  const there = await sec.securePersisted('statecache') && loadStateSnapshot('hw:x') !== null
+  forgetStateSnapshot('hw:x')
+  await sec.securePersisted('statecache')
+  sec.lockSecureStore()
+  await sec.unlockSecureStore(MNEMONIC)
+  check('S22d ...a removed Ledger account\'s goes with it, from the disk too, and no other', there && loadStateSnapshot('hw:x') === null && loadStateSnapshot('btc') !== null)
+  check('S22e ...and one whose change address is a receive address is refused', snapshotMatchesAccount(st, acct) && !snapshotMatchesAccount({ ...st, nextChange: A(0, 1, false) }, acct))
+  sec.secureRemove('statecache')
 }
 
 // --- a card whose history came back short says so (2.9.2) ---------------------
@@ -1090,6 +1315,30 @@ check('tampered blob is rejected (reads empty, no throw)', addrcache.get(acct.xp
   check('S20d the copy stored for the next unlock remembers that its list was short, and the card goes on saying so; a whole one says nothing',
     keptShort.incomplete.history === true && card(keptShort).includes(NOTE) && card(keptShort).includes('Received') && card(keptNone).includes(NOTE) && !card(keptNone).includes('No activity yet.') &&
       keptWhole.incomplete.history === undefined && !card(keptWhole).includes('Some activity') && [keptShort, keptNone, keptWhole].every((k) => k.snapshot === true && k.incomplete.utxos === true && k.incomplete.balance === false))
+
+  // the card itself, as markup (2.9.3)
+  const html = (slot, chain = CHAINS.btc) =>
+    renderToStaticMarkup(createElement(ChainCard, {
+      chain, account: acct, state: { account: null, loading: false, error: null, ...slot }, price: undefined, priceHistory: [],
+      onRefresh: noop, onReceive: noop, onSend: noop, onBuy: noop, onSelectTx: noop,
+    }))
+  const words = (h) => h.replace(/<[^>]+>/g, ' ').replace(/&#x27;|&rsquo;/g, '’').replace(/\s+/g, ' ')
+  const held = {
+    ...scanned({}), balance: { confirmed: 150_000_000n, unconfirmed: 25_000_000n },
+    nextReceive: { address: acct.address(0, 7).address, branch: 0, index: 7, used: false }, nextChange: { address: acct.address(1, 0).address, branch: 1, index: 0, used: false },
+  }
+  const loaded = html({ account: held })
+  check('S23 the card offers the next unused address', loaded.includes(`title="${acct.address(0, 7).address}"`) && !loaded.includes(acct.address(0, 0).address))
+  check('S23b ...its balance is what is confirmed, and what is pending has a line of its own',
+    /\b1\.5\d* BTC/.test(words(loaded)) && words(loaded).includes('+0.25 BTC pending') && !/1\.75/.test(words(loaded)), words(loaded).slice(0, 80))
+  const leaving = words(html({ account: { ...held, balance: { confirmed: 150_000_000n, unconfirmed: -25_000_000n } } }))
+  check('S23f ...what is on its way out as well as what is coming in', /[\u2212-]0\.25 BTC pending/.test(leaving), leaving.slice(0, 80))
+  const again = html({ account: held, loading: true })
+  check('S23c ...which stays on screen while the card is refreshed; only one never read shows a placeholder',
+    !again.includes('skeleton') && /\b1\.5\d* BTC/.test(words(again)) && html({ loading: true }).includes('skeleton'))
+  const failed = html({ account: held, error: 'the reason' })
+  check('S23d a real network\'s failed refresh says why, beside the last balance', failed.includes('role="alert"') && words(failed).includes('the reason') && /\b1\.5\d* BTC/.test(words(failed)))
+  check('S23e ...and a practice card\'s calm note carries the scan\'s own words', /class="chain-note" role="status" title="the reason"/.test(html({ account: held, error: 'the reason' }, CHAINS['btc-testnet'])))
 }
 
 console.log(failures === 0 ? '\nAll checks passed' : `\n${failures} CHECK(S) FAILED.`)

@@ -95,7 +95,8 @@ export default function EvmCard({
                 {usd !== null && chain.mainnet ? ` (${formatUsd(usd)})` : ''}
               </div>
             )}
-            {(gas ?? 0n) === 0n && token === 0n && (
+            {/* never over a payment listed below, which can be newer than the balance */}
+            {(gas ?? 0n) === 0n && token === 0n && txs.length === 0 && (
               <p className="zero-state">Nothing here yet — tap Receive to get your address.</p>
             )}
           </>
@@ -112,7 +113,7 @@ export default function EvmCard({
                 {gasUsd !== null && chain.mainnet ? ` (${formatUsd(gasUsd)})` : ''}
               </div>
             )}
-            {token === 0n && (gas ?? 0n) === 0n && (
+            {token === 0n && (gas ?? 0n) === 0n && txs.length === 0 && (
               <p className="zero-state">Nothing here yet — tap Receive to get your address.</p>
             )}
           </>
@@ -128,7 +129,8 @@ export default function EvmCard({
         </div>
       )}
 
-      {lookupFailed === true && !loading && (
+      {/* never beside an error, which says as much of the whole refresh */}
+      {lookupFailed === true && error === null && !loading && (
         <p className="zero-state" role="status">
           Some activity couldn&rsquo;t load just now; the wallet will try again. The balance above
           isn&rsquo;t affected.

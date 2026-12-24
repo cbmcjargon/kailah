@@ -488,6 +488,56 @@ console.log('--- E. simulation, staleness, rate limits, the quote itself ---')
   const busy = await rejects(() => quoteFor('sol-to-usdc'))
   check('E a 429 from Jupiter says "busy" in plain words', /busy right now/.test(busy?.message ?? ''), busy?.message?.slice(0, 60))
 
+  // A service that takes the request and never answers, or sends its headers
+  // and then nothing: the form waited without end, or an old quote stood on
+  // (review 2026-12-24). The deadline is shortened here to prove it is used.
+  {
+    resetWorld('sol-to-usdc')
+    const usual = globalThis.fetch
+    const deadline = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout')
+    const asked = []
+    const given = []
+    const late = {}
+    try {
+      Object.defineProperty(AbortSignal, 'timeout', { configurable: true, writable: true, value: (ms) => {
+        given.push(ms)
+        const c = new AbortController()
+        setTimeout(() => c.abort(new DOMException('signal timed out', 'TimeoutError')), 60)
+        return c.signal
+      } })
+      for (const [what, answer] of Object.entries({
+        silent: (init) => new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal.reason))),
+        'cut off': (init) => Promise.resolve(new Response(new ReadableStream({ start(c) {
+          c.enqueue(new TextEncoder().encode('{"inAmount":'))
+          init?.signal?.addEventListener('abort', () => c.error(new DOMException('Fetch is aborted', 'AbortError')))
+        } }), { status: 200 })),
+      })) {
+        globalThis.fetch = (url, init) => {
+          asked.push({ signal: init?.signal instanceof AbortSignal, cache: init?.cache })
+          return answer(init)
+        }
+        late[what] = await Promise.race([rejects(() => quoteFor('sol-to-usdc')), new Promise((r) => setTimeout(() => r(new Error('still waiting')), 3_000))])
+      }
+    } finally {
+      Object.defineProperty(AbortSignal, 'timeout', deadline)
+      globalThis.fetch = usual
+    }
+    const NET = "Couldn't reach the swap service right now. Your coins are safe; try again in a few minutes."
+    check('E a service that never answers, or stops in the middle of an answer, is given up after 15 seconds, under the form\'s 20 s refresh, and the form says the service couldn\'t be reached',
+      late.silent?.message === NET && late['cut off']?.message === NET && given.join() === '15000,15000' && asked.every((a) => a.signal && a.cache === 'no-store'), JSON.stringify({ given, asked, silent: late.silent?.message, cut: late['cut off']?.message }).slice(0, 400))
+
+    globalThis.fetch = () => Promise.resolve(new Response(JSON.stringify({ error: `Made-up reason ${'x'.repeat(5_000)}` }), { status: 400 }))
+    const wordy = await rejects(() => quoteFor('sol-to-usdc'))
+    const wordless = {}
+    for (const [what, body, status] of [['a code alone', { error: { code: 7 } }, 400], ['a code alone, with a 200', { error: { code: 7 } }, 200], ['nothing', {}, 500], ['null', null, 200], ['a word', 'ok', 200]]) {
+      globalThis.fetch = () => Promise.resolve(new Response(JSON.stringify(body), { status }))
+      wordless[what] = (await rejects(() => quoteFor('sol-to-usdc')))?.message
+    }
+    globalThis.fetch = usual
+    check('E what the service says in its refusal is cut short on the form, and one in no words of its own reads as a service that couldn\'t be reached ("[object Object]", or a line of code, stood there)',
+      wordy?.message === `The swap service refused: ${`Made-up reason ${'x'.repeat(5_000)}`.slice(0, 200)}` && Object.values(wordless).every((m) => m === NET), `${wordy?.message?.length}; ${JSON.stringify(wordless)}`.slice(0, 500))
+  }
+
   resetWorld('sol-to-usdc')
   world.build.inAmount = '1'
   const wrongAmt = await rejects(() => quoteFor('sol-to-usdc'))
@@ -955,8 +1005,17 @@ console.log('--- L. the 2026-10-27 audit: shortfalls in plain words, the form\'s
   const swapForm = readFileSync(new URL('../src/components/SolSwapModal.tsx', import.meta.url), 'utf8')
   check('L5 the form\'s quote sequence moves on before any early return, so a quote in flight can\'t land on a cleared amount (BM20)',
     /useEffect\(\(\) => \{\n    const seq = \+\+quoteSeqRef\.current/.test(swapForm))
+  check('L5d an amount refused over a balance that has since been read higher is asked about then: the form stood still, with no quote and Continue off, until the amount was typed again (review 2026-12-24)',
+    /const key = `\$\{amountStr\}\|\$\{direction\}\|\$\{requote\}\|\$\{overBalance \|\| solShort\}`\n/.test(swapForm) && /\n  \}, \[amountStr, direction, chain, requote, refreshTick, overBalance, solShort\]\)\n/.test(swapForm) &&
+      /if \(parsedAmount === null \|\| overBalance \|\| solShort\) \{/.test(swapForm))
   check('L5b Continue takes only the quote for what the form says now (direction and amount) (BM20)',
     /quote\.direction !== direction \|\| quote\.inAmount !== parsedAmount\) return/.test(swapForm))
+  // the notice "an earlier swap may still go through" keeps its own step, so
+  // with the quote gone meanwhile Continue returned and the button did nothing
+  const again = /onSendAgain=\{\(\) => \{\s*(?:\/\/[^\n]*\n\s*)*setStep\(\{ kind: 'form' \}\)\n\s*handleContinue\(\)\n\s*\}\}/
+  const inContinue = /const handleContinue = \(\) => \{([\s\S]*?)\n  \}\n/.exec(swapForm)?.[1] ?? ''
+  check('L5e "Swap again" on the notice of an earlier swap goes back to the form first, then on from it: with the quote gone (a balance read since that no longer covers the amount) the button did nothing at all (review 2026-12-24)',
+    again.test(swapForm) && swapForm.match(/onSendAgain=/g)?.length === 1 && /^\s*(?:\/\/[^\n]*\n\s*)*if \(quote === null \|\| [^\n]*\) return\n/.test(inContinue), JSON.stringify(inContinue.slice(0, 220)))
   check('L5c the review and success screens label the swap by its own direction, not the toggle (BM20)',
     /step\.prepared\.direction : direction/.test(swapForm) && /rs\.fmtIn\(step\.prepared\.inAmount\)\} \{rs\.inSymbol\}/.test(swapForm) && !/\{fmtIn\(step\.prepared/.test(swapForm))
   check('L6 the form checks the SOL the swap surely needs before quoting (BM21; the floor itself is G2)',

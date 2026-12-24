@@ -20,8 +20,10 @@
 //      recorded while the clock ran fast is dated now at the next check, so
 //      it holds one window, not until the clock catches up (audit
 //      2026-12-16, utxo-3);
-//   E. the providers' txSeen: an explicit 404 is "not seen", a 200 is
-//      "seen", anything else throws (and so blocks);
+//   E. the providers' txSeen: an explicit 404 is "not seen", a 200 that
+//      holds the transaction asked about is "seen", anything else throws
+//      (and so blocks), a 200 with anything else in it included (review
+//      2026-12-24);
 //   I. lost answers (bug audit 2026-10-27, BH1/BM1/BM2/BM3/BM11): esplora asks
 //      /tx/:txid (its /status path says 200 for anything); an attempt whose
 //      broadcast failed and then landed is REPORTED before any new send
@@ -77,6 +79,16 @@
 //      retry that forgets to say it; the address it pays (the swap network's
 //      of the hour) is never written to the send log, whatever the outcome,
 //      while an ordinary send still records its own.
+//   V. an answer that isn't the network's own (review 2026-12-24). Only one
+//      that names this transaction is a yes, and only a refusal the network
+//      itself words is a no: a gateway's JSON, a maintenance page sent as a
+//      200, another transaction's id or a half answer is neither, so the
+//      record stays, marked failed, the next send waits, and no screen says
+//      "Sent" or "Nothing was sent". A lookup answered that way says nothing
+//      of the transaction and ends no hold. And a clock put back: TRON's
+//      attempts are dated now like the others' (V4), and a server that was
+//      resting is asked again (V8). TRON is V1 to V4, Solana V5 to V8, the
+//      Ethereum-type networks V9; Bitcoin, Dogecoin and Litecoin are E and I5g.
 const store = new Map()
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -88,8 +100,14 @@ const { unlockSecureStore, lockSecureStore } = await import('../src/lib/securest
 const ledger = await import('../src/lib/pending.ts')
 const evm = await import('../src/lib/evm.ts')
 const sol = await import('../src/lib/sol.ts')
+// the pace the wallet keeps with TronGrid is check-amounts B12's; here it only made the suite wait
+Object.assign((await import('../src/lib/tron.ts')).tronTuning, { gapMs: 0, v1GapMs: 0 })
 const solLib = await import('micro-sol-signer')
 const { keccak256 } = await import('viem')
+const { base58 } = await import('@scure/base')
+
+/** what a Solana server answers a broadcast it took with: the id of those bytes, their first signature */
+const sigOf = (signed) => base58.encode(Buffer.from(signed, 'base64').subarray(1, 65))
 
 const MN = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 let failures = 0
@@ -358,7 +376,7 @@ globalThis.fetch = async (_url, init) => {
       if (net.send === 'rejected') return reply(id, { error: { code: -32000, message: 'insufficient funds for gas * price + value' } })
       if (net.send === 'known') return reply(id, { error: { code: -32000, message: 'already known' } })
       if (net.send === 'nonce-low') return reply(id, { error: { code: -32000, message: 'nonce too low: next nonce 8, tx nonce 7' } })
-      return reply(id, { result: params[0].slice(0, 66) })
+      return reply(id, { result: keccak256(params[0]) })
     case 'eth_getBalance': return reply(id, { result: '0xde0b6b3a7640000' })
     case 'eth_call': return reply(id, { result: '0x' + '0'.repeat(64) })
     case 'eth_getBlockByNumber': return reply(id, { result: BLOCK })
@@ -370,7 +388,7 @@ globalThis.fetch = async (_url, init) => {
     case 'sendTransaction':
       if (s.send === 'neterr') throw new TypeError('fetch failed')
       if (s.send && s.send !== 'ok') return reply(id, { error: { code: -32002, message: SOL_ERR[s.send] } })
-      return reply(id, { result: 'sig' })
+      return reply(id, { result: s.sig ?? sigOf(params[0]) })
     case 'getBlockHeight': return reply(id, { result: s.height ?? 1 })
     case 'getEpochInfo': return reply(id, { result: { blockHeight: s.height ?? 1, absoluteSlot: (s.height ?? 1) + 22_000_000, epoch: s.epoch ?? 500 } })
     case 'getMultipleAccounts': return reply(id, { result: { context: { slot: 1 }, value: params[0].map((_, i) => s.stakeAccounts?.[i] ?? null) } })
@@ -637,7 +655,7 @@ console.log('--- F. TRON entries and wiring (audit H2) ---')
 console.log('--- G. Solana: re-sending the same bytes (audit M7) ---')
 {
   const devnet = sol.SOL_CHAINS['sol-devnet']
-  net.sol = { send: 'ok' }
+  net.sol = { send: 'ok', sig: 'sigA' }
   check('G1 a resend the node accepts returns the same signature', (await sol.rebroadcastSol(devnet, 'sigA', 'AAAA')) === 'sigA')
   net.sol = { send: 'processed' }
   check('G2 "already processed" means the first try landed: success, same signature', (await sol.rebroadcastSol(devnet, 'sigA', 'AAAA')) === 'sigA')
@@ -865,21 +883,55 @@ console.log('--- E. the providers\' txSeen ---')
 {
   const { EsploraProvider } = await import('../src/lib/esplora.ts')
   const { BlockcypherProvider } = await import('../src/lib/blockcypher.ts')
+  const { BitcoreProvider } = await import('../src/lib/bitcore.ts')
   const { CHAINS } = await import('../src/lib/networks.ts')
   const realFetch = globalThis.fetch
+  const ID = 'a'.repeat(64)
   const providers = [
     ['esplora', new EsploraProvider({ name: 'mock', kind: 'esplora', base: 'https://esplora.invalid/api', pageSize: 50 }, CHAINS.btc)],
     ['blockcypher', new BlockcypherProvider({ name: 'blockcypher', kind: 'blockcypher', base: 'https://api.blockcypher.com/v1/doge/main' }, CHAINS.doge)],
+    ['bitcore', new BitcoreProvider({ name: 'bitcore', kind: 'bitcore', base: 'https://api.bitcore.io/api/DOGE/mainnet' }, CHAINS.doge)],
   ]
   for (const [name, p] of providers) {
-    globalThis.fetch = async () => new Response(name === 'esplora' ? '{"confirmed":false}' : '{"hash":"x"}', { status: 200 })
-    check(`E ${name}: 200 → seen`, (await p.txSeen('a'.repeat(64))) === true)
+    const field = name === 'blockcypher' ? 'hash' : 'txid'
+    const says = (body) => { globalThis.fetch = async () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status: 200 }) }
+    says({ [field]: ID, status: { confirmed: false } })
+    check(`E ${name}: a 200 that holds the transaction → seen`, (await p.txSeen(ID)) === true)
+    says({ [field]: ID.toUpperCase() })
+    check(`E ${name}: ...in capitals too`, (await p.txSeen(ID).catch((e) => e)) === true)
+    // each of these read as "seen" until 2026-12-24: a payment that never went out was said to have landed
+    const odd = {
+      'a maintenance page': '<!doctype html><title>Back soon</title>', 'a line of text': 'Down for maintenance', nothing: '', null: 'null', 'an empty object': {},
+      "a gateway's JSON": { message: 'API rate limit exceeded' }, "another transaction's": { [field]: 'b'.repeat(64) }, 'a status with no id': { confirmed: false },
+    }
+    const wrong = []
+    for (const [what, body] of Object.entries(odd)) {
+      says(body)
+      const r = await p.txSeen(ID).then((v) => `said ${v}`, () => 'throws')
+      if (r !== 'throws') wrong.push(`${what}: ${r}`)
+    }
+    check(`E ${name}: a 200 with anything else in it → throws (the ledger blocks), never "seen" (review 2026-12-24)`, wrong.length === 0, wrong.join('; '))
     globalThis.fetch = async () => new Response('Transaction not found', { status: 404 })
     check(`E ${name}: 404 → not seen`, (await p.txSeen('a'.repeat(64))) === false)
     globalThis.fetch = async () => new Response('busy', { status: 503 })
     check(`E ${name}: 503 → throws (the ledger blocks)`, (await rejects(() => p.txSeen('a'.repeat(64)))) !== null)
     globalThis.fetch = async () => { throw new TypeError('Load failed') }
     check(`E ${name}: a network failure → throws (the ledger blocks)`, (await rejects(() => p.txSeen('a'.repeat(64)))) !== null)
+  }
+  {
+    // what a broadcast it refused, or answered with no JSON, hands to the failure card
+    const { replacementFloorFrom } = await import('../src/lib/utxosend.ts')
+    const bc = providers.find(([name]) => name === 'blockcypher')[1]
+    const refusedWith = async (body, status = 400) => {
+      globalThis.fetch = async () => new Response(body, { status })
+      return (await rejects(() => bc.broadcast('00')))?.message ?? 'taken'
+    }
+    const long = await refusedWith(JSON.stringify({ error: `Error validating transaction: ${'x'.repeat(5_000)}` }))
+    const floor = await refusedWith(JSON.stringify({ error: `Error validating transaction: insufficient fee, rejecting replacement ${'c'.repeat(64)}${' and then some'.repeat(30)}; less fees than conflicting txs; 0.5 < 1.25` }))
+    const page = await refusedWith('<html>Back soon</html>', 200)
+    const nothing = await refusedWith('null', 200)
+    check('E2 blockcypher: a refusal\'s text is cut at 300 characters, as the other services\' is, but the fee a replacement must beat is kept; a 200 that holds no transaction is no broadcast, and shows nothing of itself',
+      long.length === 300 && floor.length <= 300 && replacementFloorFrom(floor, 8) === 125_000_000n && page === 'Broadcast response did not include a transaction hash' && nothing === page, JSON.stringify([long.length, floor, page, nothing]))
   }
   globalThis.fetch = realFetch
 }
@@ -944,10 +996,29 @@ console.log('--- I. lost answers: the guard after a failed broadcast (bug audit 
   r = await utxo.broadcastUtxo(client(async () => { throw new Error('mempool.space broadcast failed (HTTP 502)') }), CHAINS.btc, built).catch((e) => e)
   check('I5c anything unclear keeps the record, marked failed', r instanceof utxo.UtxoBroadcastError && r.definite === false && ledger.pendingUtxo('btc')[0]?.failed === true)
   await clearUtxo()
-  r = await utxo.broadcastUtxo(client(async () => 'Transaction received but held for review. To release it within 10 minutes, verify your wallet at https://example.invalid/verify'), CHAINS.btc, built).catch((e) => e)
-  const r5e = await utxo.broadcastUtxo(client(async () => '6'.repeat(64)), CHAINS.btc, built).catch((e) => e)
-  check('I5g a send resolves the signed transaction\'s own id, never the data service\'s answer: a line of text, or another id, answered with a 200 is not what the Sent screen shows, copies or links (audit 2026-12-16, utxo-2)',
-    r === built.txid && r5e === built.txid, `${String(r).slice(0, 40)} | ${String(r5e).slice(0, 16)}`)
+  // A 200 says the service answered, not that the network has it. "Sent" stood
+  // over a payment that never went out when a maintenance page came back as
+  // one; its text once reached the Sent screen as the id (audit 2026-12-16,
+  // utxo-2). Only this transaction's own id is a yes (review 2026-12-24).
+  {
+    const VERIFY = 'Transaction received but held for review. To release it within 10 minutes, verify your wallet at https://example.invalid/verify'
+    const odd = { 'a line of text': VERIFY, "another transaction's id": '6'.repeat(64), 'a maintenance page': '<!doctype html><title>Back soon</title>', nothing: '', 'words that read as a refusal': 'insufficient fee', 'words that read as known': 'txn-already-in-mempool', 'a refusal that names it': `Transaction ${built.txid} was not accepted`, 'no text at all': undefined }
+    const wrong = []
+    for (const [what, answer] of Object.entries(odd)) {
+      await clearUtxo()
+      const x = await utxo.broadcastUtxo(client(async () => answer), CHAINS.btc, built).catch((e) => e)
+      const held = ledger.pendingUtxo('btc')
+      const ok = x instanceof utxo.UtxoBroadcastError && x.definite === false && held.length === 1 && held[0].failed === true &&
+        !/verify|Back soon|insufficient|already-in|not accepted|6666/.test(x.message) && /can't tell whether the network has it/.test(x.message)
+      if (!ok) wrong.push(`${what}: ${String(x?.message ?? x).slice(0, 90)} (${held.length} on record${held[0]?.failed === true ? ', failed' : ''})`)
+    }
+    check('I5g an answer with a 200 that isn\'t this transaction\'s id is no word on it: the wallet says it can\'t tell, the record is kept and marked failed, never "Sent" nor "Nothing was sent", and none of the service\'s text on the screen (review 2026-12-24)',
+      wrong.length === 0, wrong.join(' | '))
+    await clearUtxo()
+    const own = []
+    for (const answer of [built.txid, `${built.txid.toUpperCase()}\n`]) own.push(await utxo.broadcastUtxo(client(async () => answer), CHAINS.btc, built).catch((e) => e))
+    check('I5g2 ...while its own id is a yes, with a line end or in capitals too, and what a send resolves is the id of the bytes the wallet signed', own.every((x) => x === built.txid) && ledger.pendingUtxo('btc').every((p) => p.failed !== true), own.map((x) => String(x?.message ?? x).slice(0, 40)).join(' | '))
+  }
   await clearUtxo()
   await ledger.recordPending({ kind: 'utxo', chainId: 'btc', txid: '4'.repeat(64), to: 'x', ts: Date.now() })
   await utxo.broadcastUtxo(client(async () => '5'.repeat(64)), CHAINS.btc, { txid: '5'.repeat(64), hex: '00', toAddress: 'bc1qpayee' }, { replaces: '4'.repeat(64) })
@@ -991,7 +1062,7 @@ console.log('--- I. lost answers: the guard after a failed broadcast (bug audit 
     if (a === '429json') return j({ error: { code: -32005, message: 'rate limit exceeded' } }, 429)
     if (a === 'refused') return j({ error: { code: -32000, message: 'insufficient funds for gas * price + value' } })
     if (a === 'known') return j({ error: { code: -32010, message: 'AlreadyKnown' } })
-    return j({ result: '0x' + '00'.repeat(32) })
+    return j({ result: keccak256(body.params[0]) })
   }
   const [R1, R2] = CH.rpcs
   const prep = (extra = {}) => prepareEvmSend({ chain: CH, key, to: '0x000000000000000000000000000000000000dEaD', amount: 1000n, asset: 'gas', ...extra })
@@ -1265,7 +1336,7 @@ console.log('--- K. the Solana stake view (bug audit 2026-10-27, BL26) ---')
   check('K2b ...and refuses when the fresh read says it is still cooling down', /cooling down/.test(early?.message ?? ''), early?.message?.slice(0, 60))
   const { readFileSync } = await import('node:fs')
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
-  check('K3 a stake that is activating or winding down is re-read on quick polls (its state changes at the epoch, no balance moving)', /prev\.txs\.length === 0 \|\| stakeMoving \|\| unread\)/.test(app))
+  check('K3 a stake that is activating or winding down is re-read on quick polls (its state changes at the epoch, no balance moving)', /prev\.txs\.length === 0 \|\| stakeMoving \|\| due > 0 \|\| unread\)/.test(app))
   net.sol = {}
   skey.zero()
 }
@@ -1298,9 +1369,16 @@ console.log('--- L. resends: a refusal is about the resend, not the first try (r
       return new Response(JSON.stringify(answer), { status: 200 })
     }
     if (path.endsWith('/gettransactionbyid')) {
+      if (node.tx === 'silent') throw new TypeError('fetch failed')
       const id = JSON.parse(init.body).value
-      const body = node.tx === 'unseen' ? {} : { txID: id, ...(node.tx === 'out-of-energy' ? { ret: [{ contractRet: 'OUT_OF_ENERGY' }] } : node.tx === 'success' ? { ret: [{ contractRet: 'SUCCESS' }] } : {}) }
+      const body = node.tx === 'unseen' ? {} : { txID: id, ...(node.tx === 'out-of-energy' || node.tx.startsWith('trial failed') ? { ret: [{ contractRet: 'OUT_OF_ENERGY' }] } : node.tx === 'success' ? { ret: [{ contractRet: 'SUCCESS' }] } : {}) }
       return new Response(JSON.stringify(body), { status: 200 })
+    }
+    // the receipt names the block; a transaction still in the pool has none
+    if (path.endsWith('/gettransactioninfobyid')) {
+      if (node.tx === 'trial failed, no receipt to be had') throw new TypeError('fetch failed')
+      const id = JSON.parse(init.body).value
+      return new Response(JSON.stringify(node.tx === 'out-of-energy' ? { id, blockNumber: 89152176, result: 'FAILED', receipt: { result: 'OUT_OF_ENERGY' } } : {}), { status: 200 })
     }
     return new Response('{}', { status: 200 })
   }
@@ -1315,15 +1393,37 @@ console.log('--- L. resends: a refusal is about the resend, not the first try (r
   }
 
   let e = await lostAnswer('a')
-  node.broadcast = 'dup'
+  node.broadcast = 'dup'; node.tx = 'waiting' // the node took the first try: it shows it, with no result yet
   let r = await tron.rebroadcastTron(CH, e).catch((x) => x)
-  check('L1 TRON: "Send again" answered DUP_TRANSACTION_ERROR is a success, and the record stays (the send is on its way)',
+  check('L1 TRON: "Send again" answered DUP_TRANSACTION_ERROR by a node that shows the transaction is a success, and the record stays (the send is on its way)',
     r === 'a'.repeat(64) && ledger.pendingTron(CH.id).length === 1, r?.message)
+  node.tx = 'unseen'
   let g = await guard()
   check('L1b ...as an ordinary attempt: while unseen the next send waits for it', /may still go through/.test(g?.message ?? ''), g?.message?.slice(0, 60))
   node.tx = 'success'
   g = await guard()
   check('L1c ...and once seen it is dropped without a false "went through after all" (the person was told it was sent)', g === null && ledger.pendingTron(CH.id).length === 0, g?.message?.slice(0, 60))
+  // A node can keep the id of everything it was handed for an hour (java-tron's
+  // trxCacheEnable), what it refused included, and answers DUP for all of it:
+  // "Sent" stood over a payment nobody had taken (review 2026-12-24).
+  {
+    const dups = {}
+    for (const [what, tx] of [['not shown', 'unseen'], ['not asked', 'silent'], ['failed in its block', 'out-of-energy'], ['confirmed', 'success']]) {
+      e = await lostAnswer('a')
+      node.broadcast = 'dup'; node.tx = tx
+      r = await tron.rebroadcastTron(CH, e).catch((x) => x)
+      dups[what] = { r, held: ledger.pendingTron(CH.id).map((p) => p.failed === true).join() }
+    }
+    const unsure = (x) => x.r instanceof tron.TronBroadcastError && /may still go through/.test(x.r.message) && !/Nothing was sent/.test(x.r.message) && x.held === 'true'
+    node.tx = 'unseen'
+    check('L1d ...while one the node knows and can\'t show, or can\'t be asked about, is no word on the payment: "may still go through", the record kept and marked failed, Send again still there; one that failed in its block paid nothing, and says so; a confirmed one is sent',
+      unsure(dups['not shown']) && unsure(dups['not asked']) && dups['failed in its block'].r instanceof Error && /failed there, so nothing was paid/.test(dups['failed in its block'].r.message) && dups['failed in its block'].held === '' && dups.confirmed.r === 'a'.repeat(64),
+      Object.entries(dups).map(([k, x]) => `${k}: ${String(x.r?.message ?? x.r).slice(0, 70)} (${x.held || 'none held'})`).join(' | '))
+    // the first try answered DUP too (a try from another window of the wallet, say)
+    await clearTron(); node.broadcast = 'dup'; node.tx = 'unseen'
+    const firstTry = await rejects(() => tron.broadcastTronSend(key, tprep('c')))
+    check('L1e ...and so for a first try', firstTry instanceof tron.TronBroadcastError && /may still go through/.test(firstTry.message) && ledger.pendingTron(CH.id)[0]?.failed === true, firstTry?.message)
+  }
 
   for (const [code, label] of [['busy', 'SERVER_BUSY'], ['balance', 'balance is not sufficient (the first try spent it)']]) {
     e = await lostAnswer('b')
@@ -1349,6 +1449,60 @@ console.log('--- L. resends: a refusal is about the resend, not the first try (r
   node.broadcast = 'expired'; node.tx = 'out-of-energy'
   r = await rejects(() => tron.rebroadcastTron(CH, e))
   check('L3c ...nor is a resend answered "expired" whose first try failed in a block', /failed there/.test(r?.message ?? '') && !(r instanceof tron.TronExpiredError) && ledger.pendingTron(CH.id).length === 0, r?.message?.slice(0, 60))
+  // The node shows a transaction still in its pool with the result of its own
+  // trial run, and its run in a block can end otherwise (review 2026-12-24).
+  {
+    const wrong = []
+    for (const tx of ['trial failed, still waiting', 'trial failed, no receipt to be had']) {
+      e = await lostAnswer('a')
+      node.tx = tx
+      g = await guard()
+      const heldThen = ledger.pendingTron(CH.id).map((p) => p.failed === true).join()
+      node.broadcast = 'dup'
+      r = await tron.rebroadcastTron(CH, e).catch((x) => x)
+      const heldAfter = ledger.pendingTron(CH.id).map((p) => p.failed === true).join()
+      node.broadcast = 'expired'
+      const late = await tron.rebroadcastTron(CH, e).catch((x) => x)
+      const heldLate = ledger.pendingTron(CH.id).map((p) => p.failed === true).join()
+      // its window over, it can't land: the next send isn't held for a day
+      const real = Date.now
+      Date.now = () => real() + 91_000
+      const then = await guard().finally(() => { Date.now = real })
+      const after = ledger.pendingTron(CH.id).length
+      const ok = /may still go through/.test(g?.message ?? '') && !(g instanceof ledger.EarlierSendLanded) && heldThen === 'true' &&
+        r instanceof tron.TronBroadcastError && /may still go through/.test(r.message) && heldAfter === 'true' &&
+        late instanceof tron.TronBroadcastError && /couldn't ask whether it landed/.test(late.message) && heldLate === 'true' &&
+        /failed there, so nothing was paid/.test(then?.message ?? '') && after === 0
+      if (!ok) wrong.push(`${tx}: next send "${g?.message?.slice(0, 50)}" (${heldThen}), again "${String(r?.message ?? r).slice(0, 50)}" (${heldAfter}), expired "${String(late?.message ?? late).slice(0, 50)}" (${heldLate}), 91 s on "${then?.message?.slice(0, 60)}" (${after} left)`)
+    }
+    check('L3d ...while one still waiting whose trial run failed, or whose receipt can\'t be read, is no "nothing was paid, you can go ahead now": the next send waits and "Send again" says it may still go through, the record kept, until its window is over',
+      wrong.length === 0, wrong.join(' | '))
+    // its window over, "Send again" says what the next send's check says
+    const again = []
+    for (const tx of ['trial failed, still waiting', 'trial failed, no receipt to be had']) {
+      for (const answer of ['dup', 'expired']) {
+        for (const [ms, over] of [[89_000, false], [91_000, true]]) {
+          e = await lostAnswer('a')
+          node.tx = tx; node.broadcast = answer
+          const real = Date.now
+          Date.now = () => real() + ms
+          r = await tron.rebroadcastTron(CH, e).catch((x) => x).finally(() => { Date.now = real })
+          const left = ledger.pendingTron(CH.id).length
+          const right = over ? /failed there, so nothing was paid/.test(r?.message ?? '') && left === 0 : r instanceof tron.TronBroadcastError && left === 1
+          if (!right) again.push(`${tx}, ${answer}, ${ms / 1000} s on: "${String(r?.message ?? r).slice(0, 80)}" (${left} left)`)
+        }
+      }
+    }
+    check('L3e ...and from then on "Send again" says so too: it went on saying the payment may still go through, or that the wallet couldn\'t ask, where the next send\'s check said it had failed',
+      again.length === 0, again.join(' | '))
+    // another window settled it: nothing here says how long it can still land
+    e = await lostAnswer('a')
+    await clearTron()
+    node.tx = 'trial failed, still waiting'; node.broadcast = 'dup'
+    r = await tron.rebroadcastTron(CH, e).catch((x) => x)
+    check('L3f ...and with no record of it left, "Send again" never says it failed there: it may still go through',
+      r instanceof tron.TronBroadcastError && /may still go through/.test(r.message), String(r?.message ?? r).slice(0, 80))
+  }
 
   // a node that sets the timestamp just short of the expiration
   await clearTron(); node.broadcast = 'neterr'; node.tx = 'unseen'
@@ -1507,7 +1661,7 @@ console.log('--- M. two Solana servers: either can serve a read, neither alone e
     const u = String(url)
     const me = srv[u]
     if (me === undefined) throw new Error(`unexpected server ${u}`)
-    const { id, method } = JSON.parse(init.body)
+    const { id, method, params } = JSON.parse(init.body)
     asked.push(`${u === A ? 'A' : 'B'}:${method}`)
     if (me.down) throw new TypeError('Load failed')
     switch (method) {
@@ -1516,7 +1670,7 @@ console.log('--- M. two Solana servers: either can serve a read, neither alone e
         return reply(id, { result: { context: { slot: 1 }, value: [me.status === 'unseen' ? null : { slot: 1, confirmations: null, err: me.status === 'failed' ? { InstructionError: [0, { Custom: 1 }] } : null, confirmationStatus: 'confirmed' }] } })
       case 'sendTransaction':
         if (me.send === 'refused') return reply(id, { error: { code: -32002, message: 'Transaction simulation failed: Attempt to debit an account but found no record of a prior credit.' } })
-        return reply(id, { result: 'sig' })
+        return reply(id, { result: me.sig ?? sigOf(params[0]) })
       case 'getBalance': return reply(id, { result: { context: { slot: 1 }, value: 4_200_000 } })
       default: return reply(id, { error: { code: -32601, message: `mock: no ${method}` } })
     }
@@ -1619,16 +1773,21 @@ console.log('--- M. two Solana servers: either can serve a read, neither alone e
     /Nothing was sent/.test(both?.message ?? '') && !ledger.pendingSol(MAIN.id).some((p) => p.signature === 'M5b'), both?.message?.slice(0, 70))
   reset(); await clearMain()
   srv[A].send = 'refused'
+  srv[B].sig = 'M5c'
   const entry3 = await rec('M5c', 9_999_999)
   const second = await sol.submitSolTx(MAIN, 'M5c', 'AAAA', entry3).catch((e) => e)
   check('M5c the first server refuses (a lagging node, say) and the second takes it: sent', second === 'M5c', String(second?.message ?? second))
   await clearMain()
 
   // a server that gave no answer rests, so it doesn't cost every call its deadline
-  sol.solRpcTuning.restMs = 60
+  sol.solRpcTuning.restMs = 60_000
   const ADDR = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk'
   const callsSince = (n, who) => asked.slice(n).filter((c) => c.startsWith(`${who}:`)).length
-  const wake = () => new Promise((r) => setTimeout(r, 70))
+  // the clock is moved, not waited for: a rest of 60 ms was over on a busy machine before it was looked at
+  const realNow = Date.now
+  let ahead = 0
+  Date.now = () => realNow() + ahead
+  const wake = async () => { ahead += 61_000 }
   reset(); await wake()
   srv[A].down = true
   await sol.getSolBalance(MAIN, ADDR)
@@ -1663,7 +1822,6 @@ console.log('--- M. two Solana servers: either can serve a read, neither alone e
   const allQuiet = await rejects(() => sol.getSolBalance(MAIN, ADDR))
   check('M6e nobody answering still reads as "couldn\'t reach the network"', /Couldn't reach/.test(allQuiet?.message ?? ''), allQuiet?.message?.slice(0, 60))
   // the rest is for reads: one server must never end a hold, so the guard asks both
-  sol.solRpcTuning.restMs = 60_000
   reset(); await clearMain(); await wake()
   srv[A].down = true
   await sol.getSolBalance(MAIN, ADDR)
@@ -1679,7 +1837,7 @@ console.log('--- M. two Solana servers: either can serve a read, neither alone e
     stillResting && callsSince(mark, 'A') > 0 && /may still go through/.test(heldByResting?.message ?? ''), heldByResting?.message?.slice(0, 60) ?? 'released!')
   await clearMain()
   sol.solRpcTuning.restMs = savedRest
-  await wake()
+  Date.now = realNow
   globalThis.fetch = mockRpc
 }
 
@@ -1823,7 +1981,9 @@ console.log('--- O. a broadcast that settles after an erase writes nothing into 
     await clearUtxo()
     await tick()
     const b = slowBroadcast(answer)
-    await tick()
+    // until it is on the ledger, however busy this machine is
+    for (let i = 0; i < 100 && !ledger.pendingUtxo('btc').some((p) => p.txid === TX); i++) await tick()
+    await sec.securePersisted('pending')
     const recorded = ledger.pendingUtxo('btc').some((p) => p.txid === TX)
     sec.clearSecureStore() // Erase, as Shell runs it
     await unlockSecureStore(OTHER) // ...and another wallet restored
@@ -1831,6 +1991,8 @@ console.log('--- O. a broadcast that settles after an erase writes nothing into 
     b.settle()
     await b.result
     await tick()
+    await sec.securePersisted('pending')
+    await sec.securePersisted('sentto')
     const disk = await diskOf(OTHER)
     check(`O1 erase, restore another wallet, then the first wallet's broadcast ${label}: the second wallet's ledger and send log hold nothing of it, in memory or on disk`,
       recorded && !ledger.pendingUtxo('btc').some((p) => p.txid === TX) && !sentToAddresses('btc').includes(PAYEE) && !mentions(disk) && disk.pending.some((p) => p.txid === 'e2'.repeat(32)),
@@ -2970,6 +3132,510 @@ console.log("--- U. a swap's deposit: held like any send, never a trusted addres
         body.indexOf('...(swap && { swap: true as const })') > 0 && body.indexOf('...(swap && { swap: true as const })') < body.indexOf('await recordPending(entry') &&
         body.indexOf('await recordPending(entry') < body.indexOf('await client.broadcast(built.hex)'))
   }
+}
+
+console.log('--- V. an answer that isn\'t the network\'s own, and a clock put back (review 2026-12-24) ---')
+{
+  const mockRpc = globalThis.fetch
+  const tron = await import('../src/lib/tron.ts')
+  const { sentToAddresses } = await import('../src/lib/sentlog.ts')
+  const hex = (t) => Buffer.from(t).toString('hex')
+  const send = (body, status = 200) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status })
+
+  // --- TRON: a broadcast answered with something that isn't java-tron's ---
+  const CH = tron.TRON_CHAINS['tron-nile']
+  const clearTron = async () => { for (const p of ledger.pendingTron(CH.id)) await ledger.dropPending(p) }
+  const node = { push: { result: true }, status: 200, lookup: () => ({}), receipt: () => ({}), bodies: [] }
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname
+    if (path.endsWith('/broadcasttransaction')) {
+      node.bodies.push(init.body)
+      return send(node.push, node.status)
+    }
+    if (path.endsWith('/gettransactionbyid')) {
+      const a = node.lookup(JSON.parse(init.body).value)
+      return a instanceof Response ? a : send(a)
+    }
+    if (path.endsWith('/gettransactioninfobyid')) {
+      const a = node.receipt()
+      return a instanceof Response ? a : send(a)
+    }
+    return send({})
+  }
+  const tkey = tron.deriveTronKey(MN, true)
+  const T0 = Date.now()
+  const tprep = (id, to = 'TJvaAeFb8Lykt9RQcVyyTFN2iDvGMuyD4M', extra = {}) => ({ chain: CH, asset: 'trx', to, amount: 1n, estimatedFeeSun: 0n, feeLimitSun: 0n, createsAccount: false,
+    rawDataHex: '0a02aabb', rawData: {}, txID: id.repeat(64), expiration: T0 + 60_000, timestamp: T0, ...extra })
+  const odd = {
+    'an empty object': {}, 'a list': [], 'a word': '"ok"', null: 'null', "a gateway's words": { message: 'Service degraded' }, 'a numeric code': { code: 429, message: 'Too many requests' },
+    'a refusal with no code': { result: false }, 'words that say expired, with no code': { result: false, message: hex('Session expired') }, 'a code of its own': { result: false, code: 'RATE_LIMITED', message: 'slow down' },
+    // java-tron's own, but proof of nothing: the node may have taken it before either
+    OTHER_ERROR: { result: false, code: 'OTHER_ERROR', message: hex('Error: expired cache') }, NOT_ENOUGH_EFFECTIVE_CONNECTION: { result: false, code: 'NOT_ENOUGH_EFFECTIVE_CONNECTION', message: hex('P2P no effective connection.') },
+    'a result that is no true': { result: 'true' }, 'a yes about another transaction': { result: true, txid: 'e'.repeat(64) },
+  }
+  const wrong = []
+  for (const [what, answer] of Object.entries(odd)) {
+    await clearTron(); node.push = answer; node.bodies.length = 0
+    const e = await rejects(() => tron.broadcastTronSend(tkey, tprep('a')))
+    const held = ledger.pendingTron(CH.id)
+    const next = await rejects(() => tron.assertNoTronInFlight(CH))
+    const ok = e instanceof tron.TronBroadcastError && /may still go through/.test(e.message) && !/Nothing was sent/.test(e.message) && held.length === 1 && held[0].failed === true &&
+      node.bodies.length === 1 && /may still go through/.test(next?.message ?? '')
+    if (!ok) wrong.push(`${what}: ${String(e?.message ?? 'said sent').slice(0, 80)} (${held.length} on record; next send ${next === null ? 'allowed' : 'waits'})`)
+  }
+  check('V1 TRON: a broadcast answered with JSON that isn\'t a refusal the node names is no word on the payment: "may still go through", its record kept and marked failed, and the next send waits. "Nothing was sent" stood over them all, and the record went',
+    wrong.length === 0, wrong.join(' | '))
+  const refusals = ['SIGERROR', 'CONTRACT_VALIDATE_ERROR', 'CONTRACT_EXE_ERROR', 'BANDWITH_ERROR', 'TAPOS_ERROR', 'TOO_BIG_TRANSACTION_ERROR', 'SERVER_BUSY', 'NO_CONNECTION', 'BLOCK_UNSOLIDIFIED']
+  const notRefused = []
+  for (const code of refusals) {
+    await clearTron(); node.push = { result: false, code, message: hex('Made-up reason.') }
+    const e = await rejects(() => tron.broadcastTronSend(tkey, tprep('b')))
+    if (!(/Made-up reason\./.test(e?.message ?? '') && /Nothing was sent/.test(e?.message ?? '') && ledger.pendingTron(CH.id).length === 0)) notRefused.push(`${code}: ${e?.message}`)
+  }
+  check('V1b ...while every refusal java-tron names (Wallet.java, broadcastTransaction) still says "Nothing was sent", with its reason, and lets the next send go', notRefused.length === 0, notRefused.join(' | '))
+  await clearTron(); node.push = { result: false, code: 'SIGERROR', message: hex('x'.repeat(4_000)) }
+  const long = await rejects(() => tron.broadcastTronSend(tkey, tprep('b')))
+  check('V1c ...a reason of any length is cut short on the screen', /Nothing was sent/.test(long?.message ?? '') && long.message.length < 320, `${long?.message?.length} characters`)
+  await clearTron(); node.push = { message: 'Service degraded' }
+  const PAYEE = 'TRmZH7sn1PkHk5zW4fk2AEzywkE4PTbFmh'
+  const maybe = await rejects(() => tron.broadcastTronSend(tkey, tprep('c', PAYEE)))
+  node.push = { result: true }
+  const resent = await tron.rebroadcastTron(CH, maybe).catch((e) => e)
+  check('V1d after such an answer "Send again" posts the same signed body, and goes through', resent === 'c'.repeat(64) && node.bodies.at(-1) === node.bodies.at(-2) && ledger.pendingTron(CH.id).every((p) => p.failed !== true) && sentToAddresses(CH.id).includes(PAYEE), String(resent?.message ?? resent))
+
+  await clearTron(); node.push = { result: true, txid: 'A'.repeat(64) }
+  check('V1e ...and a yes that names it, in capitals too, is one, as is one that names none', (await tron.broadcastTronSend(tkey, tprep('a')).catch((e) => e)) === 'a'.repeat(64) && ledger.pendingTron(CH.id)[0]?.failed !== true)
+
+  // --- TRON: a lookup answered with something that isn't about the transaction ---
+  const ID = 'd'.repeat(64)
+  const lookups = { 'an empty object': {}, "its own": { txID: ID }, 'its own, in capitals': { txID: ID.toUpperCase(), ret: [{ contractRet: 'SUCCESS' }] } }
+  const about = {}
+  for (const [what, answer] of Object.entries(lookups)) { node.lookup = () => answer; about[what] = `${await tron.tronTxSeen(CH, ID)} ${await tron.tronTxStatus(CH, ID)}` }
+  check('V2 TRON: a lookup answered with the transaction is "seen", and java-tron\'s empty object is "never seen"', about['an empty object'] === 'false unseen' && about['its own'] === 'true ok' && about['its own, in capitals'] === 'true ok', JSON.stringify(about))
+  const said = []
+  for (const [what, answer] of Object.entries({
+    "a gateway's words": { message: 'Service degraded' }, 'a list': [], 'a word': '"ok"', null: 'null', "another transaction's": { txID: 'e'.repeat(64) }, 'an id that is no text': { txID: 7 },
+    'an empty object with a 503': () => send({}, 503),
+  })) {
+    node.lookup = () => (typeof answer === 'function' ? answer() : answer)
+    const seen = await tron.tronTxSeen(CH, ID).then((v) => `seen ${v}`, () => null)
+    const status = await tron.tronTxStatus(CH, ID).then((v) => `status ${v}`, () => null)
+    if (seen !== null || status !== null) said.push(`${what}: ${seen} ${status}`)
+  }
+  check('V2b ...and any other answer is none: the lookup fails, as it does with no answer at all', said.length === 0, said.join(' | '))
+  const failedIn = {}
+  node.lookup = (id) => ({ txID: id, ret: [{ contractRet: 'REVERT' }] })
+  for (const [what, answer] of Object.entries({
+    'its receipt': { id: ID, blockNumber: 89152176 }, 'its receipt, in capitals': { id: ID.toUpperCase(), blockNumber: 89152176 },
+    'no receipt': {}, 'a receipt with no block': { id: ID }, "another transaction's": { id: 'e'.repeat(64), blockNumber: 89152176 }, "a gateway's words": { message: 'Service degraded' }, null: 'null', 'an empty object with a 503': () => send({}, 503),
+  })) {
+    node.receipt = typeof answer === 'function' ? answer : () => answer
+    failedIn[what] = await tron.tronTxStatus(CH, ID).catch((e) => `threw ${e.message}`)
+  }
+  node.receipt = () => ({})
+  check('V2d ...and a failure is the block\'s only with a receipt that names the transaction and its block: with any other, the transaction is still waiting', Object.entries(failedIn).every(([what, s]) => s === (what.startsWith('its receipt') ? 'failed' : 'waiting')), JSON.stringify(failedIn))
+  await clearTron()
+  await ledger.recordPending({ kind: 'tron', chainId: CH.id, txid: ID, to: 'x', expiration: Date.now() - 60_000, holdUntil: Date.now() - 1, ts: Date.now() - 120_000, failed: true })
+  node.lookup = () => ({ message: 'Service degraded' })
+  const oddThen = await rejects(() => tron.assertNoTronInFlight(CH))
+  const keptThrough = ledger.pendingTron(CH.id).length
+  node.lookup = (id) => ({ txID: id, ret: [{ contractRet: 'SUCCESS' }] })
+  const landed = await rejects(() => tron.assertNoTronInFlight(CH))
+  check('V2c ...so a payment whose answer was lost isn\'t forgotten over one: the next check still finds that it went through', oddThen === null && keptThrough === 1 && landed instanceof ledger.EarlierSendLanded, `${keptThrough} on record, then ${landed?.message?.slice(0, 60) ?? 'allowed'}`)
+  await clearTron()
+
+  // --- TRON's hold, with the clock put back ---
+  {
+    const sec = await import('../src/lib/securestore.ts')
+    const kept = sec.secureGet('pending')
+    const realNow = Date.now
+    let offset = 0
+    Date.now = () => realNow() + offset
+    const WEEK = 7 * 24 * 3600_000
+    const entry = (id) => ledger.pendingTron(CH.id).find((p) => p.txid === id.repeat(64))
+    const lostSend = async (id, ahead, windowMs) => {
+      offset = ahead
+      const now = Date.now()
+      node.push = {}
+      await rejects(() => tron.broadcastTronSend(tkey, tprep(id, undefined, { expiration: now + windowMs, timestamp: now })))
+      offset = 0
+    }
+    try {
+      await lostSend('1', WEEK, 60_000)
+      const first = await ledger.tronInFlightBlock(CH.id, async () => false)
+      await sec.securePersisted('pending'); await sec.refreshSecure('pending')
+      const dated = entry('1')
+      offset = 91_000
+      const over = await ledger.tronInFlightBlock(CH.id, async () => false)
+      offset = 0
+      check('V4 TRON: an attempt recorded while the clock ran a week fast is dated now at the next check, on disk, its hold with it: it holds its own minute and the margin, not a week',
+        first?.reason === 'pending' && Math.abs(dated?.ts - Date.now()) < 60_000 && Math.abs(dated?.holdUntil - dated?.ts - 90_000) < 1_000 && over === null,
+        `${first?.reason ?? 'allowed'}, ${dated === undefined ? 'record gone' : `held ${Math.round((dated.holdUntil - dated.ts) / 1000)} s from ${Math.round((dated.ts - Date.now()) / 1000)} s`}; 91 s on: ${over?.reason ?? 'allowed'}`)
+      await clearTron()
+      await lostSend('2', 0, tron.TRON_MAX_EXPIRATION_MS)
+      const longest = entry('2')
+      check('V4b the longest hold a send can write is the one the ledger dates by (tron.ts\'s bound on a transaction\'s window, and its margin)', longest !== undefined && longest.holdUntil - longest.ts === ledger.TRON_HOLD_MAX_MS, `${longest?.holdUntil - longest?.ts} / ${ledger.TRON_HOLD_MAX_MS}`)
+      await clearTron()
+      await lostSend('3', 60_000, 60_000)
+      const before = entry('3')?.ts
+      const still = await ledger.tronInFlightBlock(CH.id, async () => false)
+      check('V4c control: one recorded a minute fast keeps its date, and holds', still?.reason === 'pending' && before !== undefined && entry('3')?.ts === before)
+      await clearTron()
+      await ledger.recordPending({ kind: 'tron', chainId: CH.id, txid: '4'.repeat(64), to: 'x', expiration: Date.now() + 60_000, ts: Date.now() + WEEK })
+      const older = await ledger.tronInFlightBlock(CH.id, async () => false)
+      check('V4d an older build\'s record, which has no hold of its own, is dated now too and goes by the transaction\'s expiration as before', older?.reason === 'pending' && Math.abs(entry('4')?.ts - Date.now()) < 60_000 && entry('4')?.holdUntil === undefined)
+      await clearTron()
+      await lostSend('5', 0, 60_000)
+      const states = []
+      for (const [when, at] of [['put back an hour', -3600_000], ['right again', 10_000], ['its minute over', 61_000]]) {
+        offset = at
+        states.push(`${when}: ${(await ledger.tronInFlightBlock(CH.id, async () => false))?.reason ?? 'allowed'}`)
+      }
+      offset = 0
+      check('V4e with the clock put back for one check and right at the next, a payment the chain can still take holds the next send until its own minute is over: dated an hour back meanwhile, its hold had passed and the first payment could still land (review 2026-12-24)',
+        states.join(', ') === 'put back an hour: pending, right again: pending, its minute over: allowed', states.join(', '))
+      await clearTron()
+      await ledger.recordPending({ kind: 'tron', chainId: CH.id, txid: '6'.repeat(64), to: 'x', expiration: Date.now() + WEEK, holdUntil: Date.now() - 1, ts: Date.now() - 120_000, failed: true })
+      const kept = entry('6') !== undefined
+      check('V4f ...while an expiration further off than any hold lasts (a clock was wrong when it was made) holds nothing', kept && (await ledger.tronInFlightBlock(CH.id, async () => false)) === null, kept ? '' : 'no record to read')
+      await clearTron()
+      const byDays = []
+      for (const [how, sendIt] of [['its answer lost', () => lostSend('7', 0, 60_000)], ['sent', () => ledger.recordPending({ kind: 'tron', chainId: CH.id, txid: '7'.repeat(64), to: 'x', expiration: Date.now() + 60_000, holdUntil: Date.now() + 90_000, ts: Date.now() })]]) {
+        for (const back of [25, 48, 24 * 400]) {
+          await sendIt()
+          const at = async (ms) => { offset = ms; const b = await ledger.tronInFlightBlock(CH.id, async () => false); offset = 0; return b?.reason ?? 'allowed' }
+          const said = [await at(-back * 3600_000), await at(10_000), await at(61_000)].join(', ')
+          if (said !== 'pending, pending, allowed') byDays.push(`${how}, back ${back} h: ${said}`)
+          await clearTron()
+        }
+      }
+      check('V4g put back by a day or more it holds as well: the record read as older than any is kept, and went, so the next send went ahead at once', byDays.length === 0, byDays.join(' | '))
+      await lostSend('8', 0, 60_000)
+      offset = -48 * 3600_000
+      await ledger.tronInFlightBlock(CH.id, async () => false)
+      offset = 600_000
+      const toldOf = await ledger.tronInFlightBlock(CH.id, async () => true)
+      const dayOn = [23 * 3600_000, 25 * 3600_000].map((ms) => { offset = ms; return ledger.pendingTron(CH.id).length })
+      offset = 0
+      check('V4h ...and one that landed meanwhile is still told of after its minute, for a day', toldOf?.reason === 'landed' && dayOn.join() === '1,0', `${toldOf?.reason ?? 'allowed, with no word of it'}; on record 23 h and 25 h on: ${dayOn.join()}`)
+    } finally {
+      offset = 0
+      await clearTron()
+      Date.now = realNow
+      sec.secureSet('pending', Array.isArray(kept) ? kept : [])
+      await sec.securePersisted('pending')
+    }
+  }
+
+  // --- TRON: what its card and its forms say ---
+  {
+    const PAGE = 'x'.repeat(5_000)
+    const ACCOUNT = 'TJvaAeFb8Lykt9RQcVyyTFN2iDvGMuyD4M'
+    const words = {}
+    for (const [what, make] of Object.entries({
+      text: () => send({ Error: `class java.lang.IllegalArgumentException : ${PAGE}` }), number: () => send({ error: 7 }), odd: () => send('null'), page: () => send('<html>', 502), busy: () => send({}, 429), silent: () => { throw new TypeError('Failed to fetch') },
+      // the node's empty object with an error status, and JSON that isn't about the account
+      down: () => send({}, 503), gateway: () => send({ message: 'Service degraded' }), list: () => send([]), another: () => send({ address: PAYEE, balance: 5_000_000 }), 'no text': () => send({ address: 7, balance: 5_000_000 }),
+    })) {
+      globalThis.fetch = async () => make()
+      words[what] = await tron.getTronAccount(CH, ACCOUNT).then((a) => ({ read: a }), (e) => e)
+    }
+    const own = `Couldn't read your balance on ${CH.networkName} right now. Your coins are safe; try again in a moment.`
+    const card = Object.fromEntries(Object.entries(words).map(([k, e]) => [k, e instanceof Error ? tron.tronBalanceErrorText(e, CH) : `read as ${e.read.balance}`]))
+    check('V3 TRON\'s card never repeats the data service\'s own text: whatever that is, it says the balance couldn\'t be read; a service that is busy or silent is named as before. And none of it is read as an account with nothing in it: the card said 0 TRX over the wallet\'s own coins, and the next good answer read as "Received" (review 2026-12-24)',
+      Object.keys(card).filter((k) => k !== 'busy' && k !== 'silent').every((k) => card[k] === own) && Object.keys(card).length === 11 && card.silent.startsWith(`Couldn't reach the ${CH.networkName} network`) && card.busy === words.busy.message && !card.busy.startsWith("Couldn't read") && card.busy.length < 200, JSON.stringify(card).slice(0, 900))
+    check('V3b ...and what a form can show of it is cut short', Object.values(words).every((e) => e instanceof Error && e.message.length > 0 && e.message.length <= 220) && words.text.message.length === 200, `${words.text.message?.length}`)
+    // every reading of an account goes by the same rule: the card's, a send's checks and the stake screen's
+    const stake = await import('../src/lib/tronstake.ts')
+    const readers = {
+      card: async () => (await tron.getTronAccount(CH, ACCOUNT)).balance, send: async () => tron.getTronBalance(CH, ACCOUNT),
+      stake: async () => (await stake.fetchTronStake(CH, ACCOUNT)).stakedEnergy,
+    }
+    const accounts = {
+      used: { address: ACCOUNT, balance: 7, frozenV2: [{ type: 'ENERGY', amount: 7 }] }, 'used, the address in hex': { address: tron.tronAddressToHex(ACCOUNT), balance: 7, frozenV2: [{ type: 'ENERGY', amount: 7 }] },
+      'never used': {}, 'used and empty': { address: ACCOUNT }, "a gateway's words": { message: 'Service degraded' }, 'a list': [],
+    }
+    const readAs = {}
+    for (const [who, read] of Object.entries(readers)) {
+      readAs[who] = []
+      for (const answer of Object.values(accounts)) {
+        globalThis.fetch = async (url) => (String(url).endsWith('/wallet/getaccount') ? send(answer) : send({ reward: 0 }))
+        readAs[who].push(await read().then(String, (e) => (/^Couldn't read an account on /.test(e.message) ? 'refused' : e.message)))
+      }
+    }
+    globalThis.fetch = async (url) => (String(url).endsWith('/wallet/getaccount') ? send({ Error: 'class org.tron.core.exception.ContractValidateException : Made-up reason.' }) : send({ reward: 0 }))
+    const stakeSays = await stake.fetchTronStake(CH, ACCOUNT).then(() => 'read', (e) => e.message)
+    const { readFileSync, readdirSync } = await import('node:fs')
+    const askers = readdirSync(new URL('../src/lib/', import.meta.url)).filter((f) => f.endsWith('.ts')).flatMap((f) => [...readFileSync(new URL(`../src/lib/${f}`, import.meta.url), 'utf8').matchAll(/'\/wallet\/getaccount'/g)].map(() => f))
+    check('V3c ...nor does a send\'s own check, or the stake screen: an account is read only from an answer that names it, or as never used from the node\'s empty object, and one place asks for it',
+      Object.values(readAs).every((r) => r.join() === '7,7,0,0,refused,refused') && askers.join() === 'tron.ts', `${JSON.stringify(readAs)} ${askers.join()}`)
+    check('V3d ...and the stake screen still shows a node\'s reason without its Java name', stakeSays === 'Made-up reason.', stakeSays)
+  }
+  tkey.zero()
+
+  // --- the Ethereum-type networks: the same rule, each server asked ---
+  {
+    const EV = { ...evm.EVM_CHAINS['base-sepolia'], rpcs: ['https://rpc-one.invalid', 'https://rpc-two.invalid'] }
+    const ekey = evm.deriveEvmKey(MN)
+    const clearEv = async () => { for (const p of ledger.pendingEvm(EV.chainId)) await ledger.dropPending(p) }
+    const pushes = []
+    let answer = () => ({})
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body)
+      if (body.method !== 'eth_sendRawTransaction') return mockRpc(url, init)
+      pushes.push(body.params[0])
+      const a = answer(String(url).includes('one'), keccak256(body.params[0]))
+      return a instanceof Response ? a : send({ jsonrpc: '2.0', id: body.id, ...a })
+    }
+    net.evm = { byHash: {}, nonce: '0x7' }
+    const evil = 'Visit https://example.invalid/claim'
+    const oddEvm = {
+      "another transaction's hash": () => ({ result: `0x${'ab'.repeat(32)}` }), 'a word': () => ({ result: 'accepted' }), 'a result of null': () => ({ result: null }), 'a result of true': () => ({ result: true }), 'an empty object': () => send({}),
+      "a gateway's JSON": () => send({ message: evil }, 429), 'a list': () => send([]), null: () => send('null'), 'a page': () => send('<html>', 200),
+    }
+    const wrongEvm = []
+    for (const [what, a] of Object.entries(oddEvm)) {
+      await clearEv(); answer = a; pushes.length = 0
+      const prepared = await evm.prepareEvmSend({ chain: EV, key: ekey, to: '0x000000000000000000000000000000000000dEaD', amount: 1000n, asset: 'gas' })
+      const e = await rejects(() => evm.broadcastEvmSend(ekey, prepared))
+      const held = ledger.pendingEvm(EV.chainId)
+      if (!(e instanceof evm.EvmBroadcastError && e.definite === false && /may still go through/.test(e.message) && !/example\.invalid/.test(e.message) && held.length === 1 && held[0].failed === true && pushes.length === 2 && pushes[0] === pushes[1])) wrongEvm.push(`${what}: ${e?.message ?? 'said sent'} (${held.length} on record, ${pushes.length} asked)`)
+    }
+    check('V9 Base, Ethereum, Arbitrum and BNB: a broadcast answered with anything but this transaction\'s own hash is no yes either: the other server is asked, and with neither saying so it "may still go through", its record kept and marked failed', wrongEvm.length === 0, wrongEvm.join(' | '))
+    const yes = {}
+    for (const [what, a] of Object.entries({ 'its hash': (_, h) => ({ result: h }), 'in capitals': (_, h) => ({ result: `0x${h.slice(2).toUpperCase()}` }), 'from the second server': (first, h) => ({ result: first ? 'accepted' : h }) })) {
+      await clearEv(); answer = a
+      const prepared = await evm.prepareEvmSend({ chain: EV, key: ekey, to: '0x000000000000000000000000000000000000dEaD', amount: 1000n, asset: 'gas' })
+      const h = await evm.broadcastEvmSend(ekey, prepared).catch((e) => e)
+      yes[what] = typeof h === 'string' && h === ledger.pendingEvm(EV.chainId)[0]?.hash && ledger.pendingEvm(EV.chainId)[0].failed !== true
+    }
+    check('V9b ...and its hash, from either server, is', Object.values(yes).every((ok) => ok), JSON.stringify(yes))
+    await clearEv()
+
+    // A lookup answered with neither a result nor an error. viem hands that on
+    // as undefined, and reads it of a transaction as "not found": eleven
+    // minutes after a payment whose answer was lost, a second one was offered
+    // with no word of the first (review 2026-12-24).
+    const DEAD = '0x000000000000000000000000000000000000dEaD'
+    const none = { "a gateway's JSON": () => send({ message: evil }), 'no result': () => send({ jsonrpc: '2.0', id: 1 }), 'an empty body': () => new Response('', { status: 200 }), 'an empty object': () => send({}) }
+    const looked = []
+    const holds = []
+    for (const [what, a] of Object.entries(none)) {
+      for (const [second, want] of [['shows it waiting', 'pending'], ['has never seen it', 'unknown-to-network'], ['answers so too', 'unreachable']]) {
+        await clearEv()
+        const hash = H(77)
+        const servers = []
+        globalThis.fetch = async (url, init) => {
+          const req = JSON.parse(init.body)
+          const at = String(url).includes('one') ? 'first' : 'second'
+          if (req.method !== 'eth_getTransactionByHash') return mockRpc(url, init)
+          servers.push(at)
+          if (at === 'first' || second === 'answers so too') return a()
+          return reply(req.id, { result: second === 'shows it waiting' ? TX(hash) : null })
+        }
+        const status = await evm.evmAttemptStatus(EV, hash)
+        if (status !== want || !servers.includes('second')) looked.push(`${what}, the second ${second}: ${status}, asked ${servers.join()}`)
+        // the guard of the next send, past the ten minutes an unseen attempt is held
+        await ledger.recordPending({ kind: 'evm', chainId: EV.chainId, nonce: 7, hash, to: DEAD, ts: Date.now() - ledger.EVM_UNKNOWN_GRACE_MS - 60_000, failed: true })
+        const block = await ledger.evmInFlightBlock(EV.chainId, undefined, (h) => evm.evmAttemptStatus(EV, h))
+        const held = ledger.pendingEvm(EV.chainId).length
+        const right = want === 'unknown-to-network' ? block === null && held === 0 : block !== null && held === 1
+        if (!right) holds.push(`${what}, the second ${second}: next send ${block?.reason ?? 'allowed'}, ${held} on record`)
+      }
+    }
+    check('V9c ...and so for a lookup: one with neither a result nor an error in it says nothing of the transaction, the second server is asked, and with no word from it either the network couldn\'t be reached', looked.length === 0, looked.join(' | '))
+    check('V9d ...so past its ten minutes a payment still waiting, or one nobody could say anything of, goes on holding the next send, its record kept; one the second server has never seen holds no more, as before', holds.length === 0, holds.join(' | '))
+    await clearEv()
+
+    // a result about no transaction, or another one
+    const nameless = []
+    for (const [what, tx, receipt] of [['an empty transaction', () => ({}), RECEIPT], ["another's", () => TX(H(78)), RECEIPT], ['an empty receipt', TX, () => ({})], ["another's receipt", TX, () => RECEIPT(H(78))], ['its own', TX, RECEIPT], ['its own, in capitals', (h) => ({ ...TX(h), hash: `0x${h.slice(2).toUpperCase()}` }), (h) => ({ ...RECEIPT(h), transactionHash: `0x${h.slice(2).toUpperCase()}` })]]) {
+      const hash = H(77)
+      globalThis.fetch = async (url, init) => {
+        const req = JSON.parse(init.body)
+        if (req.method === 'eth_getTransactionByHash') return reply(req.id, { result: tx(hash) })
+        if (req.method === 'eth_getTransactionReceipt') return reply(req.id, { result: receipt(hash) })
+        return mockRpc(url, init)
+      }
+      const status = await evm.evmAttemptStatus({ ...EV, id: `named-${what}`, rpcs: ['https://named-one.invalid', 'https://named-two.invalid'] }, hash)
+      if (status !== (what.startsWith('its own') ? 'mined' : 'unreachable')) nameless.push(`${what}: ${status}`)
+    }
+    check('V9f ...nor does a result that names no transaction, or another one: it read as confirmed, and the hold was gone', nameless.length === 0, nameless.join(' | '))
+
+    // the same answer to "is this a contract?" (servers of its own: the ones
+    // above may be resting)
+    const codeAsked = []
+    globalThis.fetch = async (url, init) => {
+      const req = JSON.parse(init.body)
+      if (req.method === 'eth_estimateGas') return reply(req.id, { result: '0xc350' })
+      if (req.method !== 'eth_getCode') return mockRpc(url, init)
+      const first = String(url).includes('code-one')
+      codeAsked.push(first ? 'first' : 'second')
+      return first ? send({ message: evil }) : reply(req.id, { result: '0x6001' })
+    }
+    const toContract = await evm.prepareEvmSend({ chain: { ...EV, id: 'code-test', rpcs: ['https://code-one.invalid', 'https://code-two.invalid'] }, key: ekey, to: DEAD, amount: 1000n, asset: 'gas' }).catch((e) => e)
+    check('V9e ...and to "is there a contract at this address?": the review\'s warning was gone with it', toContract?.recipientIsContract === true && codeAsked.join() === 'first,second', `${toContract?.message ?? toContract?.recipientIsContract}, asked ${codeAsked.join()}`)
+
+    // a token the user holds beside the wallet's own, and a test run of its transfer that nobody made
+    const TOKEN = { address: '0x1111111111111111111111111111111111111111', symbol: 'MADEUP', unnamed: false, decimals: 6, balance: 1_000_000n }
+    const estimate = async (a) => {
+      globalThis.fetch = async (url, init) => {
+        const req = JSON.parse(init.body)
+        if (req.method === 'eth_call') return reply(req.id, { result: '0x' + (1_000_000).toString(16).padStart(64, '0') })
+        if (req.method === 'eth_estimateGas') return a(req, String(url).includes('one'))
+        return mockRpc(url, init)
+      }
+      return evm.prepareEvmSend({ chain: EV, key: ekey, to: DEAD, amount: 1000n, asset: 'token', customToken: TOKEN }).then((p) => `ready, ${p.request.gas} gas`, (e) => evm.evmErrorText(e, EV))
+    }
+    const err = (code, message) => (req) => reply(req.id, { error: { code, message } })
+    const ran = {
+      'the contract refuses': await estimate(err(3, 'execution reverted: transfer not allowed')), 'nobody reached': await estimate(() => { throw new TypeError('Failed to fetch') }), 'a limit': await estimate(err(-32005, 'rate limit exceeded')),
+      'a 429': await estimate(() => send({ message: 'Too Many Requests' }, 429)), 'no result': await estimate(() => send({ message: evil })), 'the first silent': await estimate((req, one) => { if (one) throw new TypeError('Failed to fetch'); return reply(req.id, { result: '0xc350' }) }),
+      // servers' trouble of their own, as their software words it
+      "a gateway's own error": await estimate((req) => send({ jsonrpc: '2.0', id: req.id, error: { code: -31001, message: 'Failed to receive any response from endpoints.' } }, 500)), 'no node behind it': await estimate((req) => send({ jsonrpc: '2.0', id: req.id, error: { code: -32011, message: 'no backend is currently healthy to serve traffic' } }, 503)),
+      "a node's own error": await estimate(err(-32000, 'header not found')), 'an internal error': await estimate(err(-32603, 'Internal error')), 'a limit in other words': await estimate(err(-32007, '50/second request limit reached - reduce calls per second or upgrade your account')),
+      // the contract's refusals, in its own words and as the nine servers word them
+      'the contract, over a timeout of its own': await estimate(err(3, 'execution reverted: Cooldown timeout')), 'the contract, over a network of its own': await estimate(err(3, 'execution reverted: network error, unlock at the claim page')), 'the contract, over a limit of its own': await estimate(err(3, 'execution reverted: Transfer limit exceeded')),
+      'the contract burns all its gas': await estimate(err(-32003, 'out of gas: gas required exceeds: 16777216')), 'the contract runs a bad instruction': await estimate(err(-32000, 'invalid opcode: INVALID')), 'the contract, on Base': await estimate(err(-32003, 'EVM error: InvalidFEOpcode')), 'the contract jumps nowhere': await estimate(err(-32000, 'invalid jump destination')),
+    }
+    // the rest of the endings, as Arbitrum's and BNB's servers word them
+    for (const said of ['stack underflow (0 <=> 1)', 'stack limit reached 1024 (1023)', 'return data out of bounds', 'gas uint64 overflow']) ran[`the contract: ${said}`] = await estimate(err(-32000, said))
+    // the first server past its limit all along, the second cut off once and resting
+    {
+      const TWO = { ...EV, id: 'mixed-test', rpcs: ['https://mixed-one.invalid', 'https://mixed-two.invalid'] }
+      let cut = 0
+      globalThis.fetch = async (url, init) => {
+        const req = JSON.parse(init.body)
+        if (String(url).includes('mixed-one')) return reply(req.id, { error: { code: -32016, message: 'over rate limit' } })
+        if (req.method === 'eth_call') return reply(req.id, { result: '0x' + (1_000_000).toString(16).padStart(64, '0') })
+        if (req.method === 'eth_estimateGas') { if (cut++ === 0) throw new TypeError('Failed to fetch'); return reply(req.id, { result: '0xc350' }) }
+        return mockRpc(url, init)
+      }
+      ran['nobody reached: one limited, one cut off'] = await evm.prepareEvmSend({ chain: TWO, key: ekey, to: DEAD, amount: 1000n, asset: 'token', customToken: TOKEN }).then((p) => `ready, ${p.request.gas} gas`, (e) => evm.evmErrorText(e, TWO))
+    }
+    const blames = (t) => /contract refused the transfer/.test(t)
+    const saidOf = (what, t) => what.startsWith('the contract') ? blames(t) : what.startsWith('nobody reached') ? /^Couldn't reach/.test(t) : what === 'the first silent' ? /^ready, \d+ gas$/.test(t) : /^Couldn't (reach the|work out the network fee for this send on) /.test(t)
+    check('V10 a token the user added: its contract is blamed for its own refusal alone, whatever its reason mentions. A lost connection, or a server past its limit or with trouble of its own, asked it nothing, and read "Some airdropped tokens are deliberately non-transferable scams"',
+      Object.entries(ran).every(([what, t]) => saidOf(what, t)) && Object.values(ran).every((t) => !/example\.invalid|-invalid/.test(t)),
+      Object.entries(ran).filter(([what, t]) => !saidOf(what, t)).map(([what, t]) => `${what}: ${t.slice(0, 90)}`).join(' | '))
+    await clearEv()
+  }
+
+  // --- Solana: two servers, an answer that isn't the network's ---
+  const MAIN = sol.SOL_CHAINS.sol
+  const [A, B] = MAIN.rpcs
+  const srv = { [A]: null, [B]: null }
+  const asked = []
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    const req = JSON.parse(init.body)
+    asked.push(`${u === A ? 'A' : 'B'}:${req.method}`)
+    const r = srv[u](req)
+    if (r instanceof Response) return r
+    return reply(req.id, r)
+  }
+  const clearMain = async () => { for (const p of ledger.pendingSol(MAIN.id)) await ledger.dropPending(p) }
+  const savedRest = sol.solRpcTuning.restMs
+  sol.solRpcTuning.restMs = 0
+  const oddSol = {
+    'a gateway\'s 429': () => send({ message: 'API rate limit exceeded' }, 429), 'its 503': () => send({ error: 'upstream unavailable' }, 503), 'an empty object': () => send({}), null: () => send('null'), 'a list': () => send([]), 'a word': () => send('"ok"'),
+    'a result of null': () => ({ result: null }), "another transaction's id": () => ({ result: sigOf(Buffer.alloc(80, 7).toString('base64')) }), 'a result that is no text': () => ({ result: { ok: true } }), 'error text with no form': () => ({ error: 'rate limited' }),
+  }
+  const wrongSol = []
+  for (const [what, answer] of Object.entries(oddSol)) {
+    await clearMain()
+    srv[A] = srv[B] = answer
+    const entry = { kind: 'sol', chainId: MAIN.id, signature: 'V5', ts: Date.now(), lastValidBlockHeight: 9_999_999 }
+    await ledger.recordPending(entry)
+    const e = await sol.submitSolTx(MAIN, 'V5', 'AAAA', entry).then(() => 'said sent', (x) => x)
+    const held = ledger.pendingSol(MAIN.id)
+    const ok = e instanceof sol.SolBroadcastError && /may still go through/.test(e.message) && !/upstream|rate limit|API/.test(e.message) && e.signed === 'AAAA' && held.length === 1 && held[0].failed === true
+    if (!ok) wrongSol.push(`${what}: ${String(e?.message ?? e).slice(0, 110)} (${held.length} on record${held[0]?.failed === true ? ', failed' : ''})`)
+  }
+  check('V5 Solana: a broadcast answered with anything but this transaction\'s id (a gateway\'s own JSON, a result of null, another id) is no word on the payment: "may still go through", the record kept and marked failed, the same bytes handed back. "Sent" stood over them all',
+    wrongSol.length === 0, wrongSol.join(' | '))
+  await clearMain()
+  srv[A] = () => send({ message: 'API rate limit exceeded' }, 429); srv[B] = () => ({ result: 'V5b' })
+  asked.length = 0
+  const second = await sol.submitSolTx(MAIN, 'V5b', 'AAAA', undefined).catch((e) => e)
+  check('V5b ...and a gateway\'s JSON from the first server sends the same bytes to the second, whose answer counts', second === 'V5b' && asked.join() === 'A:sendTransaction,B:sendTransaction', `${second?.message ?? second} | ${asked.join()}`)
+  srv[A] = srv[B] = () => { throw new TypeError('Failed to fetch') }
+  const neither = await sol.submitSolTx(MAIN, 'V5d', 'AAAA', undefined).catch((e) => e)
+  check('V5d ...and with no answer from either server the words are whole (they ended in the middle of another sentence: "…try again in a). It may still go through.")', neither?.message === "The network didn't confirm it received this transaction. It may still go through.", neither?.message)
+  srv[A] = () => ({ error: { code: -32000, message: 'z'.repeat(3_000) } }); srv[B] = srv[A]
+  const wordy = await sol.getSolBalance(MAIN, 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk').catch((e) => e)
+  check('V5e ...and a server\'s own text is cut short wherever a form can show it', wordy?.message?.length === 200, String(wordy?.message?.length))
+  srv[A] = () => send({ message: 'API rate limit exceeded' }, 429)
+  srv[B] = ({ method }) => (method === 'getBalance' ? { result: { context: { slot: 1 }, value: 4_200_000 } } : { result: null })
+  const read = await sol.getSolBalance(MAIN, 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk').catch((e) => e)
+  check('V5c ...and a read the first server\'s gateway turned away is answered by the second', read === 4_200_000n, String(read?.message ?? read))
+
+  // a status lookup
+  const unseen = () => ({ result: { context: { slot: 1 }, value: [null] } })
+  const status = (value) => () => ({ result: { context: { slot: 1 }, value } })
+  const statusOdd = { 'no list': status(undefined), 'an empty list': status([]), 'two entries': status([null, null]), text: status('none'), 'a list of text': status(['none']), 'a gateway\'s JSON': () => send({ message: 'API rate limit exceeded' }, 429), 'a result of null': () => ({ result: null }) }
+  const oneOdd = []
+  for (const [what, answer] of Object.entries(statusOdd)) {
+    for (const [a, b] of [[answer, unseen], [unseen, answer], [answer, answer]]) {
+      srv[A] = a; srv[B] = b
+      const seen = await sol.solTxSeen(MAIN, 'V6').then((v) => `seen ${v}`, () => null)
+      const st = a === b ? await sol.solTxStatus(MAIN, 'V6').then((v) => `status ${v}`, () => null) : null
+      if (seen !== null || st !== null) oneOdd.push(`${what} (${a === b ? 'both' : a === answer ? 'the first' : 'the second'}): ${seen} ${st}`)
+    }
+  }
+  srv[A] = srv[B] = unseen
+  const bothUnseen = await sol.solTxSeen(MAIN, 'V6').catch((e) => e)
+  srv[A] = status([{ slot: 1, confirmations: null, err: null, confirmationStatus: 'confirmed' }]); srv[B] = statusOdd['an empty list']
+  const oneShows = await sol.solTxSeen(MAIN, 'V6').catch((e) => e)
+  check('V6 Solana: "never seen" needs every server\'s word in the network\'s own form (a list of one, for the one asked about); a status answered any other way says nothing of the transaction, and one server that shows it is enough',
+    oneOdd.length === 0 && bothUnseen === false && oneShows === true, `${oneOdd.join(' | ')} ${bothUnseen} ${oneShows}`)
+  await clearMain()
+  await ledger.recordPending({ kind: 'sol', chainId: MAIN.id, signature: 'V6b', ts: Date.now() - 6 * 3600_000, lastValidBlockHeight: 500, failed: true, to: '11111111111111111111111111111112' })
+  const height = (rest) => (req) => (req.method === 'getEpochInfo' ? { result: { blockHeight: 1000, absoluteSlot: 22_001_000, epoch: 500 } } : rest(req))
+  srv[A] = srv[B] = height(statusOdd['an empty list'])
+  const oddGuard = await sol.assertNoSolInFlight(MAIN).then(() => null, (e) => e)
+  const stillHere = ledger.pendingSol(MAIN.id).length
+  srv[A] = height(status([{ slot: 1, confirmations: null, err: null, confirmationStatus: 'finalized' }]))
+  const foundLater = await sol.assertNoSolInFlight(MAIN).then(() => null, (e) => e)
+  check('V6b ...so a payment whose answer was lost isn\'t forgotten over one: the next check still finds that it went through', oddGuard === null && stillHere === 1 && foundLater instanceof ledger.EarlierSendLanded, `${stillHere} on record, then ${foundLater?.message?.slice(0, 60) ?? 'allowed'}`)
+  await clearMain()
+
+  // what its card says
+  const cardSays = {}
+  for (const [what, answer] of Object.entries({ text: () => ({ error: { code: -32000, message: 'y'.repeat(3_000) } }), odd: () => send({ message: 'API rate limit exceeded' }, 429), noForm: () => ({ error: 'rate limited' }), silent: () => { throw new TypeError('Failed to fetch') } })) {
+    srv[A] = srv[B] = answer
+    cardSays[what] = await sol.getSolBalance(MAIN, 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk').then(() => 'read', (e) => sol.solBalanceErrorText(e, MAIN))
+  }
+  check('V7 Solana\'s card never repeats a server\'s own text either: with an error answer it says the balance couldn\'t be read, and with no usable answer from either server that it couldn\'t reach the network',
+    cardSays.text === `Couldn't read your balance on ${MAIN.networkName} right now. Your coins are safe; try again in a moment.` && /^Couldn't reach/.test(cardSays.odd) && cardSays.odd === cardSays.silent && cardSays.noForm === cardSays.silent, JSON.stringify(cardSays).slice(0, 500))
+
+  // a server that was resting, with the clock put back
+  {
+    const realNow = Date.now
+    let offset = 0
+    Date.now = () => realNow() + offset
+    const ADDR = 'HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk'
+    const good = () => ({ result: { context: { slot: 1 }, value: 4_200_000 } })
+    try {
+      sol.solRpcTuning.restMs = 60_000
+      offset = 24 * 3600_000 // past any rest an earlier check left
+      srv[A] = () => { throw new TypeError('Failed to fetch') }; srv[B] = good
+      await sol.getSolBalance(MAIN, ADDR)
+      srv[A] = good
+      asked.length = 0
+      await sol.getSolBalance(MAIN, ADDR)
+      const resting = asked.join()
+      offset -= 3600_000
+      asked.length = 0
+      await sol.getSolBalance(MAIN, ADDR)
+      check('V8 Solana: a server that was resting when the clock was put back an hour is asked first again; it was left for last for that hour, and its rest is a minute',
+        resting === 'B:getBalance' && asked.join() === 'A:getBalance', `resting: ${resting}; after: ${asked.join()}`)
+    } finally {
+      Date.now = realNow
+      sol.solRpcTuning.restMs = savedRest
+    }
+  }
+  globalThis.fetch = mockRpc
 }
 
 console.log(failures === 0 ? '\nAll pending-ledger checks passed.' : `\n${failures} CHECK(S) FAILED.`)

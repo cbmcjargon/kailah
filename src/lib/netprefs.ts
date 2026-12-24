@@ -413,9 +413,10 @@ export function evmActivity(s: EvmUiState | undefined): NetworkActivity {
 export function solActivity(s: SolUiState | undefined): NetworkActivity {
   if (s === undefined || s.loading || s.historyPending === true) return 'pending'
   if (s.balance === null) return s.error !== null ? 'unknown' : 'pending'
-  if (s.balance > 0n || (s.usdcBalance ?? 0n) > 0n || s.stakeAccounts.length > 0) return 'funded'
-  // the USDC lookup is separate and may fail on its own (usdcBalance stays null)
-  if (s.usdcBalance === null) return 'unknown'
+  if (s.balance > 0n || (s.usdcBalance ?? 0n) > 0n || (s.stakeAccounts ?? []).length > 0) return 'funded'
+  // the USDC and stake lookups are separate and may fail on their own: each
+  // stays null, or as it was read before the SOL moved
+  if (s.usdcBalance === null || s.usdcUnread === true || s.stakeAccounts === null || s.stakesUnread === true) return 'unknown'
   // rows the servers list now, or that this device remembers (solhistory.ts)
   if (s.txs.length > 0) return 'used'
   // nor can a history or stake lookup that failed (BM8)
@@ -433,7 +434,7 @@ export function tronActivity(s: TronUiState | undefined): NetworkActivity {
   if (s.balance === null) return s.error !== null ? 'unknown' : 'pending'
   // staked or unstaking TRX is the holder's (BM8)
   if (s.balance > 0n || (s.usdtBalance ?? 0n) > 0n || (s.staked ?? 0n) > 0n) return 'funded'
-  if (s.usdtBalance === null) return 'unknown'
+  if (s.usdtBalance === null || s.usdtUnread === true) return 'unknown'
   // an account that exists on chain has history, listed or not: only a
   // transaction activates one (staking and votes aren't listed)
   if (s.txs.length > 0 || s.activated === true) return 'used'
@@ -443,6 +444,9 @@ export function tronActivity(s: TronUiState | undefined): NetworkActivity {
 /**
  * Every real network's activity from the four engines' UI state. An engine
  * whose chunk failed to load can't answer: its networks are 'unknown' (kept).
+ * So is a network with nothing in it whose last check failed (`checkFailed`):
+ * a background one fails without a word, the state still the one before it,
+ * and it may have failed just as it began to see a payment (review 2026-12-23).
  */
 export function realNetworkActivity(
   states: {
@@ -452,9 +456,10 @@ export function realNetworkActivity(
     tron: Readonly<Partial<Record<TronChainId, TronUiState>>>
   },
   failed: Readonly<Partial<Record<ChunkEngine, boolean>>> = {},
+  checkFailed: (id: RealNetworkId) => boolean = () => false,
 ): Record<RealNetworkId, NetworkActivity> {
   const evm = (s: EvmUiState | undefined) => (failed.evm === true ? 'unknown' : evmActivity(s))
-  return {
+  const activity: Record<RealNetworkId, NetworkActivity> = {
     btc: utxoActivity(states.utxo.btc),
     doge: utxoActivity(states.utxo.doge),
     ltc: utxoActivity(states.utxo.ltc),
@@ -465,6 +470,8 @@ export function realNetworkActivity(
     sol: failed.sol === true ? 'unknown' : solActivity(states.sol.sol),
     tron: failed.tron === true ? 'unknown' : tronActivity(states.tron.tron),
   }
+  for (const id of REAL_NETWORKS) if (activity[id] === 'unused' && checkFailed(id)) activity[id] = 'unknown'
+  return activity
 }
 
 /**

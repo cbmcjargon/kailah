@@ -84,7 +84,7 @@ export function TronStakePosition({ stake }: { stake: TronStakeView }) {
         </div>
         {stake.delegatedStaked > 0n && (
           <div className="review-row">
-            <dt>Delegated to other accounts</dt>
+            <dt className="wraps">Delegated to other accounts</dt>
             <dd className="tnum">{formatTron(stake.delegatedStaked)} TRX</dd>
           </div>
         )}
@@ -96,7 +96,7 @@ export function TronStakePosition({ stake }: { stake: TronStakeView }) {
         )}
         {stake.powerStaked > 0n && (
           <div className="review-row">
-            <dt>Staked (voting power only)</dt>
+            <dt className="wraps">Staked (voting power only)</dt>
             <dd className="tnum">{formatTron(stake.powerStaked)} TRX</dd>
           </div>
         )}
