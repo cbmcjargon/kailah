@@ -66,12 +66,18 @@ The build checks its own output and fails if any of these breaks:
 The build is deterministic. Two consecutive builds produce byte-identical
 files, and a clean Linux build in CI has matched a macOS build of the same
 commit. CI prints the digests of every push (`npm run digest` prints yours).
-Anyone can rebuild a tagged commit and compare it with the store package:
+Anyone can rebuild a tagged commit and compare it with the store package.
+`unzip` warns about the signature bytes at the start of the file, and the
+checkout takes the tag of the version the store serves, which can be older than
+the newest:
 
 ```bash
 curl -L -o kailah.crx 'https://clients2.google.com/service/update2/crx?response=redirect&prodversion=130.0.0.0&acceptformat=crx3&x=id%3Dnlcefhomhhohcegbacldomjpamambmac%26uc'
-unzip kailah.crx -d store-copy    # warns about the signature bytes at the start
-diff -r store-copy dist-extension  # built from the tag of the version in store-copy
+unzip kailah.crx -d store-copy
+git clone https://github.com/cbmcjargon/kailah.git && cd kailah
+git checkout "v$(node -p "require('../store-copy/manifest.json').version")"
+npm ci && npm run build:extension
+diff -r ../store-copy dist-extension
 ```
 
 The store adds a `_metadata/` folder with its signature and an `update_url` line
@@ -257,12 +263,8 @@ Live since 2026-10-31:
 https://chromewebstore.google.com/detail/kailah-wallet/nlcefhomhhohcegbacldomjpamambmac
 (extension ID `nlcefhomhhohcegbacldomjpamambmac`).
 
-**The warning some users see.** If Chrome's Enhanced protection is on, you'll see
-"This extension is not trusted by Enhanced Safe Browsing" with a "Continue to
-install" button. [Google](https://support.google.com/chrome_webstore/answer/2664769)
-shows this for extensions from new developers, and says it generally takes a few
-months to become trusted. You don't have to take our word for the extension's
-safety: you can compare the store's copy with the public source file by file
+You don't have to take our word for what the store's copy contains: you can
+compare it, file by file, with your own build of the public source
 ([Build](#build) has the commands).
 
 - **Package.** Since 2026-11-13 the item is opted in to
