@@ -15,6 +15,9 @@
 // signature (proving the node parses our 65-byte signature format), never
 // accepted. Nothing here can move funds: the vector key holds nothing on
 // TRON, and the negative test is rejected by design.
+// Every request goes through the wallet's own line (tron.ts tronCall), at the
+// wallet's own pace. With requests of its own beside it, this suite asked for
+// more than the service allows, and skipped five checks on every run.
 
 import { NET_ISSUE, isNetworkIssue, installLiveGuard } from './_live.mjs'
 installLiveGuard('check-tron')
@@ -36,6 +39,7 @@ import {
   isValidTronAddress,
   parseTronScanned,
   tronAddressToHex,
+  tronCall,
 } from '../src/lib/tron.ts'
 
 const VECTOR_MNEMONIC =
@@ -107,19 +111,12 @@ const NILE = TRON_CHAINS['tron-nile']
 const FUNDED = 'TAUN6FwrnwwmaEqYcckffC7wYmbaS6cBiX'
 for (const chain of [MAINNET, NILE]) {
   try {
-    const res = await fetch(`${chain.api}/wallet/createtransaction`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        owner_address: FUNDED,
-        to_address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
-        amount: 1234567,
-        visible: true,
-      }),
+    const tx = await tronCall(chain, '/wallet/createtransaction', {
+      owner_address: FUNDED,
+      to_address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
+      amount: 1234567,
+      visible: true,
     })
-    // a node that is busy answers JSON too, without a transaction in it
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const tx = await res.json()
     if (!tx.raw_data_hex) {
       check(`decoder vs live bytes (${chain.id})`, false, JSON.stringify(tx).slice(0, 120))
       continue
@@ -140,7 +137,9 @@ for (const chain of [MAINNET, NILE]) {
       tx.txID === bytesToHex(sha256(hexToBytes(tx.raw_data_hex))),
     )
   } catch (e) {
-    check(`decoder vs live bytes (${chain.id})`, false, e.message)
+    // the practice address is a stranger's, and practice coins run out
+    if (chain === NILE && /balance is not sufficient/.test(e.message)) skip(`decoder vs live bytes (${chain.id})`, 'the practice address has no coins left')
+    else check(`decoder vs live bytes (${chain.id})`, false, e.message)
   }
 }
 
@@ -148,21 +147,15 @@ for (const chain of [MAINNET, NILE]) {
 try {
   const to20 = tronAddressToHex('TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t').slice(2)
   const param = to20.padStart(64, '0') + (5_000_000n).toString(16).padStart(64, '0')
-  const res = await fetch(`${MAINNET.api}/wallet/triggersmartcontract`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      owner_address: FUNDED,
-      contract_address: MAINNET.usdt.contract,
-      function_selector: 'transfer(address,uint256)',
-      parameter: param,
-      fee_limit: 30000000,
-      call_value: 0,
-      visible: true,
-    }),
+  const r = await tronCall(MAINNET, '/wallet/triggersmartcontract', {
+    owner_address: FUNDED,
+    contract_address: MAINNET.usdt.contract,
+    function_selector: 'transfer(address,uint256)',
+    parameter: param,
+    fee_limit: 30000000,
+    call_value: 0,
+    visible: true,
   })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  const r = await res.json()
   const decoded = decodeTronRawTx(r.transaction.raw_data_hex)
   const c = decoded.contracts[0]
   check(
@@ -200,17 +193,12 @@ try {
 // --- 6. Live negative broadcast (Nile): wrong-key signature must be rejected
 // for its SIGNATURE — proving the node parses our 65-byte r||s||recovery form.
 try {
-  const build = await fetch(`${NILE.api}/wallet/createtransaction`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      owner_address: FUNDED, // funded on Nile too (exchange test addr)
-      to_address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
-      amount: 1000000,
-      visible: true,
-    }),
-  })
-  const tx = await build.json()
+  const tx = await tronCall(NILE, '/wallet/createtransaction', {
+    owner_address: FUNDED, // funded on Nile too (exchange test addr)
+    to_address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
+    amount: 1000000,
+    visible: true,
+  }).catch((e) => ({ Error: e.message })) // that address out of practice coins, say
   if (!tx.raw_data_hex) {
     skip('negative broadcast', 'Nile build unavailable: ' + JSON.stringify(tx).slice(0, 80))
   } else {
@@ -218,12 +206,7 @@ try {
     const digest = sha256(hexToBytes(tx.raw_data_hex))
     const sig = secp256k1.sign(digest, key.privateKey)
     const signature = bytesToHex(sig.toCompactRawBytes()) + (sig.recovery === 1 ? '01' : '00')
-    const res = await fetch(`${NILE.api}/wallet/broadcasttransaction`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...tx, signature: [signature], visible: true }),
-    })
-    const out = await res.json()
+    const out = await tronCall(NILE, '/wallet/broadcasttransaction', { ...tx, signature: [signature], visible: true })
     let msg = out.message ?? ''
     try {
       msg = new TextDecoder().decode(hexToBytes(msg))
@@ -242,20 +225,12 @@ try {
 }
 
 // --- 6b. Stake 2.0: decoder + prepare flows ---------------------------------
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-await sleep(1500)
 // Live: freeze builds keylessly for any funded account; our decoder must read
 // the node's bytes exactly (type, owner, amount, resource) for BOTH resources.
 for (const resource of ['ENERGY', 'BANDWIDTH']) {
   try {
-    const res = await fetch(`${MAINNET.api}/wallet/freezebalancev2`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ owner_address: FUNDED, frozen_balance: 2500000, resource, visible: true }),
-    })
-    const tx = await res.json()
-    // no bytes: the node's own words (a rate limit reads as a skip)
-    if (typeof tx.raw_data_hex !== 'string') throw new Error(`HTTP ${res.status}: ${tx.Error ?? JSON.stringify(tx).slice(0, 120)}`)
+    const tx = await tronCall(MAINNET, '/wallet/freezebalancev2', { owner_address: FUNDED, frozen_balance: 2500000, resource, visible: true })
+    if (typeof tx.raw_data_hex !== 'string') throw new Error(JSON.stringify(tx).slice(0, 120))
     const d = decodeTronRawTx(tx.raw_data_hex)
     const c = d.contracts[0]
     check(
@@ -267,7 +242,6 @@ for (const resource of ['ENERGY', 'BANDWIDTH']) {
         c.resource === resource,
       JSON.stringify({ type: c?.type, amount: String(c?.amount), resource: c?.resource }),
     )
-    await sleep(1200)
   } catch (e) {
     check(`freeze(${resource}) decode`, false, e.message)
   }
@@ -285,7 +259,6 @@ try {
 } catch (e) {
   check('prepareFreeze pipeline', false, e.message)
 }
-await sleep(1200)
 
 // Live: vote for an account with zero TRON Power must be refused AT BUILD
 // TIME with the node's readable reason — nothing ever gets near signing.

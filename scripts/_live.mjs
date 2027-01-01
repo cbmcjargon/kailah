@@ -7,8 +7,13 @@
 // no provider at all, an explorer 403 thrown from a helper) so the run ends
 // as a skip with the PASS lines already printed, instead of a stack trace.
 
+// What the wallet itself refused to sign is never a provider being down, though
+// its words name the network ("The transaction the network node returned does
+// not match your request — refusing to sign it", "…otherwise the network node is
+// misbehaving. Nothing was signed."): that is a FAIL (review 2026-12-25;
+// check-amounts B17d).
 export const NET_ISSUE =
-  /timeout|aborted|fetch failed|ECONN|ENOTFOUND|UND_ERR|\b429\b|\b403\b|rate.?limit|too many requests|allowed_rps|could not reach any provider|Couldn't reach|Indexed requests|HTTP 5\d\d|Load failed|network/i
+  /^(?!.*(?:refusing to sign|Nothing was signed)).*(?:timeout|aborted|fetch failed|ECONN|ENOTFOUND|UND_ERR|\b429\b|\b403\b|rate.?limit|too many requests|allowed_rps|could not reach any provider|Couldn't reach|Indexed requests|HTTP 5\d\d|Load failed|network)/is
 
 export function isNetworkIssue(e) {
   const msg = String(e?.message ?? e)

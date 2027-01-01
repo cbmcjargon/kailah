@@ -77,8 +77,8 @@ export interface TronStakeView {
   powerUsed: bigint
   /** current votes */
   votes: { address: string; count: bigint }[]
-  /** claimable voting reward in sun */
-  unclaimedReward: bigint
+  /** claimable voting reward in sun; null when it couldn't be read, which is never 0 */
+  unclaimedReward: bigint | null
   /** unstakes waiting out the 14 days */
   pendingUnfreezes: { amount: bigint; availableAtMs: number; withdrawable: boolean }[]
 }
@@ -92,10 +92,14 @@ export async function fetchTronStake(
   chain: TronChainConfig,
   address: string,
 ): Promise<TronStakeView> {
-  const [acc, reward] = await Promise.all([
+  const [acc, unclaimedReward] = await Promise.all([
     reasonAlone(tronAccountJson<GetAccountStake>(chain, address)),
-    stakeCall<{ reward?: number }>(chain, '/wallet/getReward', { address, visible: true }).catch(
-      () => ({ reward: 0 }),
+    // A lookup that failed, or an answer with no figure in it, is a reward not
+    // known. Read as 0 it stood as "Unclaimed rewards 0 TRX", with nothing
+    // said and no Claim button (2.9.3 and before).
+    stakeCall<{ reward?: unknown }>(chain, '/wallet/getReward', { address, visible: true }).then(
+      ({ reward }) => (typeof reward === 'number' && Number.isSafeInteger(reward) && reward >= 0 ? BigInt(reward) : null),
+      () => null,
     ),
   ])
   // the same reading of the account as the card's (tron.ts getTronAccount)
@@ -128,7 +132,7 @@ export async function fetchTronStake(
     powerTotal,
     powerUsed,
     votes,
-    unclaimedReward: BigInt(reward.reward ?? 0),
+    unclaimedReward,
     pendingUnfreezes,
   }
 }
@@ -193,19 +197,30 @@ interface BuildResult {
   txID?: string
 }
 
-async function finish(
+/**
+ * Has the node build a stake action. One TRON transaction is in flight at a
+ * time, stake actions included, and that is asked BEFORE the build: the
+ * transaction expires a minute after it, and the question can sit out a pause
+ * of the service's (tron.ts tronPause). Asked after it, an action confirmed
+ * within its review's time could reach the node with less than a second left
+ * (review 2026-12-25).
+ */
+async function build(chain: TronChainConfig, path: string, body: unknown): Promise<BuildResult> {
+  await assertNoTronInFlight(chain)
+  return stakeCall<BuildResult>(chain, path, body)
+}
+
+function finish(
   chain: TronChainConfig,
   key: TronKey,
   action: TronStakeAction,
   r: BuildResult,
   verify: (d: ReturnType<typeof decodeTronRawTx>) => boolean,
   extras: { resource?: TronResource | null; votes?: { address: string; count: bigint }[] | null; amount?: bigint },
-): Promise<PreparedTronStake> {
+): PreparedTronStake {
   if (!r.raw_data_hex) throw new Error(MISMATCH)
   const decoded = decodeTronRawTx(r.raw_data_hex)
   assertTronEnvelope(decoded, 0n) // stake ops are bandwidth-only: fee_limit stays 0
-  // one TRON transaction in flight at a time, stake actions included
-  await assertNoTronInFlight(chain)
   if (decoded.contracts.length !== 1 || decoded.contracts[0]?.owner !== key.address || !verify(decoded)) {
     throw new Error(MISMATCH)
   }
@@ -237,7 +252,7 @@ export async function prepareFreeze(
   resource: TronResource,
 ): Promise<PreparedTronStake> {
   if (amount < 1_000_000n) throw new Error('Stake at least 1 TRX.')
-  const r = await stakeCall<BuildResult>(chain, '/wallet/freezebalancev2', {
+  const r = await build(chain, '/wallet/freezebalancev2', {
     owner_address: key.address,
     frozen_balance: Number(amount),
     resource,
@@ -255,7 +270,7 @@ export async function prepareUnfreeze(
   amount: bigint,
   resource: TronResource,
 ): Promise<PreparedTronStake> {
-  const r = await stakeCall<BuildResult>(chain, '/wallet/unfreezebalancev2', {
+  const r = await build(chain, '/wallet/unfreezebalancev2', {
     owner_address: key.address,
     unfreeze_balance: Number(amount),
     resource,
@@ -275,7 +290,7 @@ export async function prepareVote(
   if (votes.length === 0 || votes.some((v) => v.count <= 0n)) {
     throw new Error('Nothing to vote with — stake TRX first.')
   }
-  const r = await stakeCall<BuildResult>(chain, '/wallet/votewitnessaccount', {
+  const r = await build(chain, '/wallet/votewitnessaccount', {
     owner_address: key.address,
     votes: votes.map((v) => ({ vote_address: v.address, vote_count: Number(v.count) })),
     visible: true,
@@ -293,7 +308,7 @@ export async function prepareClaimReward(
   chain: TronChainConfig,
   key: TronKey,
 ): Promise<PreparedTronStake> {
-  const r = await stakeCall<BuildResult>(chain, '/wallet/withdrawbalance', {
+  const r = await build(chain, '/wallet/withdrawbalance', {
     owner_address: key.address,
     visible: true,
   })
@@ -304,7 +319,7 @@ export async function prepareWithdrawUnfrozen(
   chain: TronChainConfig,
   key: TronKey,
 ): Promise<PreparedTronStake> {
-  const r = await stakeCall<BuildResult>(chain, '/wallet/withdrawexpireunfreeze', {
+  const r = await build(chain, '/wallet/withdrawexpireunfreeze', {
     owner_address: key.address,
     visible: true,
   })

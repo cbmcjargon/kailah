@@ -298,7 +298,7 @@ function tronApi(chain, tronAddressToHex) {
     name: host,
     host,
     preflight: true,
-    gapMs: 1_100, // TronGrid's keyless /v1 limit
+    gapMs: 1_100, // one call in each second of TronGrid's keyless limit
     calls: [
       {
         label: 'latest block',

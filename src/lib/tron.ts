@@ -30,7 +30,7 @@ import { secp256k1 } from '@noble/curves/secp256k1'
 import { formatEvmAmount } from './units'
 import type { NetMode } from './types'
 import { recordSentTo } from './sentlog'
-import { storeWallet } from './securestore'
+import { storeSession, storeWallet } from './securestore'
 import {
   agoText,
   dismissLanded,
@@ -173,60 +173,212 @@ export function tronAddressToHex(addr: string): string {
 // HTTP helper.
 
 /**
- * Keyless TronGrid allows ~3 requests a second per IP (its /v1/accounts
- * history endpoints one a second) and suspends a caller that goes over for
- * several seconds; the wallet's own refresh fired four at once and lost a
- * history half to a 429 (bug audit 2026-10-27, BM22). Every request to a
- * host now waits its turn, `gapMs` apart, and a /v1 request also waits
- * `v1GapMs` after the last /v1 one (tests set both to 0). No turn waits
- * longer than its gap, whatever the device's clock did (blockcypher.ts).
+ * What TronGrid lets a caller without a key do (read and measured 2026-12-25):
+ * 300 credits in each second of its clock, then five seconds of refusing
+ * everything. A node call costs 80, so a second has room for three. A list (an
+ * account's TRX and USDT transfers, 160 and 200; the representatives, 150) is
+ * too much beside two of them and gets a second to itself. When the service
+ * counts a request isn't known here, only that it is between its going out and
+ * its answer: so each one keeps its room until `countMs` after its answer, or
+ * after it failed, and for five times that at most while neither has come (a
+ * lookup left hanging would hold up the others until its deadline). Requests
+ * start `gapMs` apart besides.
+ *
+ * In 2.9.3 and before, a list went out 350 ms after a node call, and the card
+ * lost its activity on most refreshes (3 of 8 came whole, and 6 of 8 Stake
+ * screens; as four requests at once had, bug audit 2026-10-27, BM22). Tests
+ * set both to 0.
  */
-export const tronTuning = { gapMs: 350, v1GapMs: 1_000 }
-const tronLast = new Map<string, number>()
-const tronQueues = new Map<string, Promise<void>>()
+export const tronTuning = { gapMs: 350, countMs: 1_000 }
+/** A second's room, in node calls. A list takes up all of it. */
+const TRON_SECOND = 3
+/**
+ * A pause the service names is sat out a second longer: it counts down in
+ * whole seconds, so up to one is missing from what it says (a request refused
+ * 0.6 s after the first was told 4 s, not 5).
+ */
+const TRON_PAUSE_MARGIN_MS = 1_000
+/**
+ * The pause TronGrid gives, and the longest that is sat out: after a longer
+ * one a form says at once that the service is busy. A payment waits a pause out
+ * with its minute running, and one confirmed as its review runs out
+ * (TRON_REVIEW_FRESH_MS) must still reach the node in time.
+ */
+const TRON_PAUSE_MAX_MS = 5_000
 
-function tronTurn(lane: string, gapMs: number): Promise<void> {
-  const turn = (tronQueues.get(lane) ?? Promise.resolve()).then(async () => {
-    const wait = Math.min(gapMs, (tronLast.get(lane) ?? 0) + gapMs - Date.now())
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait))
-    tronLast.set(lane, Date.now())
-  })
-  tronQueues.set(lane, turn)
-  return turn
+/** One request, from its place in the line to its answer. */
+interface TronTurn {
+  /** how much of a second it takes up (TRON_SECOND) */
+  room: number
+  /** anything but a broadcast: may be asked once more, and gives up at a second pause */
+  lookup: boolean
+  /** has sat out a pause already, its own or one another request was refused with */
+  satOut: boolean
+  /** how many pauses the service had named when it went out */
+  pauses: number
+  /** true: its turn has come; false: the service goes on refusing */
+  settle: (go: boolean) => void
 }
 
-/** One request to the chain's node API, paced (tronTurn) with every other TRON request; tronstake.ts sends through it too. */
+/** Everything the wallet asks of one host waits in one line (tronstake.ts's requests too). */
+interface TronLine {
+  waiting: TronTurn[]
+  /**
+   * What the line waits for, each on a timer of its own: the gap after the
+   * last request, a pause the service named, and the requests it may still
+   * count. No date is kept, so the device's clock put back (or forward) makes
+   * no wait longer, and ends none.
+   */
+  waits: Map<'gap' | 'pause' | TronTurn, ReturnType<typeof setTimeout>>
+  /** how many pauses the service has named */
+  pauses: number
+}
+const tronLines = new Map<string, TronLine>()
+
+function tronLine(host: string): TronLine {
+  const line = tronLines.get(host) ?? { waiting: [], waits: new Map(), pauses: 0 }
+  tronLines.set(host, line)
+  return line
+}
+
+/** Starts one of a line's waits, or starts it over; the line moves on when it ends. */
+function tronWait(line: TronLine, what: 'gap' | 'pause' | TronTurn, ms: number): void {
+  clearTimeout(line.waits.get(what))
+  line.waits.delete(what)
+  if (ms <= 0) return
+  const over = () => {
+    line.waits.delete(what)
+    // once no request counts any more, the gap after the last one is over too,
+    // whatever its timer says: a browser runs a hidden tab's timers late, one
+    // that another timer started by up to a minute, and every request there
+    // waited one out (review 2026-12-25)
+    if (![...line.waits.keys()].some((w) => typeof w === 'object')) tronWait(line, 'gap', 0)
+    tronNext(line)
+  }
+  line.waits.set(what, setTimeout(over, ms))
+}
+
+/** Lets the next request out, if one may go now. */
+function tronNext(line: TronLine): void {
+  while (!line.waits.has('gap') && !line.waits.has('pause')) {
+    // a broadcast goes first: its transaction expires a minute after it was
+    // built. Then a node call, ahead of a list: forms wait on it, and the list
+    // would hold it up for a second
+    const turn =
+      line.waiting.find((t) => !t.lookup) ?? line.waiting.find((t) => t.room < TRON_SECOND) ?? line.waiting[0]
+    let room = TRON_SECOND
+    for (const w of line.waits.keys()) if (typeof w === 'object') room -= w.room
+    if (turn === undefined || turn.room > room) return
+    line.waiting = line.waiting.filter((t) => t !== turn)
+    turn.pauses = line.pauses
+    tronWait(line, 'gap', tronTuning.gapMs)
+    tronWait(line, turn, 5 * tronTuning.countMs) // until its answer is in (tronCall)
+    turn.settle(true)
+  }
+}
+
+/** Waits for a request's turn; false for a lookup once the service goes on refusing after a pause (tronPause). */
+function tronTurn(line: TronLine, turn: TronTurn): Promise<boolean> {
+  return new Promise((settle) => {
+    turn.settle = settle
+    if (line.waits.has('pause')) turn.satOut = true
+    line.waiting.push(turn)
+    tronNext(line)
+  })
+}
+
+/** How long to sit out the pause a refusal names ("…the query server is suspended for 5 s"); 0 for none, or one too long. */
+function namedPause(refusal: string): number {
+  const ms = Number(/suspended for (\d+) ?s\b/i.exec(refusal)?.[1] ?? Infinity) * 1_000
+  return ms <= TRON_PAUSE_MAX_MS ? ms + TRON_PAUSE_MARGIN_MS : 0
+}
+
+/**
+ * The service refused a request and named how long it refuses everything:
+ * nothing goes out until that is over, a broadcast included. A lookup sits
+ * out one pause and no more. When a second one is named, those still waiting
+ * give up with the one refused: asked in turn, a pause each, a send form's
+ * five would take half a minute to say that the service is busy. The refusal
+ * of a request that was out already when a pause was named is that same pause,
+ * which it neither lengthens nor cuts short.
+ */
+function tronPause(line: TronLine, refused: TronTurn, ms: number): void {
+  if (refused.pauses !== line.pauses) return
+  line.pauses += 1
+  tronWait(line, 'pause', ms)
+  const over = line.waiting.filter((t) => t.lookup && t.satOut)
+  line.waiting = line.waiting.filter((t) => !over.includes(t))
+  for (const t of line.waiting) t.satOut = true
+  for (const t of over) t.settle(false)
+}
+
+/**
+ * One request to the chain's node API, paced with every other TRON request
+ * (tronTuning); tronstake.ts sends through it too. A lookup the service
+ * refuses with a pause it names is asked once more after it, here alone: a
+ * second layer would multiply requests. A broadcast goes out once, whatever
+ * the answer (postTronBroadcast says what each one means).
+ *
+ * A lookup still waiting here when the wallet is locked or erased is never
+ * asked: it would name the address of a wallet nobody has open. A payment
+ * goes out all the same. Its user confirmed it, and one that silently didn't
+ * go would leave its coins behind in a wallet erased the moment after
+ * (review 2026-12-25).
+ */
 export async function tronCall<T>(chain: TronChainConfig, path: string, body?: unknown): Promise<T> {
-  if (path.startsWith('/v1/')) await tronTurn(`${chain.api} /v1`, tronTuning.v1GapMs)
-  await tronTurn(chain.api, tronTuning.gapMs)
-  let res: Response
-  try {
-    res = await fetch(chain.api + path, {
-      method: body !== undefined ? 'POST' : 'GET',
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      // The browser keeps no copy: the path or body names the wallet's
-      // address, and its own cache, on disk in the clear, outlasts a lock
-      // and an erase (audit 2026-12-16, r2storage-1).
-      cache: 'no-store',
-      signal:
-        typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-          ? AbortSignal.timeout(15_000)
-          : undefined,
-    })
-  } catch {
-    throw Object.assign(
-      new Error(`Couldn't reach the ${chain.networkName} network right now. Your coins are safe; try again in a few minutes.`),
-      { unreachable: true },
-    )
+  const line = tronLine(chain.api)
+  const turn: TronTurn = {
+    room: path.startsWith('/v1/') || path === '/wallet/listwitnesses' ? TRON_SECOND : 1,
+    lookup: !path.startsWith('/wallet/broadcast'),
+    satOut: false,
+    pauses: 0,
+    settle: () => {},
   }
   // TronGrid's keyless limit answers 429 and suspends the caller for a few
   // seconds; say so in plain words (bug audit 2026-10-27, BM22)
-  if (res.status === 429) {
-    throw Object.assign(
+  const busy = () =>
+    Object.assign(
       new Error(`The ${chain.networkName} data service is busy (too many requests just now). Your coins are safe; try again in a few seconds.`),
       { rateLimited: true },
     )
+  const session = storeSession()
+  let res: Response
+  for (;;) {
+    if (!(await tronTurn(line, turn))) throw busy()
+    if (turn.lookup && storeSession() !== session) {
+      // its turn goes to the next one
+      tronWait(line, turn, 0)
+      tronWait(line, 'gap', 0)
+      tronNext(line)
+      throw new Error('The wallet was locked before this was looked up.')
+    }
+    try {
+      res = await fetch(chain.api + path, {
+        method: body !== undefined ? 'POST' : 'GET',
+        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        // The browser keeps no copy: the path or body names the wallet's
+        // address, and its own cache, on disk in the clear, outlasts a lock
+        // and an erase (audit 2026-12-16, r2storage-1).
+        cache: 'no-store',
+        signal:
+          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+            ? AbortSignal.timeout(15_000)
+            : undefined,
+      })
+    } catch {
+      throw Object.assign(
+        new Error(`Couldn't reach the ${chain.networkName} network right now. Your coins are safe; try again in a few minutes.`),
+        { unreachable: true },
+      )
+    } finally {
+      tronWait(line, turn, tronTuning.countMs)
+    }
+    if (res.status !== 429) break
+    const pause = namedPause(await res.text().catch(() => ''))
+    if (pause > 0) tronPause(line, turn, pause)
+    if (pause === 0 || !turn.lookup || turn.satOut) throw busy()
+    turn.satOut = true
   }
   let json: (T & { Error?: unknown; error?: unknown }) | null
   try {
@@ -244,14 +396,22 @@ export async function tronCall<T>(chain: TronChainConfig, path: string, body?: u
 }
 
 /**
+ * A lookup the service refused for too many requests, after its one retry
+ * (tronCall). It says nothing of what was asked, and a request a few seconds
+ * later gets through: where other failures are read as "not to be had", this
+ * one has to stop what it was asked for.
+ */
+const refusedAsBusy = (e: unknown): boolean => (e as { rateLimited?: unknown } | null)?.rateLimited === true
+
+/**
  * What TRON's card says when a refresh couldn't read its balance: always the
  * wallet's own words. The card showed the data service's error text as it
  * came, whatever it said and however long, and TRON has one service (review
  * 2026-12-24).
  */
 export function tronBalanceErrorText(e: unknown, chain: TronChainConfig): string {
-  const own = e as { unreachable?: unknown; rateLimited?: unknown } | null
-  return e instanceof Error && (own?.unreachable === true || own?.rateLimited === true)
+  const own = e as { unreachable?: unknown } | null
+  return e instanceof Error && (own?.unreachable === true || refusedAsBusy(e))
     ? e.message
     : `Couldn't read your balance on ${chain.networkName} right now. Your coins are safe; try again in a moment.`
 }
@@ -859,8 +1019,11 @@ export async function tronTxSeen(chain: TronChainConfig, txid: string): Promise<
  * node. "Seen" alone read a failed USDT send as "went through" (review
  * 2026-10-28). The node shows a transaction still in its pool with the result
  * of its own trial run, and the run in its block can end otherwise, so only a
- * receipt that names the block says nothing was paid (review 2026-12-24). A
- * failed lookup throws; a failed one of the receipt is 'waiting'.
+ * receipt that names the block says nothing was paid (review 2026-12-24), and
+ * not one whose own result is SUCCESS: the transaction can reach its block
+ * between the two lookups, the more so when the second sits out a pause of
+ * the service's (tronPause; 2026-12-25). A failed lookup throws; a failed one
+ * of the receipt is 'waiting'.
  */
 export async function tronTxStatus(
   chain: TronChainConfig,
@@ -870,7 +1033,7 @@ export async function tronTxStatus(
   if (r === null) return 'unseen'
   const ret = r.ret?.[0]?.contractRet
   if (typeof ret !== 'string' || ret === 'SUCCESS') return 'ok'
-  const receipt = await tronCall<{ id?: unknown; blockNumber?: unknown } | null>(
+  const receipt = await tronCall<{ id?: unknown; blockNumber?: unknown; receipt?: { result?: unknown } | null } | null>(
     chain,
     '/wallet/gettransactioninfobyid',
     { value: txid },
@@ -879,16 +1042,20 @@ export async function tronTxStatus(
     typeof receipt?.id === 'string' &&
     receipt.id.toLowerCase() === txid.toLowerCase() &&
     typeof receipt.blockNumber === 'number'
-  return inBlock ? 'failed' : 'waiting'
+  if (!inBlock) return 'waiting'
+  return receipt.receipt?.result === 'SUCCESS' ? 'ok' : 'failed'
 }
 
 /**
  * Whether an attempt paid nothing and never will: it failed in a block, or
- * the node shows it with a failure, has no receipt to give, and its window is
- * over. The next send's check and "Send again" go by the same rule.
+ * the node shows it with a failure, has no receipt to give, and its window was
+ * over (`mayLand`) before the node was asked. Judged after the answer, a
+ * window that ended while the lookup sat out a pause said so of a payment that
+ * had landed in it (2026-12-25). The next send's check and "Send again" go by
+ * the same rule.
  */
-const paidNothing = (status: Awaited<ReturnType<typeof tronTxStatus>> | null, entry: PendingTron | undefined): boolean =>
-  status === 'failed' || (status === 'waiting' && entry !== undefined && !tronMayLand(entry))
+const paidNothing = (status: Awaited<ReturnType<typeof tronTxStatus>> | null, mayLand: boolean): boolean =>
+  status === 'failed' || (status === 'waiting' && !mayLand)
 
 /** The message for an attempt that reached a block but failed there. */
 const TRON_LANDED_FAILED =
@@ -898,19 +1065,27 @@ const TRON_LANDED_FAILED =
  * Refuse a new TRON send or stake while a recent attempt on this chain is
  * neither seen by the node nor past its own expiration: TRON has no nonce,
  * so a rebuilt transaction would land beside the first if the first's
- * answer was merely lost (audit 2026-10-26, H2).
+ * answer was merely lost (audit 2026-10-26, H2). A question about it that
+ * gets no answer stops the send too, its window over or not (pending.ts
+ * seenBlock): until the node answers once, and no longer than the record is
+ * kept, a day.
  */
 export async function assertNoTronInFlight(chain: TronChainConfig): Promise<void> {
   const block = await tronInFlightBlock(chain.id, (txid) => tronTxSeen(chain, txid))
   if (block === null) return
-  if (block.reason === 'landed') {
+  let { reason } = block
+  if (reason === 'landed') {
+    const mayLand = tronMayLand(block.entry)
     const status = await tronTxStatus(chain, block.entry.txid).catch(() => null)
     // in a block, but failed there: nothing was paid, so say that instead
-    if (paidNothing(status, block.entry)) {
+    if (paidNothing(status, mayLand)) {
       await dismissLanded(block.entry)
       throw new Error(`Your transaction from ${agoText(block.entry.ts)} on ${chain.networkName} ${TRON_LANDED_FAILED}`)
     }
-    if (status !== 'waiting') {
+    // the node showed it a moment ago, and how it ended couldn't be asked: "went through" could be untrue
+    if (status === null) reason = 'unreachable'
+    // shown a moment ago and not any more, while it can still land: the node can have let it go unmined
+    else if (status !== 'waiting' && !(status === 'unseen' && mayLand)) {
       throw new EarlierSendLanded(
         block.entry,
         `Your transaction from ${agoText(block.entry.ts)} (to ${block.entry.to.slice(0, 8)}…) on ${chain.networkName}`,
@@ -918,7 +1093,7 @@ export async function assertNoTronInFlight(chain: TronChainConfig): Promise<void
     }
   }
   throw new Error(
-    block.reason === 'unreachable'
+    reason === 'unreachable'
       ? `Couldn't check whether your transaction from ${agoText(block.entry.ts)} went through. Wait a minute and try again — sending without knowing could pay twice.`
       : `A transaction from ${agoText(block.entry.ts)} may still go through — its window hasn't closed. Wait a few minutes, then try again; sending now could pay twice.`,
   )
@@ -1060,7 +1235,10 @@ export async function prepareTronSend(
 
   // Energy from a free test run of the transfer. A run the contract refuses
   // would fail on chain and still burn TRX: refuse it now. If the test run
-  // can't be made at all, assume the costly case (a fresh recipient).
+  // can't be made at all, assume the costly case (a fresh recipient); one the
+  // service refused for too many requests can be, in a moment, and the review
+  // that came up without it showed twice the cost, and nothing of a transfer
+  // the contract refuses (review 2026-12-25).
   let energy = USDT_ENERGY_FALLBACK
   let est: ConstantResult | null = null
   try {
@@ -1071,7 +1249,8 @@ export async function prepareTronSend(
       parameter: param,
       visible: true,
     })
-  } catch {
+  } catch (e) {
+    if (refusedAsBusy(e)) throw e
     est = null
   }
   if (est !== null) {
@@ -1297,9 +1476,10 @@ async function postTronBroadcast(
   const refused = TRON_REFUSED.has(code)
   const detail = nodeMessage(r.message, code)
   if (known || code === 'TRANSACTION_EXPIRATION_ERROR' || (refused && /expired/i.test(detail))) {
+    const mayLand = entry === undefined || tronMayLand(entry)
     const status = await tronTxStatus(chain, body.txID).catch(() => null)
     if (status === 'ok') return sent()
-    if (paidNothing(status, entry)) {
+    if (paidNothing(status, mayLand)) {
       if (entry !== undefined) await dropPending(entry)
       throw new Error(`The transaction ${TRON_LANDED_FAILED}`)
     }

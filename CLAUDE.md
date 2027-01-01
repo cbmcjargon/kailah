@@ -1,10 +1,11 @@
 # Kailah Wallet — maintenance notes
 
-Self-custody browser wallet, v2.9.3: four engines — UTXO (BTC/DOGE/LTC),
+Self-custody browser wallet, v2.9.4: four engines — UTXO (BTC/DOGE/LTC),
 EVM (USDC+ETH on Base/Ethereum/Arbitrum + BNB on BSC, no explorer API there),
 Solana (SOL + SPL USDC + Jupiter swaps + native staking via hand-built
 stake-program instructions in solstake.ts), TRON (TRX + USDT-TRC20 + Stake 2.0 via tron.ts/tronstake.ts — the node builds raw txs and the wallet DECODES the protobuf bytes
-and refuses to sign on any mismatch; TronGrid keyless, Nile practice twin).
+and refuses to sign on any mismatch (check-amounts B17); TronGrid keyless, Nile
+practice twin).
 Ledger hardware accounts for BTC/LTC (docs/hardware-signing.md): xpub-only
 accounts beside the seed ones, signed on the device — Bitcoin app via PSBT
 (src/lib/ledger/btcapp.ts), Litecoin via the legacy protocol (legacyapp.ts);
@@ -56,7 +57,9 @@ not feature building, unless the user asks for something new.
 - Tests: `npm run check:offline` (keys, txbuild, txv2, qrparse, vault, scanner, hw, pending, netprefs, failover, swapgate, lookalike, contacts, trondecode, bitcore, amounts, sw, headers, sitedemo, xswap, xswaplog —
   no network; this is what CI runs on every push) and `npm run check:live`
   (account, evm, sol, solswap, solstake, tron, xswaplive — real networks; a provider being
-  down or rate-limited prints SKIP, never FAIL). check-providers.mjs is run by
+  down or rate-limited prints SKIP, never FAIL; what the wallet refused to sign
+  is a FAIL, though its words name the network: _live.mjs, check-amounts B17d).
+  check-providers.mjs is run by
   hand only when provider code changes (it burns BlockCypher's ~100/hr DOGE
   budget); check-sol/check-solswap do REAL devnet broadcasts, which is fine —
   devnet coins are worthless. check-xswaplive only READS (GETs to the swap
@@ -338,7 +341,8 @@ not feature building, unless the user asks for something new.
   pauseEnd and isCooling; nothing else may read them, check-failover O7), a
   last answer dated ahead by more than 30 s isn't recent (a clock put right by
   a second or two changes nothing, O4c), and no turn in the queues of
-  BlockCypher, Bitcore, SoChain and TronGrid waits longer than its gap. Before,
+  BlockCypher, Bitcore and SoChain waits longer than its gap (TronGrid's keeps
+  no date at all: the next rule). Before,
   lookups could fail, or wait until the clock caught up, a payment too. The
   same rule, a date further ahead than it was ever set is over, holds for
   the other dates in memory that can hold a lookup, a check or a notice back
@@ -366,13 +370,60 @@ not feature building, unless the user asks for something new.
   every request fails at once, as BlockCypher's spent hour does (its 429 carries
   no CORS headers), and a page can't tell the two apart (C7, C7b, C7h; review
   2026-12-24: the cards blamed the hour alone).
-  check-failover proves all of it but the other three queues (check-bitcore G2,
-  G3; check-amounts B12c, B12d). Don't add retries inside a provider: a second
+  check-failover proves all of it but the queues of Bitcore and SoChain
+  (check-bitcore G2, G3). Don't add retries inside a provider: a second
   layer multiplies requests, and mempool.space and mempool.emzy.de block a
   whole IP for a while after heavy bursts (2026-10-25). Keep live testnet
   scans and burst tests rare: a restore of the test wallet in a browser
   scans its practice account, ~750 requests if it stays in practice mode,
   and check:live's account suite scans it twice (up to about 1,500).
+- TronGrid, TRON's one data service, has a limit of its own, kept in ONE place
+  too: the line every TRON request waits in (tron.ts tronCall, tronTuning;
+  2026-12-25). Without a key it gives 300 credits in each second of its own
+  clock, then refuses everything for five seconds. A node call costs 80, an
+  account's lists of TRX and USDT transfers 160 and 200, the list of
+  representatives 150. So a second has room for three node calls, or for one
+  list and nothing else (`room`); a path added later that costs over 100 is a
+  list (TronGrid publishes what each costs). The service counts a request
+  somewhere between its going out and its answer, so it keeps its room until a
+  second after the answer, or after it failed, and for five seconds at most
+  while neither has come; counted from the start alone, a connection slow to
+  open put four node calls into one second. Node calls start 350 ms apart and
+  go ahead of waiting lists: forms wait on them. In 2.9.3 lists went out 350 ms
+  after a node call, and the card lost its activity on most refreshes.
+  A lookup refused with a pause named, 5 s at most (what TronGrid gives), is
+  asked ONCE more, a second after that pause; those that have waited one out
+  give up together at the next, so a service that goes on refusing gets one
+  request a pause and a form says "busy" after 6 s, not half a minute (one
+  refusal at each step of a form still costs a pause each: 27 s for a USDT send
+  with four). Never a second retry above it, and never one for a broadcast:
+  that goes out once, after a pause already running, and refused it keeps its
+  record (check-pending L2d to L2f). A payment's minute runs from the node's
+  build, so a broadcast goes ahead of every waiting lookup and is never given
+  up on (B12m, B12n), and what may have to wait is asked BEFORE the build: the
+  double-pay guard, for a stake action too (tronstake.ts build, L2i). Asked
+  after it, one confirmed in time could reach the node with 0.2 s left. A
+  payment still waiting its turn when the wallet is locked or erased goes out
+  all the same (L2j): its user confirmed it, and one that silently didn't would
+  leave its coins behind in a wallet erased the moment after. A lookup waiting
+  then is never asked (B12x to B12x4).
+  A refusal is over in seconds and what is asked next gets through, so it is
+  never read as "not to be had". Where another failed lookup is let by, this
+  one stops what asked for it (refusedAsBusy): a USDT send's test run (B12o:
+  the review showed twice the cost, and nothing of a transfer the contract
+  refuses). A catch that goes on without a TRON lookup, and doesn't say so on
+  screen, needs the same. The double-pay guard stops at ANY question about an
+  earlier try that gets no answer, its window over or not (pending.ts
+  seenBlock, on TRON alone, where one service is asked one question; L2g, L2h,
+  V2c): one lost answer, and the review of a second payment came up with
+  nothing said of a first that had landed.
+  The line keeps no date, only timers, so the device's clock plays no part. A
+  browser runs a hidden tab's timers up to a minute late, one that another
+  timer started at least, so once no request counts any more the gap after the
+  last is over too (tronWait; B12w): each request there waited one out.
+  check-amounts B12 to B12y hold all of it, B12d to B12g by running the card,
+  the Stake screen and both sends against a made-up service that counts as
+  TronGrid does. check-tron asks through the same line; keep it so.
 - Practice Bitcoin's backup has an hourly allowance of the wallet's own
   (2.9.2; ProviderApi.hourlyAllowance, 400 in networks.ts): blockstream.info's
   700 or so an hour are the IP's, both Bitcoin networks together, and one
@@ -536,7 +587,10 @@ not feature building, unless the user asks for something new.
 - A figure that couldn't be read never looks like zero (2.9.3). Never read, it
   is null, not 0n or []: USDC on Solana and USDT on TRON then have a line of
   their own, a Solana account's `stakeAccounts` stays null until a first lookup
-  has answered, and "Nothing here yet" shows only once every figure was read as
+  has answered, TRON's voting rewards (tronstake.ts `unclaimedReward`) show "—"
+  with a line that says so and a Check again, where "0 TRX" stood with no Claim
+  button (check-amounts B16g, B16h; 2026-12-25), and "Nothing here yet" shows
+  only once every figure was read as
   nothing and the card lists no payment (J6d; the UTXO cards', nor while their
   history couldn't be read: J6f). Read before and not now, it stands as last read and is marked
   (`usdcUnread`, `usdtUnread`, `stakesUnread`) until a lookup answers: when the
@@ -778,7 +832,18 @@ not feature building, unless the user asks for something new.
   block's can differ from, so only a receipt that names the block
   (gettransactioninfobyid) says it failed; without one the next send waits,
   no longer than the window, and "Send again" goes by the same rule
-  (paidNothing; L3d, L3e, V2d);
+  (paidNothing; L3d, L3e, V2d). Time passes between those questions, the more
+  since one can sit out a pause of TronGrid's: how it ended in its block is the
+  receipt's own word (SUCCESS there is a payment made), and whether the window
+  is over is judged before the first is asked. A payment that landed in between
+  read "failed there, so nothing was paid", its record gone (2026-12-25; L3g,
+  L3h, V2e). One shown at the first question "went through after all" only once
+  the second has been answered (L2h), and not while it can still land and the
+  second doesn't show it (L3i). L3j holds all of it, "Send again" included,
+  against what became of 1,000 made-up payments, refusals and lost answers
+  among them, but for one thing known and left: one the node still shows
+  waiting, its trial run good, is said to have gone through, and can yet fail
+  in its block;
   UTXO: 30 min (an attempt dated more than that ahead of the clock was
   recorded while it ran fast: the send form's and Speed up's checks date
   it now, or it held every send on its account until the clock caught up;

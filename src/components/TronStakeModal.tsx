@@ -61,9 +61,11 @@ const ACTION_TITLE: Record<PreparedTronStake['action'], string> = {
  * wallet with the same key (Stake 1.0, TRX delegated to another account)
  * is listed as what it is and said to be managed there: it showed nowhere,
  * or as votes beyond the power, and nothing said why Unstake couldn't free
- * it (audit 2026-12-16, r2money2-2). check-amounts B16d renders this alone.
+ * it (audit 2026-12-16, r2money2-2). Rewards that couldn't be read are said to
+ * be just that, with a way to ask again: they stood as "0 TRX", and nothing on
+ * the screen told that from having none. check-amounts B16d on renders this alone.
  */
-export function TronStakePosition({ stake }: { stake: TronStakeView }) {
+export function TronStakePosition({ stake, onCheckAgain }: { stake: TronStakeView; onCheckAgain: () => void }) {
   const elsewhere = [
     stake.legacyStaked > 0n ? 'Stake 1.0' : null,
     stake.delegatedStaked > 0n ? 'TRX delegated to another account' : null,
@@ -111,9 +113,20 @@ export function TronStakePosition({ stake }: { stake: TronStakeView }) {
         </div>
         <div className="review-row">
           <dt>Unclaimed rewards</dt>
-          <dd className="tnum">{formatTron(stake.unclaimedReward)} TRX</dd>
+          <dd className="tnum">{stake.unclaimedReward === null ? '—' : `${formatTron(stake.unclaimedReward)} TRX`}</dd>
         </div>
       </dl>
+      {stake.unclaimedReward === null && (
+        <div className="chain-note" role="status">
+          <span>
+            Your unclaimed rewards couldn&rsquo;t be read just now. Any you have are safe; check
+            again to see and claim them.
+          </span>
+          <button type="button" className="btn btn-ghost btn-small" onClick={onCheckAgain}>
+            Check again
+          </button>
+        </div>
+      )}
       {elsewhere.length > 0 && (
         <p className="text-tertiary">
           Kailah doesn&rsquo;t manage {listed}. Your voting power counts all of it, and it stays
@@ -216,7 +229,8 @@ export default function TronStakeModal({
     // any unstake that has finished its wait along), pay out unstaked TRX
     if (stake !== null && (prepared.action === 'claim' || prepared.action === 'withdraw' || prepared.action === 'unfreeze')) {
       const ready = stake.pendingUnfreezes.filter((u) => u.withdrawable).reduce((s, u) => s + u.amount, 0n)
-      onOwnCredit('TRX', stake.unclaimedReward + ready)
+      // only a claim pays the reward, and one that couldn't be read has no Claim button
+      onOwnCredit('TRX', (stake.unclaimedReward ?? 0n) + ready)
     }
     settle(broadcastTronSend(tronKey, prepared), prepared)
   }
@@ -246,7 +260,7 @@ export default function TronStakeModal({
             Representative earns roughly 3–5% a year (set by the network — never guaranteed).
             Staking for Energy also makes your USDT sends cheap, often free.
           </p>
-          <TronStakePosition stake={stake} />
+          <TronStakePosition stake={stake} onCheckAgain={reload} />
 
           {stake.votes.length > 0 && (
             <p className="text-tertiary">
@@ -304,7 +318,7 @@ export default function TronStakeModal({
                 Vote all for {witnesses.find((w) => w.address === chosenSr)?.label ?? shortAddress(chosenSr)}
               </button>
             )}
-            {stake.unclaimedReward > 0n && (
+            {stake.unclaimedReward !== null && stake.unclaimedReward > 0n && (
               <button
                 type="button"
                 className="btn btn-secondary"

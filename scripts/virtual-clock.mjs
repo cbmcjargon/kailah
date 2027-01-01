@@ -30,7 +30,7 @@
 // ends is dropped. Code that goes on asking for waits of no time ends in an
 // error, not in a run that hangs.
 //
-// Used by check-failover, check-bitcore and check-amounts.
+// Used by check-failover, check-bitcore, check-amounts and check-pending.
 
 export async function onVirtualClock(run) {
   const real = { now: Date.now, set: globalThis.setTimeout, clear: globalThis.clearTimeout }

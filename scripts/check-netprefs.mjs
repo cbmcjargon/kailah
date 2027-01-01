@@ -496,7 +496,7 @@ console.log('--- H. lookups that failed, staked TRX, the portfolio (bug audit 20
   const evm = await import('../src/lib/evm.ts')
   const tron = await import('../src/lib/tron.ts')
   tron.tronTuning.gapMs = 0
-  tron.tronTuning.v1GapMs = 0
+  tron.tronTuning.countMs = 0
   const realFetch = globalThis.fetch
   const ADDR = '0x9858EfFD232B4033E47d90003D41EC34EcaEda94'
   const answer = (transfers, txs) => (globalThis.fetch = async (url) => {

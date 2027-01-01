@@ -1,7 +1,7 @@
 {
   "name": "kailah-wallet",
   "private": true,
-  "version": "2.9.3",
+  "version": "2.9.4",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -39,6 +39,6 @@
     "vite": "6.4.6"
   },
   "overrides": {
-    "ws": "8.23.0"
+    "ws": "8.23.4"
   }
 }

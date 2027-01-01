@@ -19,6 +19,10 @@
 //      other contracts flagged; zero-value TRC-20 rows aren't history; a
 //      rate-limited history half keeps its rows and marks the list partial,
 //      which the dashboard counts as a failed lookup; a 429 reads plainly;
+//      and (B12) what TronGrid allows in a second is kept to, a refused lookup
+//      is asked once more after the pause, a broadcast goes first and only
+//      once; voting rewards that couldn't be read are never 0 TRX (B16g); and
+//      what the node builds is signed only as asked for, every kind (B17);
 //   C. typed amounts: a decimal comma works on every form ("0,5"), a number
 //      that reads as a thousands grouping on this device ("1,234" in the US)
 //      or carries two marks is refused, and every amount the wallet fills
@@ -396,6 +400,8 @@ const top = (contract, extra = []) => {
   const now = Date.now() + counter++
   return cat(len(1, hexToBytes('aabb')), len(4, hexToBytes('0011223344556677')), vint(8, now + 60_000), len(11, contract), vint(14, now), extra)
 }
+const TRON_SR = 'TJvaAeFb8Lykt9RQcVyyTFN2iDvGMuyD4M' // the one representative the mock lists
+let posted429 = false // B12m: from when on a broadcast is refused
 const tn = {
   accounts: {}, // address -> { balance } | undefined (never activated)
   usdt: {}, // address -> units
@@ -404,12 +410,11 @@ const tn = {
   energyFee: 100,
   resources: {},
   bodies: [],
-  stamp: Date.now, // when a request went out (B12: the virtual clock's)
 }
 const tronFetch = async (url, init) => {
   const path = new URL(String(url)).pathname
   const body = init?.body ? JSON.parse(String(init.body)) : {}
-  tn.bodies.push({ path, body, at: tn.stamp() })
+  tn.bodies.push({ path, body })
   if (path === '/wallet/getaccount') {
     const a = tn.accounts[body.address]
     return json(a ? { address: body.address, ...a } : {})
@@ -437,6 +442,13 @@ const tronFetch = async (url, init) => {
     const raw = top(anyWrap(31, 'type.googleapis.com/protocol.TriggerSmartContract', cat(len(1, addrB(body.owner_address)), len(2, addrB(body.contract_address)), len(4, data))), vint(18, body.fee_limit))
     return json({ result: { result: true }, transaction: { raw_data: {}, raw_data_hex: bytesToHex(raw), txID: bytesToHex(sha256(raw)) } })
   }
+  if (path === '/wallet/getReward') {
+    if (tn.reward === 'fail') return new Response('{"Error":"request rate exceeded"}', { status: 429 })
+    return json(tn.reward ?? { reward: 0 })
+  }
+  if (path === '/wallet/listwitnesses') {
+    return json({ witnesses: [{ address: TRON_SR, voteCount: 9, url: 'https://representative.example' }] })
+  }
   if (path.endsWith('/transactions/trc20')) {
     if (tn.trc20 === 'fail') return new Response('{"Error":"request rate exceeded"}', { status: 429 })
     if (tn.trc20 === 'odd') return json({ message: 'Service degraded' })
@@ -454,8 +466,8 @@ console.log('--- B. TRON balances and fees ---')
 {
   globalThis.fetch = tronFetch
   const appPace = { ...tron.tronTuning } // B12
-  tron.tronTuning.gapMs = 0
-  tron.tronTuning.v1GapMs = 0
+  const noPace = { gapMs: 0, countMs: 0 }
+  Object.assign(tron.tronTuning, noPace)
   const CH = tron.TRON_CHAINS.tron
   const key = tron.deriveTronKey(MN)
   const ME = key.address
@@ -631,48 +643,406 @@ console.log('--- B. TRON balances and fees ---')
     /setStep\(\{ kind: 'loading' \}\)\n    Promise\.all\(\[fetchTronStake/.test(stakeModal) && /cur\.kind === 'loading' \? \{ kind: 'overview' \} : cur/.test(stakeModal))
   check('B16c a TRON review left open past TRON_REVIEW_FRESH_MS is built again before signing — send and stake (BL32); the send form has MAX (BL33)',
     tron.TRON_REVIEW_FRESH_MS === 45_000 && /Date\.now\(\) - step\.at > TRON_REVIEW_FRESH_MS \? handleContinue\(true\)/.test(modal) && /Date\.now\(\) - step\.at > TRON_REVIEW_FRESH_MS \? runPrepare\(step\.redo, true\)/.test(stakeModal) && /setSendMax\(\(v\) => !v\)/.test(modal))
-  // BM22: the app's own pace, on a clock that moves only when a wait ends, so
-  // a busy machine changes nothing: /v1 history requests one a second (alone
-  // here, B12), and every request 350 ms after the last one.
+  // The app's own pace with TronGrid (BM22), on a clock that moves only when a
+  // wait ends, so a busy machine changes nothing.
   const tronstake = await import('../src/lib/tronstake.ts')
-  const paced = await onVirtualClock(async (clock) => {
-    const sentBy = async (ask) => {
-      const from = clock.elapsed()
-      tn.bodies.length = 0
-      tn.stamp = () => clock.elapsed() - from
-      await ask()
-      return tn.bodies.map((b) => ({ path: b.path, at: b.at }))
-    }
-    const reads = () => Promise.all([tron.fetchTronHistory(CH, ME), tron.getTronUsdtBalance(CH, ME)])
-    tron.tronTuning.v1GapMs = appPace.v1GapMs
-    await new Promise((r) => setTimeout(r, 5_000)) // every queue is free
-    const together = await sentBy(reads)
-    tron.tronTuning.gapMs = appPace.gapMs
-    await new Promise((r) => setTimeout(r, 5_000))
-    const stake = await sentBy(() => tronstake.fetchTronStake(CH, ME).catch(() => null))
-    await reads()
-    clock.put(-30 * 60_000) // the device's clock is put back half an hour
-    const after = await sentBy(reads)
-    return { together, stake, after }
-  })
-  tn.stamp = Date.now
-  Object.assign(tron.tronTuning, { gapMs: 0, v1GapMs: 0 })
-  const v1At = (rows) => rows.filter((r) => r.path.startsWith('/v1/')).map((r) => r.at)
-  const otherAt = (rows) => rows.filter((r) => !r.path.startsWith('/v1/')).map((r) => r.at)
-  check('B12 TronGrid\'s /v1 history endpoints are paced a second apart, and other calls don\'t wait for them',
-    appPace.gapMs === 350 && appPace.v1GapMs === 1_000 && v1At(paced.together).join(' ') === '0 1000' && otherAt(paced.together).join(' ') === '0',
-    `history at ${v1At(paced.together).join(', ')} ms; the other call at ${otherAt(paced.together).join(', ')} ms`)
-  const stakeAt = paced.stake.map((r) => r.at)
-  check('B12b TRON stake requests are paced with every other TRON request (review 2026-10-28; they went out together)',
-    ['/wallet/getaccount', '/wallet/getReward'].every((path) => paced.stake.some((r) => r.path === path)) && stakeAt.slice(1).every((t, k) => t - stakeAt[k] === 350), `sent at ${stakeAt.join(', ')} ms`)
-  check('B12c with the device\'s clock put back half an hour while the wallet is open, no TRON request waits longer than its pace: every one waited half an hour more (2.9.3)',
-    paced.after.length === 3 && v1At(paced.after)[0] <= 1_350 && v1At(paced.after)[1] <= 2_350 && otherAt(paced.after)[0] <= 1_050, `sent at ${paced.after.map((r) => r.at).join(', ')} ms`)
-  const between = (at) => {
-    const sorted = [...at].sort((a, b) => a - b)
-    return sorted.slice(1).map((t, k) => t - sorted[k])
+  const what = (path) => path.split('/').pop()
+  const shownTimes = (sent, from = 0) => sent.map((r) => `${what(r.path)} ${r.at - from}`).join(', ')
+  const later = (ms) => new Promise((r) => setTimeout(r, ms))
+  /** `run` at the app's own pace; `answer` stands in for the service. `sent` lists what went out, and when. */
+  const atOwnPace = (run, answer = tronFetch, pace = appPace) =>
+    onVirtualClock(async (clock) => {
+      const sent = []
+      globalThis.fetch = (url, init) => {
+        sent.push({ path: new URL(String(url)).pathname, at: clock.elapsed() })
+        return answer(url, init, clock)
+      }
+      Object.assign(tron.tronTuning, pace)
+      try {
+        return await run({ clock, sent })
+      } finally {
+        await later(60_000) // the line's own waits end here: one this clock dropped would hold the line for good
+        Object.assign(tron.tronTuning, noPace)
+        globalThis.fetch = tronFetch
+      }
+    })
+  tn.accounts[ME] = { balance: 50_000_000 }
+  tn.accounts[TO] = { balance: 1 }
+  tn.usdt[ME] = 12_345_678
+  Object.assign(tn, { energyUsed: 64_285, energyFee: 100, ret: 'SUCCESS', resources: {}, native: [], trc20: [] })
+  // as App's refresh, the Stake screen and the send form ask
+  const reads = {
+    card: async () => {
+      await Promise.all([tron.getTronAccount(CH, ME), tron.getTronUsdtBalance(CH, ME)])
+      return (await tron.fetchTronHistory(CH, ME)).partial !== true
+    },
+    stake: async () => {
+      const [view, list] = await Promise.all([tronstake.fetchTronStake(CH, ME), tronstake.fetchTronWitnesses(CH)])
+      return view.unclaimedReward === 0n && list.length === 1
+    },
+    // a test run that couldn't be made costs the dearer guess: 131,000 energy, not 64,285
+    usdt: async () => (await tron.prepareTronSend(CH, key, 'usdt', TO, 1_000_000n)).estimatedFeeSun < 7_000_000n,
+    trx: async () => (await tron.prepareTronSend(CH, key, 'trx', TO, 1_000_000n)).amount === 1_000_000n,
   }
-  check('B12d ...and none sooner than it either: history a second apart, and everything 350 ms apart, as before the change',
-    between(v1At(paced.after)).join() === '1000' && between(paced.after.map((r) => r.at)).every((ms) => ms >= 350), `sent at ${paced.after.map((r) => r.at).join(', ')} ms`)
+  const paced = await atOwnPace(async ({ clock, sent }) => {
+    await reads.card()
+    const card = shownTimes(sent)
+    await later(5_000)
+    let from = clock.elapsed()
+    sent.length = 0
+    await reads.stake()
+    const stake = shownTimes(sent, from)
+    await later(5_000)
+    from = clock.elapsed()
+    sent.length = 0
+    const lists = tron.fetchTronHistory(CH, ME)
+    await later(100)
+    await Promise.all([lists, tron.getTronAccount(CH, ME)])
+    return { card, stake, ahead: shownTimes(sent, from) }
+  })
+  check('B12 a TronGrid list (the card\'s TRX and USDT transfers, the Stake screen\'s representatives) goes out a full second after any other request, and node calls 350 ms apart: a list 350 ms after a node call was refused, "Some activity couldn\'t load", on most refreshes (2.9.3)',
+    appPace.gapMs === 350 && appPace.countMs === 1_000 && paced.card === 'getaccount 0, triggerconstantcontract 350, transactions 1350, trc20 2350' && paced.stake === 'getaccount 0, getReward 350, listwitnesses 1350',
+    `card: ${paced.card}; Stake screen: ${paced.stake}`)
+  check('B12a ...and a node call a form waits on goes ahead of the lists still waiting, a second after one that has gone out',
+    paced.ahead === 'transactions 0, getaccount 1000, trc20 2000', paced.ahead)
+  // When the service counts a request isn't known here: it is after it went out and before its answer.
+  const answeredAfter = (ms, run) => atOwnPace(async ({ sent }) => (await run().catch(() => {}), shownTimes(sent)), async (url, init) => (await later(ms), tronFetch(url, init)))
+  const four = () => Promise.all([1, 2, 3, 4].map(() => tron.getTronAccount(CH, ME)))
+  const far = { card: await answeredAfter(400, reads.card), four: await answeredAfter(400, four) }
+  check('B12b ...a second counted from the answer: with answers 400 ms away a list waits until a second after the last one, and the fourth of four node calls until a second after the first one\'s',
+    far.card === 'getaccount 0, triggerconstantcontract 350, transactions 1750, trc20 3150' && far.four === 'getaccount 0, getaccount 350, getaccount 700, getaccount 1400', `${far.card}; ${far.four}`)
+  const hanging = { card: await answeredAfter(60_000, () => tron.fetchTronHistory(CH, ME)), four: await answeredAfter(60_000, four) }
+  const failing = await atOwnPace(async ({ sent }) => (await tron.fetchTronHistory(CH, ME).catch(() => {}), shownTimes(sent)), async () => {
+    await later(200)
+    throw new TypeError('Load failed')
+  })
+  check('B12b2 ...while one that gets no answer holds up the others for five seconds, not until its own deadline, and one that fails for a second after it did',
+    hanging.card === 'transactions 0, trc20 5000' && hanging.four === 'getaccount 0, getaccount 350, getaccount 700, getaccount 5000' && failing === 'transactions 0, trc20 1200', `${hanging.card}; ${hanging.four}; ${failing}`)
+  // The rule the queues share: no wait grows, or vanishes, with the device's clock.
+  {
+    const clockMoved = (by, when) => atOwnPace(async ({ clock, sent }) => {
+      await reads.card()
+      const from = clock.elapsed()
+      sent.length = 0
+      await Promise.all([reads.card(), reads.stake(), later(when).then(() => clock.put(by))])
+      return shownTimes(sent, from)
+    })
+    const still = await clockMoved(0, 0)
+    const other = []
+    for (const by of [-30 * 60_000, 30 * 60_000]) {
+      for (const when of [0, 100, 1_200, 2_500]) if ((await clockMoved(by, when)) !== still) other.push(`${by / 60_000} min at ${when} ms`)
+    }
+    check('B12c with the device\'s clock put back half an hour, or forward, whenever that falls, every TRON request goes out at the very moment it would have: none waits longer and none goes sooner (every one waited half an hour more; 2.9.3)',
+      other.length === 0 && still.split(', ').length === 7 && still.startsWith('getaccount 1000, '), other.join('; ') || still)
+  }
+
+  // TronGrid's limit as it has answered since 2026-11-23: credits counted by the second of ITS clock,
+  // which a run here starts `phase` ms into; then five seconds of refusing everything, the time left
+  // named in whole seconds. `away(n)` is how long the nth request takes to get there, and its answer back.
+  const CREDITS = { trc20: 200, transactions: 160, listwitnesses: 150, getchainparameters: 20 }
+  const tooMany = (seconds) => new Response(`{"Error":"request credit rate exceeded the allowed_credit(300 credits\\/s), and the query server is suspended for ${seconds} s. To obtain higher request quotas"}`, { status: 429 })
+  /** `others`: credits something else on this internet connection uses up in each of the first seconds. */
+  const metered = (phase, away, others = []) => {
+    const seen = { asked: 0, refused: 0 }
+    let second = -1
+    let used = 0
+    let until = 0
+    const answer = async (url, init, clock) => {
+      const way = away(seen.asked++)
+      await later(way)
+      const now = clock.elapsed() + phase
+      if (Math.floor(now / 1_000) !== second) {
+        second = Math.floor(now / 1_000)
+        used = others[second] ?? 0
+      }
+      const cost = CREDITS[what(new URL(String(url)).pathname)] ?? 80
+      if (now >= until && used + cost > 300) until = now + 5_000
+      const refused = now < until
+      if (refused) seen.refused++
+      else used += cost
+      const res = refused ? tooMany(Math.floor((until - now) / 1_000)) : await tronFetch(url, init)
+      await later(way)
+      return res
+    }
+    return { seen, answer }
+  }
+  const ways = {
+    'answers 40 ms away': () => 20,
+    'answers 0.3 s away': () => 150,
+    'answers 20 to 380 ms away, by turns': (n) => (n % 2 ? 190 : 10),
+    'a connection 0.6 s in opening': (n) => (n < 2 ? 600 - 350 * n : 40),
+    'a connection 1.5 s in opening': (n) => (n < 3 ? 1_500 - 350 * n : 40),
+  }
+  /** Every flow, from every tenth of a second and every distance: how many runs saw a refusal, and which didn't end whole. */
+  const against = async (flows, { pace = appPace, others } = {}) => {
+    const out = { runs: 0, refused: 0, short: [] }
+    for (const [distance, away] of Object.entries(ways)) {
+      for (let phase = 0; phase < 1_000; phase += 100) {
+        for (const [name, flow] of Object.entries(flows)) {
+          const service = metered(phase, away, others)
+          const whole = await atOwnPace(flow, service.answer, pace).catch((e) => e)
+          out.runs++
+          if (service.seen.refused > 0) out.refused++
+          if (whole !== true) out.short.push(`${name}, ${distance}, from .${phase / 100}${whole instanceof Error ? `: ${whole.message.slice(0, 60)}` : ''}`)
+        }
+      }
+    }
+    return out
+  }
+  const said = (r) => `${r.refused} of ${r.runs} refused, ${r.short.length} not whole${r.short.length > 0 ? `: ${r.short.slice(0, 2).join(' | ')}` : ''}`
+  const { card, stake, usdt: usdtSend, trx: trxSend } = reads
+  const afresh = (send) => () => (tron.clearTronPriceCache(), send()) // the network's prices are asked for, not remembered
+  const screens = { card, stake, 'card and Stake screen at once': async () => (await Promise.all([card(), stake()])).every(Boolean) }
+  const sends = { usdt: usdtSend, 'usdt, prices asked': afresh(usdtSend), trx: trxSend, 'trx, prices asked': afresh(trxSend) }
+  const lists = await against(screens)
+  check('B12d so the service never refuses the card or the Stake screen, from any point of a second and however far away or slow to open the connection is (300 credits a second: a node call 80, a list 150 to 200)',
+    lists.runs === 150 && lists.refused === 0 && lists.short.length === 0, said(lists))
+  const formsToo = await against(sends)
+  check('B12e ...nor a TRX or USDT send being prepared', formsToo.runs === 200 && formsToo.refused === 0 && formsToo.short.length === 0, said(formsToo))
+  const asBefore = await against(screens, { pace: { gapMs: 350, countMs: 0 } })
+  check('B12f ...where a list 350 ms after a node call, as in 2.9.3, is refused more often than not (what B12d is worth)', asBefore.refused > asBefore.runs / 2, said(asBefore))
+  const crowded = await against({ ...screens, ...sends }, { others: [240, 240, 240] })
+  check('B12g ...and with something else on the same internet connection using up most of the first seconds, another window of the wallet say, a refusal costs a wait and no more: the card, the Stake screen and the sends all come whole, a USDT send at its right cost',
+    crowded.refused > crowded.runs / 2 && crowded.short.length === 0, said(crowded))
+
+  // A refusal that names its pause: one more try after it, for a lookup, once.
+  const refusing = (which, seconds = 5) => (url, init) => (which(what(new URL(String(url)).pathname)) ? Promise.resolve(tooMany(seconds)) : tronFetch(url, init))
+  const once = (name) => { let left = 1; return (path) => path === name && left-- > 0 }
+  const again = await atOwnPace(async ({ sent }) => ({ whole: await reads.card(), sent: shownTimes(sent) }), refusing(once('transactions')))
+  check('B12h a list the service refuses is asked for once more after the pause it names and a second (it counts down in whole ones), and nothing at all goes out before that: the card\'s activity is whole',
+    again.whole === true && again.sent === 'getaccount 0, triggerconstantcontract 350, transactions 1350, trc20 7350, transactions 8350', again.sent)
+  const lateRefusal = await atOwnPace(async ({ sent }) => {
+    const [a, u] = await Promise.all([tron.getTronAccount(CH, ME), tron.getTronUsdtBalance(CH, ME)])
+    return { read: a.balance === 50_000_000n && u === 12_345_678n, sent: shownTimes(sent) }
+  }, (() => {
+    let asked = 0
+    return async (url, init) => {
+      const n = ++asked
+      if (n > 2) return tronFetch(url, init)
+      await later(500)
+      return tooMany(n === 1 ? 5 : 4)
+    }
+  })())
+  check('B12i ...a request that was out already when the pause was named is part of it: its own refusal (4 s left) neither cuts the pause short nor counts as a second one, and each is asked once more',
+    lateRefusal.read && lateRefusal.sent === 'getaccount 0, triggerconstantcontract 350, getaccount 6500, triggerconstantcontract 6850', lateRefusal.sent)
+  const goesOn = await atOwnPace(async ({ clock, sent }) => {
+    const form = await tron.prepareTronSend(CH, key, 'usdt', TO, 1_000_000n).catch((e) => e)
+    const first = { at: clock.elapsed(), sent: shownTimes(sent), form }
+    const next = await tron.getTronAccount(CH, ME).catch((e) => e)
+    const nextAt = clock.elapsed()
+    await later(60_000) // a lookup that hadn't given up would go out as a later pause ends, with no one waiting for it
+    return { ...first, next, nextAt, all: sent.length }
+  }, refusing(() => true))
+  const busyWords = (e) => e instanceof Error && /busy \(too many requests just now\)\. Your coins are safe/.test(e.message) && e.rateLimited === true
+  check('B12j ...and a service that goes on refusing gets one request after its pause, not one for each of a send form\'s: they give up together, and the form says so after 6 seconds, not half a minute; the next lookup waits out the rest of that pause and is asked once, and nothing more goes out in the minute after',
+    busyWords(goesOn.form) && goesOn.at === 6_000 && goesOn.sent === 'getaccount 0, triggerconstantcontract 6000' && busyWords(goesOn.next) && goesOn.nextAt === 12_000 && goesOn.all === 3,
+    `${goesOn.sent}; said at ${goesOn.at} ms; the next at ${goesOn.nextAt} ms, ${goesOn.all} requests in all`)
+  const notWaited = {}
+  for (const [name, refusal] of Object.entries({ 'none named': () => new Response('{"Error":"request rate exceeded"}', { status: 429 }), '6 s': () => tooMany(6) })) {
+    notWaited[name] = await atOwnPace(async ({ clock, sent }) => {
+      const e = await tron.getTronAccount(CH, ME).catch((x) => x)
+      return `${busyWords(e) ? 'busy' : 'something else'} at ${clock.elapsed()} ms after ${sent.length}`
+    }, async () => refusal())
+  }
+  check('B12k ...and a refusal that names no pause, or one longer than the 5 s TronGrid gives, is said at once and not asked again (a payment would wait it out with its minute running)',
+    Object.values(notWaited).every((x) => x === 'busy at 0 ms after 1'), Object.entries(notWaited).map((x) => x.join(': ')).join('; '))
+  {
+    const during = (by) => atOwnPace(async ({ clock, sent }) => {
+      await Promise.all([reads.card(), later(3_000).then(() => clock.put(by))])
+      return shownTimes(sent)
+    }, refusing(once('transactions')))
+    const [still, back, on] = [await during(0), await during(-30 * 60_000), await during(30 * 60_000)]
+    check('B12l ...a pause ends when it would have with the device\'s clock put back or forward during it', still === again.sent && back === still && on === still, `${back} / ${on}`)
+  }
+  // A broadcast is never sent again by the pace; what became of it is the ledger's to find out (check-pending L2f).
+  const posted = await atOwnPace(async ({ clock, sent }) => {
+    const broadcast = () => tron.tronCall(CH, '/wallet/broadcasttransaction', {}).then((r) => (r.result === true ? 'taken' : 'odd'), (e) => (busyWords(e) ? 'busy' : 'odd'))
+    const [lookup, , held] = await Promise.all([tron.getTronAccount(CH, ME).then(() => 'read'), tron.getTronUsdtBalance(CH, ME), broadcast()])
+    const first = shownTimes(sent)
+    await later(5_000)
+    const from = clock.elapsed()
+    sent.length = 0
+    posted429 = true
+    const refused = await broadcast()
+    const at = clock.elapsed() - from
+    await later(20_000)
+    return { lookup, held, first, refused, at, second: shownTimes(sent, from) }
+  }, (() => {
+    let left = 1
+    return (url, init) => {
+      const path = what(new URL(String(url)).pathname)
+      if (path === 'broadcasttransaction') return Promise.resolve(posted429 ? tooMany(5) : json({ result: true }))
+      return left-- > 0 ? Promise.resolve(tooMany(5)) : tronFetch(url, init)
+    }
+  })())
+  check('B12m a broadcast waits out a pause already running (it could only be refused), then goes ahead of the lookups that were waiting before it, since its transaction\'s minute is running; and one that is refused itself is never sent again: the sender is told at once, whatever pause is named',
+    posted.lookup === 'read' && posted.held === 'taken' && posted.first === 'getaccount 0, broadcasttransaction 6000, triggerconstantcontract 6350, getaccount 6700' && posted.refused === 'busy' && posted.at === 0 && posted.second === 'broadcasttransaction 0',
+    `${posted.first}; then ${posted.second}, ${posted.refused} at ${posted.at} ms`)
+  // two at once, the first of them refused after a pause both have waited out
+  const heldTwice = await atOwnPace(async ({ sent }) => {
+    const became = (asked) => asked.then(() => 'answered', (e) => (busyWords(e) ? 'busy' : 'odd'))
+    const broadcast = () => became(tron.tronCall(CH, '/wallet/broadcasttransaction', {}))
+    const [lookup, first, second] = await Promise.all([became(tron.getTronAccount(CH, ME)), broadcast(), broadcast()])
+    return { lookup, first, second, sent: shownTimes(sent) }
+  }, (() => {
+    let asked = 0
+    return async () => (++asked <= 2 ? tooMany(5) : json({ result: true }))
+  })())
+  check('B12n ...and one still waiting is never given up on, as a lookup is at a second pause: its sender would read "may still go through" of a payment the wallet had not sent',
+    heldTwice.lookup === 'busy' && heldTwice.first === 'busy' && heldTwice.second === 'answered' && heldTwice.sent === 'getaccount 0, broadcasttransaction 6000, broadcasttransaction 12000', JSON.stringify(heldTwice))
+  // The test run of a USDT send is asked for in vain, then the service answers again (review 2026-12-25): the
+  // form went on without it, to a review at twice the cost that said nothing of a transfer the contract refuses.
+  const noRun = await atOwnPace(async ({ sent }) => {
+    const form = await tron.prepareTronSend(CH, key, 'usdt', TO, 1_000_000n).catch((e) => e)
+    return { form, sent: shownTimes(sent) }
+  }, (url, init) => (what(new URL(String(url)).pathname) === 'triggerconstantcontract' && JSON.parse(String(init.body)).function_selector.startsWith('transfer') ? Promise.resolve(tooMany(5)) : tronFetch(url, init)))
+  check('B12o a USDT send whose test run the service refuses, and refuses again after its pause, says that the service is busy and shows no review',
+    busyWords(noRun.form) && noRun.sent.split('triggerconstantcontract').length === 4 && !/triggersmartcontract/.test(noRun.sent), `${noRun.form?.message ?? `a review at ${tron.formatTron(noRun.form.estimatedFeeSun)} TRX`}; ${noRun.sent}`)
+  // The rest of the line's rules, which nothing held (review 2026-12-25).
+  {
+    const ends = {}
+    for (const [name, fails] of Object.entries({ 'no answer': () => Promise.reject(new TypeError('Load failed')), 'an error of the node\'s': () => Promise.resolve(json({ Error: 'class java.lang.NullPointerException : null' })), 'HTTP 503': () => Promise.resolve(new Response('unavailable', { status: 503 })) })) {
+      globalThis.fetch = (url, init) => (what(new URL(String(url)).pathname) === 'triggerconstantcontract' && JSON.parse(String(init.body)).function_selector.startsWith('transfer') ? fails() : tronFetch(url, init))
+      ends[name] = await tron.prepareTronSend(CH, key, 'usdt', TO, 1_000_000n).then((p) => String(p.estimatedFeeSun), (e) => e.message)
+    }
+    globalThis.fetch = tronFetch
+    check('B12p ...where one that can\'t be made at all (no answer, an error, HTTP 503) still brings the review up, at the costly guess: 131,000 energy and 350 bytes, 13.45 TRX', Object.values(ends).every((x) => x === '13450000'), JSON.stringify(ends))
+    globalThis.fetch = async () => new Response(new ReadableStream({ start: (c) => c.error(new TypeError('network error')) }), { status: 429 })
+    const cut = await tron.getTronAccount(CH, ME).catch((e) => e)
+    globalThis.fetch = tronFetch
+    check('B12q a refusal whose text breaks off is a refusal all the same', busyWords(cut), String(cut?.message ?? cut))
+  }
+  {
+    const beside = async (first, run) => atOwnPace(async ({ sent }) => {
+      const reading = first()
+      await later(800)
+      await Promise.all([reading, tron.tronCall(CH, '/wallet/broadcasttransaction', {})])
+      return shownTimes(sent)
+    }, run)
+    const slow = async (url, init) => (await later(400), /broadcast/.test(String(url)) ? json({ result: true }) : tronFetch(url, init))
+    const full = await beside(() => Promise.all([1, 2, 3].map(() => tron.getTronAccount(CH, ME))), slow)
+    const list = await beside(() => tron.tronCall(CH, `/v1/accounts/${ME}/transactions?limit=1`), slow)
+    check('B12r a broadcast asked for while the second is full (three node calls out, or a list) waits for room as every request does: sent into it, the service refuses it, and "may still go through" stands over a payment nobody has', full === 'getaccount 0, getaccount 350, getaccount 700, broadcasttransaction 1400' && list === 'transactions 0, broadcasttransaction 1400', `${full}; ${list}`)
+    const NILE = tron.TRON_CHAINS['tron-nile']
+    const apart = await atOwnPace(async ({ sent }) => {
+      const practice = tron.getTronAccount(NILE, ME).catch(() => null)
+      await later(100)
+      await tron.getTronAccount(CH, ME)
+      const real = shownTimes(sent)
+      await practice
+      return real
+    }, (() => { let n = 0; return (url, init) => (String(url).includes('nile') && n++ === 0 ? Promise.resolve(tooMany(5)) : tronFetch(url, init)) })())
+    check('B12s each network has a line of its own: a pause on the practice network holds up nothing on the real one', apart === 'getaccount 0, getaccount 100', apart)
+    // two lookups for two addresses, each answered its own way
+    const other = tron.hexAddrToBase58('41' + '33'.repeat(20))
+    const mine = (a) => tron.getTronAccount(CH, a).then(() => 'read', (e) => (busyWords(e) ? 'busy' : e.message))
+    let refusals = 0
+    const alone = await atOwnPace(async ({ sent }) => `${(await Promise.all([mine(other), mine(ME)])).join()}, ${sent.length} sent`, (url, init) => {
+      if (JSON.parse(String(init.body)).address === other) return Promise.resolve(new Response('too many', { status: 429 }))
+      return refusals++ === 0 ? Promise.resolve(tooMany(5)) : tronFetch(url, init)
+    })
+    check('B12t a refusal that names no pause is that request\'s alone: it takes no second try from the one behind it', alone === 'busy,read, 3 sent', alone)
+    const asked = { [other]: 0, [ME]: 0 }
+    const afterPause = await atOwnPace(async () => `${(await Promise.all([mine(other), mine(ME)])).join()}, asked ${asked[other]} and ${asked[ME]} times`, async (url, init) => {
+      const who = JSON.parse(String(init.body)).address
+      const time = ++asked[who]
+      if (who === other && time === 1) await later(2_000)
+      return time < (who === ME ? 2 : 4) ? tooMany(0) : tronFetch(url, init)
+    })
+    check('B12u ...and one that comes in once the pause is over is asked again once, not twice', afterPause === 'busy,read, asked 2 and 2 times', afterPause)
+    const longWait = await atOwnPace(async ({ sent }) => {
+      const answered = tron.getTronAccount(CH, ME)
+      await later(100)
+      await Promise.all([answered, tron.tronCall(CH, `/v1/accounts/${ME}/transactions?limit=1`)])
+      return shownTimes(sent)
+    }, async (url, init) => { if (/getaccount/.test(String(url))) await later(4_500); return tronFetch(url, init) })
+    check('B12v a list waits the whole second after an answer that took 4.5 seconds: 5,500 ms, not the 5,000 of a request with no answer', longWait === 'getaccount 0, transactions 5500', longWait)
+  }
+  // A browser runs the timers of a tab hidden for minutes late: one that another timer started, a minute late.
+  // Every TRON request waited one out, a card's check took three minutes, and a payment that had come in was
+  // often listed only once the tab was looked at again (review 2026-12-25).
+  {
+    let world // the network's own time, where nothing runs late
+    const hidden = await atOwnPace(async ({ clock, sent }) => {
+      const plain = globalThis.setTimeout
+      world = (ms) => new Promise((r) => plain(r, ms))
+      let inTimer = false
+      globalThis.setTimeout = (f, ms, ...a) => plain(() => { inTimer = true; try { f(...a) } finally { inTimer = false } }, inTimer ? Math.max(ms, 60_000) : ms)
+      try {
+        const whole = await new Promise((done, failed) => setTimeout(() => reads.card().then(done, failed), 0)) // a timer begins it, as it does a poll
+        return { whole, at: clock.elapsed(), sent: shownTimes(sent) }
+      } finally {
+        globalThis.setTimeout = plain
+      }
+    }, async (url, init) => (await world(120), tronFetch(url, init)))
+    check('B12w in a tab hidden for minutes, where a timer that another timer started runs a minute late, a card\'s four lookups take seconds, not three minutes', hidden.whole === true && hidden.at < 5_000, `${hidden.at} ms: ${hidden.sent}`)
+    const spaced = await atOwnPace(async ({ sent }) => {
+      await tron.getTronAccount(CH, ME)
+      await later(900)
+      await Promise.all([tron.getTronAccount(CH, ME), tron.getTronAccount(CH, ME)])
+      return shownTimes(sent)
+    })
+    check('B12w2 ...and node calls keep their 350 ms though an earlier one\'s second ends between two of them', spaced === 'getaccount 0, getaccount 900, getaccount 1250', spaced)
+  }
+  {
+    const { lockSecureStore } = await import('../src/lib/securestore.ts')
+    const locked = await atOwnPace(async ({ sent }) => {
+      const before = Promise.all([tron.getTronAccount(CH, ME), tron.getTronUsdtBalance(CH, ME), tron.fetchTronHistory(CH, ME)]).then(() => 'read', (e) => e.message)
+      await later(100)
+      lockSecureStore()
+      const next = tron.getTronAccount(CH, TO) // what an unlock asks for right after
+      return { before: await before, next: (await next)?.balance, sent: shownTimes(sent) }
+    })
+    check('B12x lookups still waiting when the wallet is locked are never asked, and give their turns to what an unlock asks for right after', locked.before === 'The wallet was locked before this was looked up.' && locked.next === 1n && locked.sent === 'getaccount 0, getaccount 350', JSON.stringify(locked, (_, v) => (typeof v === 'bigint' ? String(v) : v)))
+    // ...to the end of the line, the lists with them; and one refused with a pause, whether the wallet is locked while
+    // it is out or while it sits the pause out (nothing noticed either rule broken; second look 2026-12-31)
+    const became = (asked) => asked.then(() => 'read', (e) => e.message)
+    const toTheEnd = await atOwnPace(async ({ sent }) => {
+      const list = (what) => became(tron.tronCall(CH, `/v1/accounts/${ME}/transactions${what}?limit=1`))
+      const all = Promise.all([became(tron.getTronAccount(CH, ME)), became(tron.getTronUsdtBalance(CH, ME)), list(''), list('/trc20'), became(tron.tronCall(CH, '/wallet/broadcasttransaction', {}))])
+      await later(100)
+      lockSecureStore()
+      const ends = await all
+      await later(60_000)
+      return { ends, sent: shownTimes(sent) }
+    }, (url, init) => (/broadcast/.test(String(url)) ? Promise.resolve(json({ result: true })) : tronFetch(url, init)))
+    const never = 'The wallet was locked before this was looked up.'
+    check('B12x2 ...the lists among them too, while a payment confirmed before the lock still goes out, once', toTheEnd.ends.join() === ['read', never, never, never, 'read'].join() && toTheEnd.sent === 'getaccount 0, broadcasttransaction 350', JSON.stringify(toTheEnd))
+    const refusedThenLocked = {}
+    for (const [when, ms] of Object.entries({ 'while it is out': 100, 'while it sits out the pause': 2_000 })) {
+      refusedThenLocked[when] = await atOwnPace(async ({ sent }) => {
+        const lookup = became(tron.getTronAccount(CH, ME))
+        await later(ms)
+        lockSecureStore()
+        const end = await lookup
+        await later(60_000)
+        return `${end} ${shownTimes(sent)}`
+      }, async () => (await later(400), tooMany(5)))
+    }
+    check('B12x3 ...nor is one the service refused asked again once the wallet is locked, while it was out or while it sat out the pause', Object.values(refusedThenLocked).every((x) => x === `${never} getaccount 0`), JSON.stringify(refusedThenLocked))
+    // a dropped lookup leaves nothing behind: neither its gap nor its room (a list's holds the line for five seconds)
+    const cardAfter = (waiting) => atOwnPace(async ({ sent }) => {
+      const card = (a) => Promise.all([tron.getTronAccount(CH, a), tron.getTronUsdtBalance(CH, a), tron.fetchTronHistory(CH, a)])
+      const before = waiting ? became(card(ME)) : became(tron.getTronAccount(CH, ME))
+      await later(100)
+      lockSecureStore()
+      const next = became(card(TO))
+      await Promise.all([before, next])
+      return `${await next}: ${shownTimes(sent)}`
+    })
+    const [afterMany, afterOne] = [await cardAfter(true), await cardAfter(false)]
+    check('B12x4 ...and the card an unlock asks for right after comes as fast as if nothing had been waiting', afterMany === afterOne && afterMany.startsWith('read'), `${afterMany} | ${afterOne}`)
+    const inits = []
+    const deadlines = []
+    const timeout = AbortSignal.timeout
+    AbortSignal.timeout = (ms) => (deadlines.push(ms), timeout.call(AbortSignal, ms))
+    globalThis.fetch = (url, init) => (inits.push(init), tronFetch(url, init))
+    await tron.getTronAccount(CH, ME)
+    await tron.fetchTronHistory(CH, ME)
+    AbortSignal.timeout = timeout
+    globalThis.fetch = tronFetch
+    check('B12y every TRON request has a deadline of 15 seconds, and one with a body is a POST of JSON', inits.length === 3 && deadlines.join() === '15000,15000,15000' && inits.every((i) => i.signal instanceof AbortSignal && (i.body === undefined ? i.method === 'GET' : i.method === 'POST' && i.headers?.['Content-Type'] === 'application/json')), `${inits.length} requests, deadlines ${deadlines.join()}, ${inits.map((i) => i.method).join()}`)
+  }
 
   // Audit 2026-12-16 (r2money2-2): a phrase restored from another wallet can hold Stake 1.0
   // and TRX it delegated to another account. The stake screen took voting power from the
@@ -683,7 +1053,7 @@ console.log('--- B. TRON balances and fees ---')
     const { createElement } = await import('react')
     const { renderToStaticMarkup } = await import('react-dom/server')
     const { TronStakePosition } = await import('../src/components/TronStakeModal.tsx')
-    const shown = (view) => renderToStaticMarkup(createElement(TronStakePosition, { stake: view })).replace(/<[^>]+>/g, ' ').replace(/&#x27;|&rsquo;/g, '’').replace(/\s+/g, ' ')
+    const shown = (view) => renderToStaticMarkup(createElement(TronStakePosition, { stake: view, onCheckAgain: () => {} })).replace(/<[^>]+>/g, ' ').replace(/&#x27;|&rsquo;/g, '’').replace(/\s+/g, ' ')
     const SR = 'TMadeUpRepresentative1111111111111'
     tn.accounts[ME] = {
       balance: 1_000_000_000,
@@ -706,7 +1076,7 @@ console.log('--- B. TRON balances and fees ---')
     check('B16e ...and the overview lists each kind as what it is and says another wallet manages it: "Staked (Stake 1.0) 5000 TRX", "Delegated to other accounts 4000 TRX", "Votes cast 9500 / 9500"',
       /Staked \(Energy\) 500 TRX/.test(text) && /Staked \(Stake 1\.0\) 5000 TRX/.test(text) && /Delegated to other accounts 4000 TRX/.test(text) &&
         /Votes cast 9500 \/ 9500/.test(text) && /Kailah doesn’t manage Stake 1\.0 and TRX delegated to another account\. Your voting power counts all of it, and it stays yours: use the wallet you staked it with to unstake it or take it back\./.test(text) &&
-        /<TronStakePosition stake=\{stake\} \/>/.test(stakeModal),
+        /<TronStakePosition stake=\{stake\} onCheckAgain=\{reload\} \/>/.test(stakeModal),
       text.slice(0, 300))
     // java-tron's three readings of power (getAllTronPower): with a snapshot of nothing
     // (old_tron_power -1) only stake for voting power alone counts, with one it is the
@@ -721,7 +1091,150 @@ console.log('--- B. TRON balances and fees ---')
         /Votes cast 600 Unclaimed/.test(over) && !/600 \//.test(over) && /Staked \(voting power only\) 200 TRX/.test(over) &&
         /Kailah doesn’t manage Stake 1\.0 and stake for voting power alone\./.test(over),
       `${minusOne?.powerTotal ?? minusOne?.message} / ${snapshot?.powerTotal ?? snapshot?.message}; ${over.slice(0, 200)}`)
+    tn.accounts[ME] = { balance: 20_000_000, frozenV2: [{ amount: 1_000_000_000 }], votes: [{ vote_address: SR, vote_count: 1_000 }] }
+    // Found 2026-12-24: voting rewards that couldn't be read stood as "Unclaimed rewards 0 TRX", with no
+    // word and no Claim button, on a position that earns.
+    const rewards = {}
+    for (const [name, says] of Object.entries({ refused: 'fail', 'an answer with no figure': { message: 'Service degraded' }, 'a figure in words': { reward: '5000000' }, none: { reward: 0 }, 'five TRX': { reward: 5_000_000 } })) {
+      tn.reward = says
+      const v = await tronstake.fetchTronStake(CH, ME)
+      const text = shown(v)
+      rewards[name] = `${v.unclaimedReward} ${/Unclaimed rewards (\S+(?: TRX)?)/.exec(text)?.[1]}${/Your unclaimed rewards couldn’t be read just now\. Any you have are safe; check again to see and claim them\. Check again/.test(text) ? ', and says so' : ''}`
+    }
+    delete tn.reward
+    check('B16g voting rewards that couldn\'t be read are not 0: the Stake screen shows no figure, says so, and offers to check again; rewards read as none are "0 TRX", with nothing said',
+      ['refused', 'an answer with no figure', 'a figure in words'].every((k) => rewards[k] === 'null —, and says so') && rewards.none === '0 0 TRX' && rewards['five TRX'] === '5000000 5 TRX',
+      Object.entries(rewards).map((x) => x.join(': ')).join('; '))
+    check('B16h ...and Claim stands only beside rewards that were read',
+      /\{stake\.unclaimedReward !== null && stake\.unclaimedReward > 0n && \(\s*<button[^>]*\s*type="button"\s*className="btn btn-secondary"\s*onClick=\{\(\) => runPrepare\(\(\) => prepareClaimReward\(chain, tronKey\)\)\}/.test(stakeModal))
+    const odd = {}
+    for (const reward of [1.5, -1, 1e300]) {
+      tn.reward = { reward }
+      odd[reward] = await tronstake.fetchTronStake(CH, ME).then((v) => String(v.unclaimedReward), (e) => `the whole screen fails: ${e.message}`)
+    }
+    delete tn.reward
+    check('B16i ...a figure that is no whole amount (1.5, -1, 1e300) is one that couldn\'t be read, and the rest of the screen stands', Object.values(odd).every((x) => x === 'null'), JSON.stringify(odd))
+    const onCheckAgain = () => {}
+    const buttons = []
+    const walk = (n) => { if (Array.isArray(n)) n.forEach(walk); else if (n !== null && typeof n === 'object') { if (n.type === 'button') buttons.push(n); walk(n.props?.children) } }
+    const position = (unclaimedReward) => TronStakePosition({ onCheckAgain, stake: { ...view, unclaimedReward } })
+    walk(position(null))
+    const unread = buttons.splice(0)
+    walk(position(0n))
+    check('B16j ..."Check again" is wired to the reload and stands nowhere else, and a screen reader hears the note', unread.length === 1 && unread[0].props.children === 'Check again' && unread[0].props.onClick === onCheckAgain && unread[0].props.type === 'button' && buttons.length === 0 &&
+      /<div class="chain-note" role="status">/.test(renderToStaticMarkup(position(null))) && /<TronStakePosition stake=\{stake\} onCheckAgain=\{reload\} \/>/.test(stakeModal),
+      `${unread.length} button(s), ${unread[0]?.props.onClick === onCheckAgain ? 'wired' : 'NOT wired'}; ${buttons.length} at none`)
     tn.accounts[ME] = { balance: 20_000_000 }
+  }
+  // What the node builds is compared with what was asked for before it is signed: the bytes, their id and, for a
+  // stake action, that nothing rides along. Only a TRX send was held to it (check-sitedemo B; review 2026-12-25).
+  {
+    const E = 'type.googleapis.com/protocol.'
+    const elsewhere = tron.hexAddrToBase58('41' + '22'.repeat(20)) // made up, as is the representative below
+    const SR2 = tron.hexAddrToBase58('41' + '11'.repeat(20))
+    const inner = {
+      freeze: (o = {}) => anyWrap(o.type ?? 54, E + (o.url ?? 'FreezeBalanceV2Contract'), cat(len(1, addrB(o.owner ?? ME)), vint(2, o.amount ?? 5_000_000), vint(3, o.resource ?? 1))),
+      unfreeze: (o = {}) => anyWrap(o.type ?? 55, E + (o.url ?? 'UnfreezeBalanceV2Contract'), cat(len(1, addrB(o.owner ?? ME)), vint(2, o.amount ?? 5_000_000), vint(3, o.resource ?? 1))),
+      vote: (o = {}) => anyWrap(o.type ?? 4, E + (o.url ?? 'VoteWitnessContract'), cat(len(1, addrB(o.owner ?? ME)), ...(o.votes ?? [[TRON_SR, 7]]).map(([a, n]) => len(2, cat(len(1, addrB(a)), vint(2, n)))))),
+      claim: (o = {}) => anyWrap(o.type ?? 13, E + (o.url ?? 'WithdrawBalanceContract'), cat(len(1, addrB(o.owner ?? ME)))),
+      withdraw: (o = {}) => anyWrap(o.type ?? 56, E + (o.url ?? 'WithdrawExpireUnfreezeContract'), cat(len(1, addrB(o.owner ?? ME)))),
+    }
+    const ask = {
+      freeze: () => tronstake.prepareFreeze(CH, key, 5_000_000n, 'ENERGY'),
+      unfreeze: () => tronstake.prepareUnfreeze(CH, key, 5_000_000n, 'ENERGY'),
+      vote: () => tronstake.prepareVote(CH, key, [{ address: TRON_SR, count: 7n }]),
+      claim: () => tronstake.prepareClaimReward(CH, key),
+      withdraw: () => tronstake.prepareWithdrawUnfrozen(CH, key),
+    }
+    const other = { owner: { owner: elsewhere } }
+    const kind = { type: 2, url: 'TransferAssetContract' }
+    const lies = {
+      freeze: { ...other, amount: { amount: 6_000_000 }, resource: { resource: 0 }, 'an unstake': { type: 55, url: 'UnfreezeBalanceV2Contract' } },
+      unfreeze: { ...other, amount: { amount: 4_999_999 }, resource: { resource: 0 }, 'a stake': { type: 54, url: 'FreezeBalanceV2Contract' } },
+      vote: { ...other, representative: { votes: [[SR2, 7]] }, count: { votes: [[TRON_SR, 6]] }, 'one more vote': { votes: [[TRON_SR, 7], [SR2, 1]] }, 'another kind': kind },
+      claim: { ...other, 'a withdrawal': { type: 56, url: 'WithdrawExpireUnfreezeContract' } },
+      withdraw: { ...other, 'a claim': { type: 13, url: 'WithdrawBalanceContract' } },
+    }
+    const node = (contract, extra = [], id) => { const raw = top(contract, extra); globalThis.fetch = async () => json({ raw_data: {}, raw_data_hex: bytesToHex(raw), txID: id ?? bytesToHex(sha256(raw)), visible: true }) }
+    /** Every answer in turn: the honest one must pass, every other be refused. */
+    const held = async (name, prepare, honest, altered, passes) => {
+      honest()
+      const p = await prepare().catch((e) => e)
+      const said = !(p instanceof Error) && p.txID === bytesToHex(sha256(hexToBytes(p.rawDataHex))) && passes(p) ? [] : [`${name}, honest: ${p.message ?? 'not as asked'}`]
+      let refused = 0
+      for (const [lie, set] of altered) {
+        set()
+        const r = await prepare().catch((e) => e)
+        if (r instanceof Error && /refusing to sign/.test(r.message)) refused++
+        else said.push(`${name}, ${lie}: ${r instanceof Error ? r.message : 'ready to sign'}`)
+      }
+      return { refused, said }
+    }
+    const stakes = []
+    for (const [action, prepare] of Object.entries(ask)) {
+      stakes.push(await held(action, prepare, () => node(inner[action]()), [
+        ...Object.entries(lies[action]).map(([lie, o]) => [lie, () => node(inner[action](o))]),
+        ['a fee limit', () => node(inner[action](), vint(18, 1_000_000))],
+        ['a second contract', () => node(inner[action](), len(11, inner[action]()))],
+        ['another id', () => node(inner[action](), [], 'ab'.repeat(32))],
+        ['no bytes', () => { globalThis.fetch = async () => json({ result: true }) }],
+      ], (p) => p.action === action && p.feeLimitSun === 0n))
+    }
+    const wrongStakes = stakes.flatMap((x) => x.said)
+    const refusedStakes = stakes.reduce((n, x) => n + x.refused, 0)
+    check('B17 a stake, unstake, vote, claim or withdrawal is signed only as asked: the honest bytes of all five pass, and another owner, amount, resource, representative, count, kind, a fee limit, a second contract, another id or no bytes at all are refused',
+      refusedStakes === 37 && wrongStakes.length === 0, `${refusedStakes} refused; ${wrongStakes.slice(0, 4).join(' | ')}`)
+    const usdtData = (to, amount) => hexToBytes('a9059cbb' + tron.tronAddressToHex(to).slice(2).padStart(64, '0') + BigInt(amount).toString(16).padStart(64, '0'))
+    let lie = {}
+    const lyingNode = async (url, init) => {
+      const path = what(new URL(String(url)).pathname)
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      const id = (raw) => lie.id ?? bytesToHex(sha256(raw))
+      const more = lie.second ? [len(11, anyWrap(13, E + 'WithdrawBalanceContract', cat(len(1, addrB(ME)))))] : []
+      if (path === 'createtransaction') {
+        const raw = top(anyWrap(lie.type ?? 1, E + (lie.url ?? 'TransferContract'), cat(len(1, addrB(lie.owner ?? ME)), len(2, addrB(lie.to ?? TO)), vint(3, lie.amount ?? body.amount))), cat(...more, ...(lie.fee ? [vint(18, lie.fee)] : [])))
+        return json({ raw_data: {}, raw_data_hex: bytesToHex(raw), txID: id(raw), visible: true })
+      }
+      if (path === 'triggersmartcontract') {
+        const raw = top(anyWrap(lie.type ?? 31, E + (lie.url ?? 'TriggerSmartContract'), cat(len(1, addrB(lie.owner ?? ME)), len(2, addrB(lie.contract ?? CH.usdt.contract)), ...(lie.trx ? [vint(3, lie.trx)] : []), len(4, usdtData(lie.to ?? TO, lie.amount ?? 1_000_000)), ...(lie.token ? [vint(5, lie.token), vint(6, 1_000_001)] : []))), cat(...more, vint(18, lie.fee ?? body.fee_limit)))
+        return json({ result: { result: true }, transaction: { raw_data: {}, raw_data_hex: bytesToHex(raw), txID: id(raw) } })
+      }
+      return tronFetch(url, init)
+    }
+    const sendLies = { 'another recipient': { to: elsewhere }, 'another amount': { amount: 2_000_000 }, 'another owner': { owner: elsewhere }, 'another fee limit': { fee: 149_000_000 }, 'a second contract': { second: true }, 'another kind': kind, 'another id': { id: 'ab'.repeat(32) } }
+    const sends2 = []
+    for (const [asset, own] of [['trx', {}], ['usdt', { 'another contract': { contract: elsewhere }, 'TRX sent along': { trx: 1_000_000 }, 'a token sent along': { token: 5 } }]]) {
+      globalThis.fetch = lyingNode
+      sends2.push(await held(asset, () => tron.prepareTronSend(CH, key, asset, TO, 1_000_000n), () => (lie = {}), Object.entries({ ...sendLies, ...own }).map(([name, l]) => [name, () => (lie = l)]), (p) => p.to === TO && p.amount === 1_000_000n))
+    }
+    globalThis.fetch = tronFetch
+    const wrongSends = sends2.flatMap((x) => x.said)
+    const refusedSends = sends2.reduce((n, x) => n + x.refused, 0)
+    check('B17b a TRX or USDT send is signed only as asked: the honest bytes pass, and another recipient, amount, owner, kind, fee limit or id, a second contract, and for USDT another contract, or TRX or a token sent along, are refused',
+      refusedSends === 17 && wrongSends.length === 0, `${refusedSends} refused; ${wrongSends.slice(0, 4).join(' | ')}`)
+    globalThis.fetch = async () => json({ Error: 'class org.tron.core.exception.ContractValidateException : Made-up reason.' })
+    const reasons = {}
+    for (const [action, prepare] of Object.entries(ask)) reasons[action] = await prepare().then(() => 'built', (e) => e.message)
+    globalThis.fetch = tronFetch
+    check('B17c a stake action the node refuses to build says the node\'s reason alone, without its Java class', Object.values(reasons).every((x) => x === 'Made-up reason.'), JSON.stringify(reasons))
+    // A live suite prints SKIP for what reads as a provider being down. Both refusals to sign name the network,
+    // so check-tron would have skipped over a node that lies.
+    const { NET_ISSUE } = await import('./_live.mjs')
+    const words = async (answer) => { answer(); return ask.freeze().then(() => 'ready to sign', (e) => e.message) }
+    const late = Date.now
+    const lying = [
+      await words(() => node(inner.freeze({ amount: 6_000_000 }))),
+      await words(() => { Date.now = () => late() + 3_600_000; node(inner.freeze()); Date.now = late; }),
+    ]
+    const down = [
+      await words(() => { globalThis.fetch = async () => { throw new TypeError('fetch failed') } }),
+      await words(() => { globalThis.fetch = async () => new Response('', { status: 503 }) }),
+      await words(() => { globalThis.fetch = async () => new Response('', { status: 429 }) }),
+    ]
+    globalThis.fetch = tronFetch
+    check('B17d ...and a live suite reads what the wallet refused to sign (another amount, an expiry an hour away) as a failure, never as a service that is down, while no answer, a 503 and a refusal are read so',
+      /refusing to sign/.test(lying[0]) && /Nothing was signed/.test(lying[1]) && !lying.some((t) => NET_ISSUE.test(t)) && down.every((t) => NET_ISSUE.test(t)),
+      [...lying, ...down].map((t) => `${NET_ISSUE.test(t) ? 'SKIP' : 'FAIL'}: ${t.slice(0, 60)}`).join(' | '))
   }
   check('B11d the dashboard hands the previous rows to the refresh, and the TRON review warns about a contract recipient',
     /fetchTronHistory\(chain, key\.address, prev\.txs\)/.test(app) && /step\.prepared\.recipientIsContract === true/.test(modal))
@@ -930,7 +1443,7 @@ console.log('--- D. EVM: errors, history, display, alerts ---')
     check('D5f a swap, a SOL stake withdrawal and a TRON claim / withdrawal / unstake each say what they may credit BEFORE they broadcast',
       /onOwnCredit\(prepared\.direction === 'sol-to-usdc' \? chain\.usdc\.symbol : 'SOL', prepared\.outAmount\)\n    broadcastSwap\(/.test(read('components/SolSwapModal.tsx')) &&
         /if \(prepared\.kind === 'withdraw'\) onOwnCredit\('SOL', prepared\.amount\)\n    broadcastStakeAction\(/.test(read('components/SolStakeModal.tsx')) &&
-        /onOwnCredit\('TRX', stake\.unclaimedReward \+ ready\)\n    \}\n    settle\(broadcastTronSend/.test(read('components/TronStakeModal.tsx')) &&
+        /onOwnCredit\('TRX', \(stake\.unclaimedReward \?\? 0n\) \+ ready\)\n    \}\n    settle\(broadcastTronSend/.test(read('components/TronStakeModal.tsx')) &&
         !/ownAction/.test(app + read('components/Dashboard.tsx')))
   }
   {

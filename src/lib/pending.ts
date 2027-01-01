@@ -754,7 +754,10 @@ export class SeenBySome extends Error {}
  * 'landed' if its broadcast had failed; unseen → blocks; a failed lookup
  * blocks. Outside its window: a clean attempt is forgotten without asking; a
  * failed one is asked about once more — seen → 'landed', unseen → forgotten
- * (it isn't coming), lookup failure → kept for the next check.
+ * (it isn't coming), lookup failure → kept for the next check, and this send
+ * is let by, but not on TRON: there one service is asked one question, so one
+ * lost answer brought up the review of a second payment with nothing said of
+ * a first that had landed (review 2026-12-25).
  *
  * Outside its window, servers that disagree (SeenBySome) count as seen. The
  * attempt can no longer land, so the only question left is whether it did,
@@ -780,7 +783,7 @@ async function seenBlock<P extends Pending>(
     try {
       wasSeen = await seen(idOf(p))
     } catch (e) {
-      if (inWindow) return { entry: p, reason: 'unreachable' }
+      if (inWindow || p.kind === 'tron') return { entry: p, reason: 'unreachable' }
       // only a failed attempt is asked about out here (see above)
       if (e instanceof SeenBySome) return { entry: p, reason: 'landed' }
       continue

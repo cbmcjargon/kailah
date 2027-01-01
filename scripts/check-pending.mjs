@@ -101,7 +101,7 @@ const ledger = await import('../src/lib/pending.ts')
 const evm = await import('../src/lib/evm.ts')
 const sol = await import('../src/lib/sol.ts')
 // the pace the wallet keeps with TronGrid is check-amounts B12's; here it only made the suite wait
-Object.assign((await import('../src/lib/tron.ts')).tronTuning, { gapMs: 0, v1GapMs: 0 })
+Object.assign((await import('../src/lib/tron.ts')).tronTuning, { gapMs: 0, countMs: 0 })
 const solLib = await import('micro-sol-signer')
 const { keccak256 } = await import('viem')
 const { base58 } = await import('@scure/base')
@@ -1354,10 +1354,15 @@ console.log('--- L. resends: a refusal is about the resend, not the first try (r
   const CH = tron.TRON_CHAINS['tron-nile']
   const clearTron = async () => { for (const p of ledger.pendingTron(CH.id)) await ledger.dropPending(p) }
   const node = { broadcast: 'ok', tx: 'unseen' }
+  // TronGrid's refusal, naming a pause under a second (the wallet sits it out, on the real clock here)
+  const suspended = () => new Response('{"Error":"request credit rate exceeded the allowed_credit(300 credits\\/s), and the query server is suspended for 0 s."}', { status: 429 })
   globalThis.fetch = async (url, init) => {
     const path = new URL(String(url)).pathname
+    node.paths?.push(path.split('/').pop())
     if (path.endsWith('/broadcasttransaction')) {
+      node.posted = (node.posted ?? 0) + 1
       if (node.broadcast === 'neterr') throw new TypeError('fetch failed')
+      if (node.broadcast === 'suspended') return suspended()
       const hex = (t) => Buffer.from(t).toString('hex')
       const answer = {
         ok: { result: true },
@@ -1369,13 +1374,19 @@ console.log('--- L. resends: a refusal is about the resend, not the first try (r
       return new Response(JSON.stringify(answer), { status: 200 })
     }
     if (path.endsWith('/gettransactionbyid')) {
-      if (node.tx === 'silent') throw new TypeError('fetch failed')
+      node.asked = (node.asked ?? 0) + 1
+      const tx = node.asked > 1 && node.then !== undefined ? node.then : node.tx // `then`: from the second question on
+      if (tx === 'silent') throw new TypeError('fetch failed')
+      if (tx === 'suspended') return suspended()
+      if (tx === 'bad gateway') return new Response('<html>502 Bad Gateway</html>', { status: 502 })
+      if (tx === 'odd') return new Response('{"message":"Service degraded"}', { status: 200 })
       const id = JSON.parse(init.body).value
-      const body = node.tx === 'unseen' ? {} : { txID: id, ...(node.tx === 'out-of-energy' || node.tx.startsWith('trial failed') ? { ret: [{ contractRet: 'OUT_OF_ENERGY' }] } : node.tx === 'success' ? { ret: [{ contractRet: 'SUCCESS' }] } : {}) }
+      const body = tx === 'unseen' ? {} : { txID: id, ...(tx === 'out-of-energy' || tx.startsWith('trial failed') ? { ret: [{ contractRet: 'OUT_OF_ENERGY' }] } : tx === 'success' ? { ret: [{ contractRet: 'SUCCESS' }] } : {}) }
       return new Response(JSON.stringify(body), { status: 200 })
     }
     // the receipt names the block; a transaction still in the pool has none
     if (path.endsWith('/gettransactioninfobyid')) {
+      if (node.receipts?.length > 0) return node.receipts.shift()(JSON.parse(init.body).value)
       if (node.tx === 'trial failed, no receipt to be had') throw new TypeError('fetch failed')
       const id = JSON.parse(init.body).value
       return new Response(JSON.stringify(node.tx === 'out-of-energy' ? { id, blockNumber: 89152176, result: 'FAILED', receipt: { result: 'OUT_OF_ENERGY' } } : {}), { status: 200 })
@@ -1438,6 +1449,114 @@ console.log('--- L. resends: a refusal is about the resend, not the first try (r
   await clearTron(); node.broadcast = 'busy'
   r = await rejects(() => tron.broadcastTronSend(key, tprep('c')))
   check('L2c ...while a FIRST broadcast the node refuses still drops its record ("Nothing was sent")', /Nothing was sent/.test(r?.message ?? '') && ledger.pendingTron(CH.id).length === 0)
+  // "Too many requests" is no answer about a payment (2026-12-25).
+  await lostAnswer('e'); node.tx = 'suspended'; node.asked = 0
+  g = await guard()
+  check('L2d while TronGrid refuses the lookup that could settle an earlier try, and refuses it again after the pause it names, the next send waits: "Couldn\'t check whether..."',
+    /^Couldn't check whether your transaction from .* went through\. .*could pay twice/.test(g?.message ?? '') && node.asked === 2 && ledger.pendingTron(CH.id).length === 1, `asked ${node.asked} times; ${g?.message?.slice(0, 60)}`)
+  node.tx = 'success'
+  g = await guard()
+  check('L2e ...and once it answers, the next send says first that the earlier one went through', g instanceof ledger.EarlierSendLanded, g?.message?.slice(0, 60))
+  await clearTron(); node.broadcast = 'suspended'; node.posted = 0
+  r = await rejects(() => tron.broadcastTronSend(key, tprep('e')))
+  check('L2f a broadcast it refuses for too many requests goes out once, and "may still go through": its record is kept, marked failed',
+    r instanceof tron.TronBroadcastError && /may still go through/.test(r.message) && node.posted === 1 && ledger.pendingTron(CH.id).map((p) => p.failed === true).join() === 'true', `${node.posted} sent; ${r?.message}`)
+  // Its window over, a try's lost question let the next send by, as if what it asks for next were lost too: the
+  // review of a second payment came up with nothing said of a first that had landed (reviews 2026-12-25).
+  const cantSay = (x) => /^Couldn't check whether your transaction from .* went through\. .*could pay twice/.test(x?.message ?? '')
+  {
+    const wrong = []
+    const real = Date.now
+    for (const [tx, asked] of [['suspended', 2], ['silent', 1], ['bad gateway', 1], ['odd', 1]]) {
+      await lostAnswer('e'); Object.assign(node, { tx, asked: 0 })
+      Date.now = () => real() + 91_000
+      try {
+        g = await guard()
+        const held = `asked ${node.asked} times, record failed: ${ledger.pendingTron(CH.id).map((p) => p.failed === true).join() || 'none'}`
+        node.tx = 'success'
+        const then = await guard()
+        if (!cantSay(g) || held !== `asked ${asked} times, record failed: true` || !(then instanceof ledger.EarlierSendLanded)) wrong.push(`${tx}: ${g?.message?.slice(0, 60) ?? 'let through'}, ${held}; then ${then?.message?.slice(0, 60)}`)
+      } finally {
+        Date.now = real
+      }
+    }
+    check('L2g ...and with an earlier try\'s window over, a question about it that gets no answer (refused twice, lost, a web page, an odd object) still stops the next send, in the same words, and the record stays; the next one asked says that the earlier one went through',
+      wrong.length === 0, wrong.join(' | '))
+  }
+  // Shown by the node, and then the question how it ended refused, or not answered: "went through after all", of one that failed.
+  {
+    const wrong = []
+    for (const [then, asked] of [['suspended', 3], ['silent', 2]]) {
+      await lostAnswer('e'); Object.assign(node, { tx: 'out-of-energy', then, asked: 0 })
+      g = await guard()
+      const held = `asked ${node.asked} times, record failed: ${ledger.pendingTron(CH.id).map((p) => p.failed === true).join() || 'none'}`
+      delete node.then
+      const next = await guard()
+      if (g instanceof ledger.EarlierSendLanded || !cantSay(g) || held !== `asked ${asked} times, record failed: true` || !/failed there, so nothing was paid/.test(next?.message ?? '')) wrong.push(`${then}: ${g?.message?.slice(0, 60) ?? 'let through'}, ${held}; then ${next?.message?.slice(0, 80)}`)
+    }
+    check('L2h ...nor is an earlier try the node shows said to have gone through while the wallet can\'t ask how it ended: the same words, which name it, the record kept, and the next one asked says that it failed and nothing was paid', wrong.length === 0, wrong.join(' | '))
+  }
+  // A stake action's transaction expires a minute after the node has built it, and this question can sit out a
+  // pause: asked after the build, it ate into that minute and nothing showed it (review 2026-12-25).
+  {
+    const stake = await import('../src/lib/tronstake.ts')
+    const actions = {
+      freeze: () => stake.prepareFreeze(CH, key, 1_000_000n, 'ENERGY'),
+      unfreeze: () => stake.prepareUnfreeze(CH, key, 1_000_000n, 'ENERGY'),
+      vote: () => stake.prepareVote(CH, key, [{ address: 'TJvaAeFb8Lykt9RQcVyyTFN2iDvGMuyD4M', count: 1n }]),
+      claim: () => stake.prepareClaimReward(CH, key),
+      withdraw: () => stake.prepareWithdrawUnfrozen(CH, key),
+    }
+    const wrong = []
+    for (const [name, prepare] of Object.entries(actions)) {
+      await lostAnswer('f'); node.paths = []
+      const held = await rejects(prepare)
+      if (!/may still go through/.test(held?.message ?? '') || node.paths.join() !== 'gettransactionbyid') wrong.push(`${name}: asked ${node.paths.join(', ')}; ${held?.message?.slice(0, 50)}`)
+    }
+    delete node.paths
+    check('L2i a stake action (stake, unstake, vote, claim, withdraw) asks about an earlier try before the node builds anything, and nothing is built while that one may still go through', wrong.length === 0, wrong.join(' | '))
+  }
+  // A payment can wait in the line for a pause of the service's to end, and the wallet be locked or erased meanwhile
+  // (another window's Lock, say). It goes out all the same: its user confirmed it, and one that silently stayed would
+  // leave its coins behind in a wallet erased the moment after. A lookup isn't asked: it names the address of a
+  // wallet nobody has open (review 2026-12-25).
+  {
+    const sec = await import('../src/lib/securestore.ts')
+    const wrong = []
+    // what happens meanwhile, what comes after it, and how the ledger then has a first try and "Send again" (failed or not)
+    const happens = {
+      nothing: [() => {}, () => {}, ['false', 'false']],
+      'a lock': [() => lockSecureStore(), () => unlockSecureStore(MN), ['false', 'true']],
+      'a lock and an unlock': [async () => { lockSecureStore(); await unlockSecureStore(MN) }, () => {}, ['false', 'false']],
+      'an erase': [() => sec.clearSecureStore(), () => unlockSecureStore(MN), ['', '']],
+    }
+    for (const [what, [meanwhile, after, left]] of Object.entries(happens)) {
+      for (const again of [false, true]) {
+        const first = await lostAnswer('c')
+        if (!again) await clearTron()
+        Object.assign(node, { broadcast: 'ok', tx: 'unseen' })
+        tron.tronTuning.gapMs = 300
+        await tron.tronTxSeen(CH, 'c'.repeat(64)) // the next request waits its 300 ms
+        node.paths = []
+        const lookup = tron.getTronAccount(CH, key.address).then(() => 'read', (x) => x.message)
+        const going = (again ? tron.rebroadcastTron(CH, first) : tron.broadcastTronSend(key, tprep('c'))).catch((x) => x)
+        await new Promise((ok) => setTimeout(ok, 100))
+        const early = node.paths.length
+        await meanwhile()
+        r = await going
+        const read = await lookup
+        tron.tronTuning.gapMs = 0
+        const sent = node.paths.join()
+        delete node.paths
+        await after()
+        const record = ledger.pendingTron(CH.id).map((x) => x.failed === true).join()
+        const right = what === 'nothing' ? sent === 'broadcasttransaction,getaccount' && read === 'read' : sent === 'broadcasttransaction' && read === 'The wallet was locked before this was looked up.'
+        if (early !== 0 || !right || r !== 'c'.repeat(64) || record !== left[Number(again)]) wrong.push(`${what}${again ? ', Send again' : ''}: ${sent} (${early} before it), "${String(r?.message ?? r).slice(0, 50)}", the lookup "${read}", record failed: ${record || 'none'}`)
+      }
+    }
+    await clearTron()
+    check('L2j a payment still waiting its turn when the wallet is locked or erased goes out once all the same ("Send again" too), and a lookup waiting beside it is never asked; with nothing happening meanwhile both go', wrong.length === 0, wrong.join(' | '))
+  }
 
   e = await lostAnswer('d')
   node.tx = 'out-of-energy'
@@ -1502,6 +1621,127 @@ console.log('--- L. resends: a refusal is about the resend, not the first try (r
     r = await tron.rebroadcastTron(CH, e).catch((x) => x)
     check('L3f ...and with no record of it left, "Send again" never says it failed there: it may still go through',
       r instanceof tron.TronBroadcastError && /may still go through/.test(r.message), String(r?.message ?? r).slice(0, 80))
+
+    // A receipt lookup can sit out a pause the service names, and the payment reach its block in it.
+    const landedWell = (id) => new Response(JSON.stringify({ id, blockNumber: 89152176, receipt: { result: 'SUCCESS' } }), { status: 200 })
+    e = await lostAnswer('a')
+    node.tx = 'trial failed, still waiting'; node.broadcast = 'dup'
+    node.receipts = [suspended, landedWell]
+    g = await guard()
+    const keptThen = ledger.pendingTron(CH.id).length
+    node.receipts = [suspended, landedWell]
+    r = await tron.rebroadcastTron(CH, e).catch((x) => x)
+    check('L3g ...nor is one that lands well while the receipt lookup sits out a pause: the next send\'s check says it went through after all, and "Send again" that it is sent. "Failed there, so nothing was paid. You can go ahead now" stood over it',
+      g instanceof ledger.EarlierSendLanded && keptThen === 1 && r === 'a'.repeat(64) && ledger.pendingTron(CH.id)[0]?.failed !== true, `next send "${g?.message?.slice(0, 80)}" (${keptThen} on record), again "${String(r?.message ?? r).slice(0, 60)}"`)
+    // its window ends while the lookup waits, and the node has no receipt yet
+    const early = []
+    for (const [what, answer] of [['the next send', null], ['"Send again", answered dup', 'dup'], ['"Send again", answered expired', 'expired']]) {
+      e = await lostAnswer('a')
+      node.tx = 'trial failed, still waiting'; node.broadcast = answer
+      const real = Date.now
+      const ends = ledger.pendingTron(CH.id)[0].holdUntil
+      let clock = ends - 1_000
+      Date.now = () => clock
+      node.receipts = [() => { clock = ends + 1_000; return suspended() }]
+      r = await (answer === null ? guard() : tron.rebroadcastTron(CH, e).catch((x) => x)).finally(() => { Date.now = real })
+      const left = ledger.pendingTron(CH.id).length
+      if (!/may still go through|couldn't ask whether it landed/.test(r?.message ?? '') || left !== 1) early.push(`${what}: "${String(r?.message ?? r).slice(0, 80)}" (${left} left)`)
+    }
+    delete node.receipts
+    check('L3h ...nor one whose window ends while that lookup waits, with no receipt to be had yet: whether it can still land goes by the moment before the question, so it may still go through, and the record is kept', early.length === 0, early.join(' | '))
+    // shown at the first question and not at the second: the node lets go of one no block has taken
+    const real = Date.now
+    const gone = []
+    for (const [ms, says] of [[0, /may still go through/], [91_000, /went through after all/]]) {
+      await lostAnswer('a'); Object.assign(node, { tx: 'success', then: 'unseen', asked: 0 })
+      Date.now = () => real() + ms
+      g = await guard().finally(() => { Date.now = real })
+      if (!says.test(g?.message ?? '') || ledger.pendingTron(CH.id).length !== 1) gone.push(`${ms / 1000} s on: ${g?.message?.slice(0, 80) ?? 'let through'}`)
+    }
+    delete node.then
+    check('L3i ...and one the node shows, and a moment later doesn\'t, is not said to have gone through while it can still land: the next send waits. Shown once its window is over, it is', gone.length === 0, gone.join(' | '))
+  }
+  // What the wallet says of a payment whose answer was lost, held against what became of it: 1,000 made-up ones. The
+  // node has it or not, its trial run ends well or badly, a block takes it or none does, and it can end otherwise
+  // there; the service refuses everything for five seconds now and then, and on every other connection one answer
+  // in five is lost. Someone tries the next send, or "Send again", around the moments that matter. A wait is always
+  // true, if the record stays. One the node still shows waiting, its trial run good, is let pass as "went through":
+  // it can yet fail in its block (45 of the 353 times it is said here; known, and left). (81 of the 2,496 things
+  // 2.9.3 says here are untrue: 43 times the next send is let through with no word of one that paid, 38 times one
+  // that paid nothing "went through after all".)
+  {
+    const { onVirtualClock } = await import('./virtual-clock.mjs')
+    const mockNode = globalThis.fetch
+    const later = (ms) => new Promise((r) => setTimeout(r, ms))
+    const generator = (n) => () => { n = (n + 0x6d2b79f5) | 0; let t = Math.imul(n ^ (n >>> 15), 1 | n); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
+    const said = { paid: 0, 'nothing was paid': 0, expired: 0, sent: 0, 'let through': 0, wait: 0 }
+    const wrong = []
+    const payment = (seed) => onVirtualClock(async (clock) => {
+      const r = generator(seed)
+      const at = clock.elapsed
+      const chain = { ...CH, api: `https://payment-${seed}.test` } // a line of its own
+      const ID = 'd'.repeat(64)
+      const [trialWell, endsWell, slowReceipt] = [r() < 0.5, r() < 0.6, r() < 0.5 ? 0 : r() * 4_000]
+      let has = r() < 0.2 ? Infinity : 0 // from when on the node has it
+      let lands = has === 0 && r() < 0.85 ? r() * 59_000 : Infinity
+      const now = () => (at() < has ? null : at() >= lands ? { well: endsWell } : at() < 60_000 ? { well: trialWell, waiting: true } : null)
+      const refusing = []
+      if (r() < 0.7) for (let t = r() * 6_000; t < 600_000; t += 5_000 - Math.log(1 - r()) * 6_000) refusing.push(t)
+      const loses = r() < 0.5 ? 0.2 : 0 // how often an answer never arrives, or isn't one
+      let shown = null
+      globalThis.fetch = async (url) => {
+        const path = new URL(String(url)).pathname.split('/').pop()
+        await later(20 + r() * 300)
+        const from = refusing.find((t) => at() >= t && at() < t + 5_000)
+        const lost = r() < loses ? Math.floor(r() * 3) : null
+        let answer = {}
+        if (from === undefined && path === 'gettransactionbyid') {
+          const is = now()
+          if (lost === null) shown = is
+          if (is !== null) answer = { txID: ID, ret: [{ contractRet: is.well ? 'SUCCESS' : 'OUT_OF_ENERGY' }] }
+        } else if (from === undefined && path === 'gettransactioninfobyid') {
+          if (at() >= lands + slowReceipt) answer = { id: ID, blockNumber: 1, receipt: { result: endsWell ? 'SUCCESS' : 'OUT_OF_ENERGY' } }
+        } else if (from === undefined && at() >= 60_000) answer = { result: false, code: 'TRANSACTION_EXPIRATION_ERROR' }
+        else if (from === undefined && now() !== null) answer = { result: false, code: 'DUP_TRANSACTION_ERROR' }
+        else if (from === undefined) {
+          answer = { result: true, txid: ID }
+          has = at()
+          lands = r() < 0.85 ? at() + r() * (60_000 - at()) : Infinity
+        }
+        const refusal = from === undefined ? null : `{"Error":"...the query server is suspended for ${Math.floor((from + 5_000 - at()) / 1_000)} s"}`
+        await later(20 + r() * 100)
+        if (lost === 0) throw new TypeError('fetch failed')
+        if (lost !== null) return new Response(lost === 1 ? '<html>502 Bad Gateway</html>' : '{"message":"Service degraded"}', { status: lost === 1 ? 502 : 200 })
+        return new Response(refusal ?? JSON.stringify(answer), { status: refusal === null ? 200 : 429 })
+      }
+      for (const p of ledger.pendingTron(CH.id)) await ledger.dropPending(p)
+      const T = Date.now()
+      await ledger.recordPending({ kind: 'tron', chainId: CH.id, txid: ID, to: 'x', expiration: T + 60_000, holdUntil: T + 90_000, ts: T, failed: true })
+      const lostTry = new tron.TronBroadcastError('no answer', { txID: ID, raw_data: {}, raw_data_hex: '0a02aabb', signature: ['00'], visible: true })
+      await later(Math.max(0, [Math.min(lands, 60_000), 60_000, 90_000, r() * 150_000][Math.floor(r() * 4)] - r() * 8_000))
+      for (let told = false, n = 0; n < 20; n++) {
+        const again = r() < 0.3 && ledger.pendingTron(CH.id).length > 0
+        const x = await (again ? tron.rebroadcastTron(chain, lostTry).then(() => 'sent') : tron.assertNoTronInFlight(chain).then(() => 'let through')).catch((e) => e)
+        const words = x?.message ?? x
+        const what = said[x] !== undefined ? x : x instanceof ledger.EarlierSendLanded ? 'paid' : x instanceof tron.TronExpiredError ? 'expired' : /failed there, so nothing was paid/.test(words) ? 'nothing was paid' : 'wait'
+        const pays = endsWell && lands < Infinity
+        const right = { paid: pays || (shown !== null && shown.waiting === true && shown.well), 'nothing was paid': !pays, expired: !pays, 'let through': !pays || told, sent: has <= at(), wait: /busy|may still go through|Couldn't check|couldn't ask/.test(words) && ledger.pendingTron(CH.id).length === 1 }[what]
+        said[what] += 1
+        if (!right) wrong.push(`payment ${seed}, ${Math.round(at())} ms: "${String(words).slice(0, 70)}", and it ${pays ? `lands at ${Math.round(lands)}` : 'never pays'}`)
+        if (what === 'sent') told = true
+        else if (what !== 'wait') break
+        await later(1_000 + r() * 20_000)
+      }
+      await later(30_000) // the line's own waits end here
+    })
+    lockSecureStore() // the ledger in memory alone: this clock can't wait for encryption
+    Object.assign(tron.tronTuning, { gapMs: 350, countMs: 1_000 })
+    for (let seed = 1; seed <= 1_000; seed++) await payment(seed)
+    Object.assign(tron.tronTuning, { gapMs: 0, countMs: 0 })
+    await unlockSecureStore(MN)
+    globalThis.fetch = mockNode
+    check('L3j ...and whatever becomes of such a payment, whenever the service refuses, and whichever answers are lost, nothing the next send\'s check or "Send again" says is untrue: never "nothing was paid" or a next send let through without a word of one that pays, never "went through" of one that didn\'t (but for one the node still shows waiting, its trial run good, which can yet fail in its block: known), and a wait keeps the record',
+      wrong.length === 0 && Object.values(said).every((n) => n >= 50), `${wrong.length} wrong: ${wrong.slice(0, 3).join(' | ')}; said: ${JSON.stringify(said)}`)
   }
 
   // a node that sets the timestamp just short of the expiration
@@ -3234,14 +3474,21 @@ console.log('--- V. an answer that isn\'t the network\'s own, and a clock put ba
   }
   node.receipt = () => ({})
   check('V2d ...and a failure is the block\'s only with a receipt that names the transaction and its block: with any other, the transaction is still waiting', Object.entries(failedIn).every(([what, s]) => s === (what.startsWith('its receipt') ? 'failed' : 'waiting')), JSON.stringify(failedIn))
+  const ended = {}
+  for (const result of ['SUCCESS', 'OUT_OF_ENERGY', 'REVERT']) {
+    node.receipt = () => ({ id: ID, blockNumber: 89152176, ...(result === 'SUCCESS' ? {} : { result: 'FAILED' }), receipt: { result } })
+    ended[result] = await tron.tronTxStatus(CH, ID).catch((e) => `threw ${e.message}`)
+  }
+  node.receipt = () => ({})
+  check('V2e ...and how it ended there is the receipt\'s to say: one that says SUCCESS is of a payment that reached its block after the node had shown it failing', JSON.stringify(ended) === '{"SUCCESS":"ok","OUT_OF_ENERGY":"failed","REVERT":"failed"}', JSON.stringify(ended))
   await clearTron()
   await ledger.recordPending({ kind: 'tron', chainId: CH.id, txid: ID, to: 'x', expiration: Date.now() - 60_000, holdUntil: Date.now() - 1, ts: Date.now() - 120_000, failed: true })
   node.lookup = () => ({ message: 'Service degraded' })
-  const oddThen = await rejects(() => tron.assertNoTronInFlight(CH))
+  const oddThen = await rejects(() => tron.assertNoTronInFlight(CH)) // its window is over
   const keptThrough = ledger.pendingTron(CH.id).length
   node.lookup = (id) => ({ txID: id, ret: [{ contractRet: 'SUCCESS' }] })
   const landed = await rejects(() => tron.assertNoTronInFlight(CH))
-  check('V2c ...so a payment whose answer was lost isn\'t forgotten over one: the next check still finds that it went through', oddThen === null && keptThrough === 1 && landed instanceof ledger.EarlierSendLanded, `${keptThrough} on record, then ${landed?.message?.slice(0, 60) ?? 'allowed'}`)
+  check('V2c ...so a payment whose answer was lost isn\'t forgotten over one: the next send waits, and the next check still finds that it went through', /^Couldn't check whether/.test(oddThen?.message ?? '') && keptThrough === 1 && landed instanceof ledger.EarlierSendLanded, `${keptThrough} on record, then ${landed?.message?.slice(0, 60) ?? 'allowed'}`)
   await clearTron()
 
   // --- TRON's hold, with the clock put back ---
